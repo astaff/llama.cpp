@@ -200,17 +200,21 @@ static const agx_kernel * get_or_compile_mma_gemm(agx_backend_context * ctx,
         return nullptr;
     }
     const bool is_repacked = (layout == AGX_WEIGHT_NVFP4_REPACKED || layout == AGX_WEIGHT_Q8_0_REPACKED);
-    const bool pf_64x64    = (tile_mode == 0u || tile_mode == 5u) && !prec_f32 && is_repacked;
+    const bool pf_64x64    = (tile_mode == 0u || tile_mode == 5u || tile_mode == 6u || tile_mode == 7u || tile_mode == 8u) && !prec_f32 && is_repacked;
+    const bool pf_big_m    = (tile_mode == 6u || tile_mode == 7u || tile_mode == 8u);
     const bool m8_direct   = (tile_mode == 3u || tile_mode == 4u) && !prec_f32 && is_repacked;
     const bool eff_a4      = x_aligned4   && pf_64x64;
     const bool eff_f16     = x_is_f16     && pf_64x64;
     const bool eff_k128    = k_aligned128 && pf_64x64;
     const bool eff_bz1     = batch_z1     && (pf_64x64 || m8_direct);
 
-    // Wave 11 M4 Max silicon winner (task-8215/8221: NVFP4 12.64 TF, Q8_0 12.85 TF, pp2048 1,159.23 t/s!):
-    //   - K_PAIRS=1 (4,096 B SRAM, 143-159 GPRs -> 5 WGs/core = 20 ActSGs/core @ t0, 0 bank conflicts, 0 drains!)
-    //   - Set GGML_AGX_GEMM_K128=1 to A/B K_PAIRS=2 (TILE_K=128, 8,192 B SRAM -> 4 WGs/core = 16 ActSGs).
-    static const uint32_t pf_k_pairs = []() -> uint32_t {
+    // Wave 11/12 M4 Max silicon winners:
+    //   - t0 (64N x 32M, 128T, K_PAIRS=1, 4,096 B SRAM -> 5 WGs/core = 20 ActSGs)
+    //   - t6 (64N x 64M, 128T, K_PAIRS=1, exact 8,192 B SRAM -> 4 WGs/core = 16 ActSGs, 2x AI & -50% dequant ALU!)
+    //   - t7 (128N x 64M, 256T, K_PAIRS=1, exact 8,192 B SRAM -> 2 WGs/core = 16 ActSGs, 2x X+W reuse!)
+    //   - t8 (64N x 48M, 128T, K_PAIRS=1, 6,144 B SRAM -> 4 WGs/core = 16 ActSGs, 1.5x AI!)
+    //   - Set GGML_AGX_GEMM_K128=1 to A/B K_PAIRS=2 on t0/t5.
+    static const uint32_t env_k_pairs = []() -> uint32_t {
         const char * k128 = std::getenv("GGML_AGX_GEMM_K128");
         if (k128 && k128[0] && k128[0] != '0') {
             return 2u;
@@ -221,7 +225,7 @@ static const agx_kernel * get_or_compile_mma_gemm(agx_backend_context * ctx,
         }
         return 1u;
     }();
-    static const uint32_t pf_pair_swiz = []() -> uint32_t {
+    static const uint32_t env_pair_swiz = []() -> uint32_t {
         const char * v = std::getenv("GGML_AGX_GEMM_NO_PAIR_SWIZ");
         return (v && v[0] && v[0] != '0') ? 0u : 1u;
     }();
@@ -233,12 +237,12 @@ static const agx_kernel * get_or_compile_mma_gemm(agx_backend_context * ctx,
         }
         return -1;
     }();
-    // Wave 11 default (SH_X_PAIR_SWIZ=1, K_PAIRS=1): pair-transposed XOR-swizzled uvec4 sh_x[16][16]
-    // (exact 4,096 B SRAM, 143-159 GPRs -> 5 WGs/core = 20 ActSGs/core @ t0, 0 bank conflicts, 0 drains).
-    // Legacy SH_X_PAIR_SWIZ=0 (GGML_AGX_GEMM_NO_PAIR_SWIZ=1): t0 PAD=0, t5 PAD=2.
-    const uint32_t pf_shx_pad = pf_pair_swiz ? 0u
-                              : ((env_shx_pad >= 0) ? static_cast<uint32_t>(env_shx_pad)
-                                                    : ((tile_mode == 0u) ? 0u : 2u));
+    // Big-M tiles (t6/t7/t8: 64M/48M) strictly use K_PAIRS=1 + SH_X_PAIR_SWIZ=1 (<= 8,192 B SRAM -> 4/2 WGs/core).
+    const uint32_t pf_k_pairs   = pf_big_m ? 1u : env_k_pairs;
+    const uint32_t pf_pair_swiz = pf_big_m ? 1u : env_pair_swiz;
+    const uint32_t pf_shx_pad   = pf_pair_swiz ? 0u
+                                : ((env_shx_pad >= 0) ? static_cast<uint32_t>(env_shx_pad)
+                                                      : ((tile_mode == 0u) ? 0u : 2u));
     static const int env_unroll_kp = []() -> int {
         const char * v = std::getenv("GGML_AGX_GEMM_UNROLL_KP");
         if (v && v[0]) {
@@ -251,7 +255,7 @@ static const agx_kernel * get_or_compile_mma_gemm(agx_backend_context * ctx,
 
     char name[128];
     if (pf_64x64) {
-        std::snprintf(name, sizeof(name), "agx_mma_gemm_w11c_w%u_t%u_p0_a%u_kp%u_sw%u_pad%u_f%u_k%u_z%u_u%u",
+        std::snprintf(name, sizeof(name), "agx_mma_gemm_w12_w%u_t%u_p0_a%u_kp%u_sw%u_pad%u_f%u_k%u_z%u_u%u",
                       static_cast<uint32_t>(layout), tile_mode,
                       eff_a4 ? 1u : 0u, pf_k_pairs, pf_pair_swiz, pf_shx_pad,
                       eff_f16 ? 1u : 0u, eff_k128 ? 1u : 0u,
@@ -316,9 +320,9 @@ bool agx_gemm_precompile_all(agx_backend_context * ctx) {
     ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, 0u, 4u, false, 4u, true) != nullptr);
     ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, 0u, 4u, false, 8u, true) != nullptr);
 
-    // Wave 11 hot repacked MMA tiles:
+    // Wave 12 hot repacked MMA tiles:
     //   - t3/t4 (M=5..8 direct-register 32/30 ActSGs!)
-    //   - t0 (default prefill 128T 64x32 SH_X_PAIR_SWIZ=1 exact 8,192 B 0-bank-conflict UNROLL_KP=1)
+    //   - t0 (default prefill 128T 64x32 SH_X_PAIR_SWIZ=1 K_PAIRS=1, 4,096 B -> 20 ActSGs, 0-imad Q8_0!)
     //   - t1 (medium M=9..48)
     for (agx_weight_layout wl : {AGX_WEIGHT_NVFP4_REPACKED, AGX_WEIGHT_Q8_0_REPACKED}) {
         ok &= (get_or_compile_mma_gemm(ctx, wl, 3u, false, false, false, false, true) != nullptr);
@@ -461,18 +465,69 @@ bool agx_gemm_dispatch(agx_backend_context * ctx,
             }
             return 256u;
         }();
-        if (tile_mode == 0u && is_repack_f16 && use_t5 && !no_t5) {
-            const uint32_t wgs_128 = ((desc.N + 127u) / 128u) * ((desc.M + 31u) / 32u) * batch_z;
-            if (wgs_128 >= t5_min_wgs) {
-                tile_mode = 5u;
+        // Wave 12 opt-in 64M/48M tiles (t0 64N x 32M K_PAIRS=1 20-ActSG remains default winner per task-8446!):
+        //   - t6 (64N x 64M, 128T): opt-in via GGML_AGX_GEMM_USE_T6=1 or GGML_AGX_GEMM_TILE_M=64
+        //   - t7 (128N x 64M, 256T): opt-in via GGML_AGX_GEMM_USE_T7=1 for huge grids
+        //   - t8 (64N x 48M, 128T): opt-in via GGML_AGX_GEMM_TILE_M=48
+        static const int env_tile_m = []() -> int {
+            const char * v = std::getenv("GGML_AGX_GEMM_TILE_M");
+            return (v && v[0]) ? std::atoi(v) : 0;
+        }();
+        static const bool use_t6 = []() {
+            const char * v = std::getenv("GGML_AGX_GEMM_USE_T6");
+            return v && v[0] && v[0] != '0';
+        }();
+        static const bool use_t7 = []() {
+            const char * v = std::getenv("GGML_AGX_GEMM_USE_T7");
+            return v && v[0] && v[0] != '0';
+        }();
+        static const uint32_t t6_min_m = []() -> uint32_t {
+            const char * v = std::getenv("GGML_AGX_GEMM_T6_MIN_M");
+            if (v && v[0]) {
+                const int parsed = std::atoi(v);
+                return parsed > 0 ? static_cast<uint32_t>(parsed) : 0xFFFFFFFFu;
+            }
+            return 256u;
+        }();
+        static const uint32_t t6_min_wgs = []() -> uint32_t {
+            const char * v = std::getenv("GGML_AGX_GEMM_T6_MIN_WGS");
+            if (v && v[0]) {
+                const int parsed = std::atoi(v);
+                return parsed > 0 ? static_cast<uint32_t>(parsed) : 0xFFFFFFFFu;
+            }
+            return 160u;
+        }();
+        if (tile_mode == 0u && is_repack_f16) {
+            if (env_tile_m == 64) {
+                tile_mode = (use_t7 && ((desc.N + 127u) / 128u) * ((desc.M + 63u) / 64u) * batch_z >= 256u) ? 7u : 6u;
+            } else if (env_tile_m == 48) {
+                tile_mode = 8u;
+            } else if (env_tile_m == 32) {
+                tile_mode = 0u;
+            } else if (use_t5 && !no_t5) {
+                const uint32_t wgs_128 = ((desc.N + 127u) / 128u) * ((desc.M + 31u) / 32u) * batch_z;
+                if (wgs_128 >= t5_min_wgs) {
+                    tile_mode = 5u;
+                }
+            } else if ((use_t6 || use_t7) && desc.M >= t6_min_m) {
+                const uint32_t wgs_128_64 = ((desc.N + 127u) / 128u) * ((desc.M + 63u) / 64u) * batch_z;
+                const uint32_t wgs_64_64  = ((desc.N +  63u) /  64u) * ((desc.M + 63u) / 64u) * batch_z;
+                if (use_t7 && wgs_128_64 >= 256u) {
+                    tile_mode = 7u;
+                } else if (use_t6 && wgs_64_64 >= t6_min_wgs) {
+                    tile_mode = 6u;
+                }
             }
         }
-        const bool pf_64x64      = (tile_mode == 0u || tile_mode == 5u) && is_repack_f16;
-        const uint32_t wg_n      = (tile_mode == 5u) ? 128u
+        const bool pf_64x64      = (tile_mode == 0u || tile_mode == 5u || tile_mode == 6u || tile_mode == 7u || tile_mode == 8u) && is_repack_f16;
+        const uint32_t wg_n      = (tile_mode == 5u || tile_mode == 7u) ? 128u
                                  : (tile_mode == 2u) ? 16u
                                  : (tile_mode == 1u) ? 32u
                                                      : 64u;
-        const uint32_t wg_m      = (tile_mode == 0u || tile_mode == 5u) ? 32u : 16u;
+        const uint32_t wg_m      = (tile_mode == 6u || tile_mode == 7u) ? 64u
+                                 : (tile_mode == 8u) ? 48u
+                                 : (tile_mode == 0u || tile_mode == 5u) ? 32u
+                                                                        : 16u;
 
         // Wave 10 B_IS_F16: pre-convert X F32->F16 into SLC-pinned scratch for N >= 4096, M >= 64
         // (covers W_attn_in 8984 & LM head 201024 while avoiding k_cvt_f16 + STRONG_USC overhead
@@ -497,7 +552,8 @@ bool agx_gemm_dispatch(agx_backend_context * ctx,
             }
             return 63u;
         }();
-        const bool mma_k128 = pf_64x64 && ((desc.K & pf_tile_k_mask) == 0u);
+        const uint32_t eff_k_mask = (tile_mode >= 6u) ? 63u : pf_tile_k_mask;
+        const bool mma_k128 = pf_64x64 && ((desc.K & eff_k_mask) == 0u);
         bool       use_f16  = false;
         auto *     st       = get_gemm_state(ctx);
         if (mma_a4 && batch_z == 1u && desc.M >= 64u && desc.N >= bf16_min_n && x_stride == desc.K) {

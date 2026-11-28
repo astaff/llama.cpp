@@ -83,7 +83,7 @@
 #define M8_UNROLL_KP 1
 #endif
 
-#define PF_SHW_64X64 ((TILE_MODE == 0 || TILE_MODE == 5) && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2))
+#define PF_SHW_64X64 ((TILE_MODE == 0 || TILE_MODE == 5 || TILE_MODE == 6 || TILE_MODE == 7 || TILE_MODE == 8) && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2))
 #define M8_DIRECT    ((TILE_MODE == 3 || TILE_MODE == 4) && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2))
 
 #if M8_DIRECT
@@ -113,8 +113,11 @@
   //   - PF_NT=2, PF_RT=4 -> ONLY 8 accumulators/SG (16 GPR32 -> <= 64 GPR32, 0:0 spills!)
   //   - Branchless k_base: pre-clamped hoisted weight bases (parallel row0+row1 load co-issue),
   //     branchless NVFP4 uvec2/u8 super-tile indexing, unconditional rt=0..3 single basic block!
-  //   - TILE_MODE=0: 64N x 32M  (128T = 4 SGs, 512B coalesced X loads = exact S24 ci=5!)
-  //   - TILE_MODE=5: 128N x 32M (256T = 8 SGs, 512B coalesced X loads, 2x X global reuse!)
+  //   - TILE_MODE=0: 64N x 32M  (128T = 4 SGs, 4,096 B @ KP=1 -> 5 WGs/core = 20 ActSGs)
+  //   - TILE_MODE=5: 128N x 32M (256T = 8 SGs, 2x X global reuse!)
+  //   - TILE_MODE=6: 64N x 64M  (128T = 4 SGs, PF_RT=8, KP=1, exact 8,192 B -> 4 WGs/core = 16 ActSGs, 2x AI!)
+  //   - TILE_MODE=7: 128N x 64M (256T = 8 SGs, PF_RT=8, KP=1, exact 8,192 B -> 2 WGs/core = 16 ActSGs, 2x X+W reuse!)
+  //   - TILE_MODE=8: 64N x 48M  (128T = 4 SGs, PF_RT=6, KP=1, 6,144 B -> 4 WGs/core = 16 ActSGs, 1.5x AI!)
   #define TILE_K       (64u * uint(K_PAIRS))
   #define PF_SH_K4     (16u * uint(K_PAIRS))
   #define PF_K4_MASK   (PF_SH_K4 - 1u)
@@ -123,10 +126,21 @@
   #else
     #define PF_K4_SHIFT 4u
   #endif
-  #define WG_M         32u
-  #define PF_RT        4u
+  #if TILE_MODE == 6 || TILE_MODE == 7
+    #define WG_M         64u
+    #define PF_RT        8u
+    #define PF_P_ROWS    32u
+  #elif TILE_MODE == 8
+    #define WG_M         48u
+    #define PF_RT        6u
+    #define PF_P_ROWS    24u
+  #else
+    #define WG_M         32u
+    #define PF_RT        4u
+    #define PF_P_ROWS    16u
+  #endif
   #define PF_NT        2
-  #if TILE_MODE == 5
+  #if TILE_MODE == 5 || TILE_MODE == 7
     #define LOCAL_SIZE_X 256u
     #define WG_N         128u
   #else
@@ -134,9 +148,9 @@
     #define WG_N         64u
   #endif
   #define PF_X_STEP    (LOCAL_SIZE_X >> PF_K4_SHIFT)
-  #define PF_X_LOADS   (32u / PF_X_STEP)
+  #define PF_X_LOADS   (WG_M / PF_X_STEP)
   #define PF_P_STEP    (LOCAL_SIZE_X >> PF_K4_SHIFT)
-  #define PF_P_LOADS   (16u / PF_P_STEP)
+  #define PF_P_LOADS   (PF_P_ROWS / PF_P_STEP)
 #else
   #define TILE_K 32u
   #if TILE_MODE == 0
@@ -232,7 +246,7 @@ void decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f1
   //   - SH_X_PAIR_SWIZ=0: Wave 10 f16vec4 sh_x[32][PF_SH_K4 + SH_X_PAD] A/B path.
   // ==========================================================================
 #if SH_X_PAIR_SWIZ == 1
-  shared uvec4 sh_x[16][PF_SH_K4];
+  shared uvec4 sh_x[PF_P_ROWS][PF_SH_K4];
 
   uvec4 pack_x_pair_f16(f16vec4 a, f16vec4 b) {
       return uvec4(
@@ -252,7 +266,7 @@ void decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f1
   }
   #endif
 #else
-  shared f16vec4 sh_x[32][PF_SH_K4 + SH_X_PAD];
+  shared f16vec4 sh_x[WG_M][PF_SH_K4 + SH_X_PAD];
 
   #if X_IS_F16 == 1
   layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer AgxBufF16Vec4R {
@@ -608,7 +622,7 @@ void main() {
         const uint swiz_m = pc._pad;
         if (swiz_m > 1u) {
             const uint gx      = (pc.N + WG_N - 1u) / WG_N;
-            const uint gy      = (pc.M + 31u) >> 5u;
+            const uint gy      = (pc.M + WG_M - 1u) / WG_M;
             const uint lin     = wg_y * gx + wg_x;
             const uint grp_sz  = swiz_m * gx;
             const uint grp_id  = lin / grp_sz;
@@ -648,8 +662,8 @@ void main() {
         AgxBufU32FlatR   w_d4     = AgxBufU32FlatR(w_va_u);
   #endif
 #endif
-        const uint wg_m0   = wg_y * 32u;
-        const uint n_valid = (wg_m0 < pc.M) ? min(32u, pc.M - wg_m0) : 0u;
+        const uint wg_m0   = wg_y * WG_M;
+        const uint n_valid = (wg_m0 < pc.M) ? min(WG_M, pc.M - wg_m0) : 0u;
         const uint sg_n0   = wg_x * WG_N + sg_id * 16u;
         const uint fm      = agx_cmat8_row(lane);
         const uint fn      = agx_cmat8_col0(lane);
@@ -662,15 +676,15 @@ void main() {
         const uint x_ksw   = x_k4 ^ (x_p0 & 3u);
 #if K_ALIGNED128 == 1
   #if X_IS_F16 == 0 && X_ALIGNED4 == 0
-        const bool full_x_tile = x_vec4_ok && (n_valid == 32u);
+        const bool full_x_tile = x_vec4_ok && (n_valid == WG_M);
   #else
-        const bool full_x_tile = (n_valid == 32u);
+        const bool full_x_tile = (n_valid == WG_M);
   #endif
 #else
   #if X_IS_F16 == 0 && X_ALIGNED4 == 0
-        const bool full_x_tile = x_vec4_ok && (n_valid == 32u) && ((pc.K & (TILE_K - 1u)) == 0u);
+        const bool full_x_tile = x_vec4_ok && (n_valid == WG_M) && ((pc.K & (TILE_K - 1u)) == 0u);
   #else
-        const bool full_x_tile = (n_valid == 32u) && ((pc.K & (TILE_K - 1u)) == 0u);
+        const bool full_x_tile = (n_valid == WG_M) && ((pc.K & (TILE_K - 1u)) == 0u);
   #endif
 #endif
 
@@ -692,6 +706,11 @@ void main() {
         const uint sb1_row  = row1 * n_chunks;
         const uint fn_hi    = fn >> 2u;
         const uint q_lane   = 1u + (fn_hi << 1u) + (fn2 & 1u);
+  #if K_PAIRS == 1
+        uint sb0_u4_inc     = sb0_row * 17u;
+        uint sb1_u4_inc     = sb1_row * 17u;
+        uint k_64_inc       = 0u;
+  #endif
 #endif
 
         for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
@@ -860,16 +879,19 @@ void main() {
                 decode_e2m1_u32_f16x2_scaled(q1.x, sc1, wb0, wb1);
                 decode_e2m1_u32_f16x2_scaled(q1.y, sc1, wb2, wb3);
   #else
-                // K_PAIRS == 1 Q8_0
-                const uint k_chk  = k_base >> 8u;
-                const uint sb0_u4 = (sb0_row + k_chk) * 17u;
-                const uint sb1_u4 = (sb1_row + k_chk) * 17u;
-                const uint k_64   = (k_base >> 6u) & 3u;
+                // K_PAIRS == 1 Q8_0 (zero-imad incremental chunk addressing!)
+                const uint sb0_u4 = sb0_u4_inc;
+                const uint sb1_u4 = sb1_u4_inc;
+                const uint k_64   = k_64_inc;
                 const uint q_off  = q_lane + (k_64 << 2u);
                 const uvec4 qv0   = w_q4.v[sb0_u4 + q_off];
                 const uint  d0w   = w_d4.v[(sb0_u4 << 2u) + k_64];
                 const uvec4 qv1   = w_q4.v[sb1_u4 + q_off];
                 const uint  d1w   = w_d4.v[(sb1_u4 << 2u) + k_64];
+                const uint chk_inc = (k_64 == 3u) ? 17u : 0u;
+                sb0_u4_inc += chk_inc;
+                sb1_u4_inc += chk_inc;
+                k_64_inc    = (k_64 + 1u) & 3u;
                 const f16vec2 d0p = unpackFloat2x16(d0w);
                 const f16vec2 d1p = unpackFloat2x16(d1w);
                 const float16_t d0 = (fn_hi != 0u) ? d0p.y : d0p.x;
@@ -918,11 +940,15 @@ void main() {
     // Direct epilogue store using swizzled (wg_x, wg_y)
     {
         const uint ep_sg_n0 = wg_x * WG_N + sg_id * 16u;
-        const uint ep_wg_m0 = wg_y * 32u;
+        const uint ep_wg_m0 = wg_y * WG_M;
         const uint ep_fm    = agx_cmat8_row(lane);
         const uint ep_fn    = agx_cmat8_col0(lane);
         AgxBufF32RW y_buf   = AgxBufF32RW(y_va_u);
+#if TILE_MODE == 6 || TILE_MODE == 7 || TILE_MODE == 8
+        [[dont_unroll]] for (uint rt = 0u; rt < PF_RT; ++rt) {
+#else
         [[unroll]] for (uint rt = 0u; rt < PF_RT; ++rt) {
+#endif
             const uint gm0_out = ep_wg_m0 + rt * 8u + ep_fn;
             const bool m0_ok   = (gm0_out      < pc.M);
             const bool m1_ok   = (gm0_out + 1u < pc.M);
@@ -971,13 +997,13 @@ void main() {
         AgxBufUvec4FlatR w_q4   = AgxBufUvec4FlatR(w_va_u);
         AgxBufU32FlatR   w_d4   = AgxBufU32FlatR(w_va_u);
 #endif
-        const uint wg_m0       = gl_WorkGroupID.y * 32u;
-        const uint n_valid     = (wg_m0 < pc.M) ? min(32u, pc.M - wg_m0) : 0u;
+        const uint wg_m0       = gl_WorkGroupID.y * WG_M;
+        const uint n_valid     = (wg_m0 < pc.M) ? min(WG_M, pc.M - wg_m0) : 0u;
         const uint sg_n0       = gl_WorkGroupID.x * WG_N + sg_id * 16u;
 #if X_IS_F16 == 0 && X_ALIGNED4 == 0
-        const bool full_x_tile = x_vec4_ok && (n_valid == 32u) && ((pc.K & (TILE_K - 1u)) == 0u);
+        const bool full_x_tile = x_vec4_ok && (n_valid == WG_M) && ((pc.K & (TILE_K - 1u)) == 0u);
 #else
-        const bool full_x_tile = (n_valid == 32u) && ((pc.K & (TILE_K - 1u)) == 0u);
+        const bool full_x_tile = (n_valid == WG_M) && ((pc.K & (TILE_K - 1u)) == 0u);
 #endif
 
         for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
@@ -1137,7 +1163,7 @@ void main() {
     // Direct epilogue store (recompute indices post-loop -> ZERO epilogue regs live across K-loop!)
     {
         const uint ep_sg_n0 = gl_WorkGroupID.x * WG_N + sg_id * 16u;
-        const uint ep_wg_m0 = gl_WorkGroupID.y * 32u;
+        const uint ep_wg_m0 = gl_WorkGroupID.y * WG_M;
         const uint ep_fm    = agx_cmat8_row(lane);
         const uint ep_fn    = agx_cmat8_col0(lane);
         AgxBufF32RW y_buf   = AgxBufF32RW(y_va_u);
