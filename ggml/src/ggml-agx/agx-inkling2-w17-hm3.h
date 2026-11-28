@@ -1,0 +1,134 @@
+#pragma once
+
+#include "agx-cdm.h"
+#include "agx-compiler.h"
+#include "kernels/agx_inkling2_w4.h"
+
+#include <cstdint>
+#include <string>
+
+// ============================================================================
+// Wave 17: Zero-SENSE_BARRIER, 32-ActSG (<= 103 hGPR, 1024T/core) M=2..8
+// Post-Attention -> FFN Loop Ctrl -> Router GEMM -> Top-8 + Rollback Pipeline
+// ============================================================================
+// Replaces HYBRID_MODE=3 Phases 1..4 in agx_inkling2_hybrid_b1.comp after
+// unfused 32-ActSG W_o (`dispatch_dense_mm`) writes `L.x_k` (`wo_out_va`).
+// Uses the exact existing `agx_w5_pass_desc` array via `agx_w5_persist_push`
+// (`descs_va`), synchronized strictly by hardware `AGX_BARRIER_STRONG_USC`.
+// ============================================================================
+
+struct agx_w17_hm3_kernels {
+    const agx_kernel * k_stage0[2]     = {};      // [has_loop]: stage_post_attn + res + depth_mix + (ffn_norm | norm_cat)
+    const agx_kernel * k_stage1[4]     = {};      // [m_bkt]:    FFN ctrl_down[3] (64 WGs x 256T, 1-pass M<=8)
+    const agx_kernel * k_stage2        = nullptr; //             Fused FFN ctrl_up_mix + FFN RMSNorm (M WGs x 512T)
+    const agx_kernel * k_stage3_rtr[4] = {};      // [m_bkt]:    Router GEMM (128 WGs x 128T, 1-pass M<=8)
+    const agx_kernel * k_stage3_top8   = nullptr; //             Bitonic Top-8 + 9-WG WAR-safe cell_va[2] rollback
+    bool               compiled        = false;
+    bool               ok              = false;
+};
+
+static inline uint32_t agx_w17_hm3_m_bucket(uint32_t M) {
+    if (M <= 2u) return 0u;
+    if (M <= 4u) return 1u;
+    if (M == 5u) return 2u;
+    return 3u;
+}
+
+static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels * k) {
+    if (!comp || !k) return false;
+    if (k->compiled) return k->ok;
+    k->compiled = true;
+
+    auto compile_hm3 = [&](const char * name, int stage, int has_loop, int batch_m) -> const agx_kernel * {
+        agx_compile_opts opts;
+        opts.is_hot_kernel     = true;
+        opts.strict_zero_spill = true;
+        opts.defines.emplace_back("HM3_STAGE=" + std::to_string(stage));
+        opts.defines.emplace_back("HAS_LOOP="  + std::to_string(has_loop));
+        if (batch_m > 0) {
+            opts.defines.emplace_back("BATCH_M=" + std::to_string(batch_m));
+        }
+        return agx_compiler_compile_file(comp, name, "agx_inkling2_hm3_m.comp", opts);
+    };
+
+    k->k_stage0[0]     = compile_hm3("agx_w17_hm3_s0_nl",      0, 0, 0);
+    k->k_stage0[1]     = compile_hm3("agx_w17_hm3_s0_lp",      0, 1, 0);
+    k->k_stage1[0]     = compile_hm3("agx_w17_hm3_s1_m2",      1, 1, 2);
+    k->k_stage1[1]     = compile_hm3("agx_w17_hm3_s1_m4",      1, 1, 4);
+    k->k_stage1[2]     = compile_hm3("agx_w17_hm3_s1_m5",      1, 1, 5);
+    k->k_stage1[3]     = compile_hm3("agx_w17_hm3_s1_m8",      1, 1, 8);
+    k->k_stage2        = compile_hm3("agx_w17_hm3_s2_upnorm",  2, 1, 0);
+    k->k_stage3_rtr[0] = compile_hm3("agx_w17_hm3_s3_rtr_m2",  3, 0, 2);
+    k->k_stage3_rtr[1] = compile_hm3("agx_w17_hm3_s3_rtr_m4",  3, 0, 4);
+    k->k_stage3_rtr[2] = compile_hm3("agx_w17_hm3_s3_rtr_m5",  3, 0, 5);
+    k->k_stage3_rtr[3] = compile_hm3("agx_w17_hm3_s3_rtr_m8",  3, 0, 8);
+    k->k_stage3_top8   = compile_hm3("agx_w17_hm3_s3_top8_rb", 4, 0, 0);
+
+    k->ok = k->k_stage0[0] && k->k_stage0[1] &&
+            k->k_stage1[0] && k->k_stage1[1] && k->k_stage1[2] && k->k_stage1[3] &&
+            k->k_stage2 &&
+            k->k_stage3_rtr[0] && k->k_stage3_rtr[1] && k->k_stage3_rtr[2] && k->k_stage3_rtr[3] &&
+            k->k_stage3_top8;
+    return k->ok;
+}
+
+static inline bool agx_w17_hm3_dispatch(
+        agx_cdm_stream *            stream,
+        const agx_w17_hm3_kernels * kernels,
+        uint64_t                    descs_gpu_va,
+        uint32_t                    v,
+        uint32_t                    M,
+        bool                        has_loop,
+        agx_barrier_mode            post_barrier = AGX_BARRIER_STRONG_USC) {
+    if (!stream || !kernels || !kernels->ok || M == 0u || M > 8u) {
+        return false;
+    }
+
+    const uint32_t m_bkt = agx_w17_hm3_m_bucket(M);
+
+    agx_w5_persist_push ppc{};
+    ppc.descs_va   = descs_gpu_va + (uint64_t) v * sizeof(agx_w5_pass_desc);
+    ppc.barrier_va = 0ull;
+    ppc.n_passes   = 1u;
+
+    // Stage 0: Parallel M-WG (HAS_LOOP=0) or 2*M-WG (HAS_LOOP=1) stage_post_attn + depth_mix + (ffn_norm | norm_cat)
+    const uint32_t s0_wg = has_loop ? (2u * M) : M;
+    ppc.n_wg = s0_wg;
+    if (!agx_cdm_dispatch(stream, kernels->k_stage0[has_loop ? 1u : 0u],
+                          s0_wg, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+        return false;
+    }
+
+    if (has_loop) {
+        // Stage 1: High-occupancy 64-WG x 256T FFN ctrl_down[3] (1-pass M<=8)
+        ppc.n_wg = 64u;
+        if (!agx_cdm_dispatch(stream, kernels->k_stage1[m_bkt],
+                              64u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+            return false;
+        }
+
+        // Stage 2: Fused M-WG x 512T FFN ctrl_up_mix + FFN RMSNorm -> x_q + x_q_f16 (0 SLC round-trip)
+        ppc.n_wg = M;
+        if (!agx_cdm_dispatch(stream, kernels->k_stage2,
+                              M, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+            return false;
+        }
+    }
+
+    // Stage 3a: High-occupancy 128-WG x 128T Router GEMM (1-pass M<=8, 100% 40-core active)
+    ppc.n_wg = 128u;
+    if (!agx_cdm_dispatch(stream, kernels->k_stage3_rtr[m_bkt],
+                          128u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+        return false;
+    }
+
+    // Stage 3b: Parallel Bitonic Top-8 (WGs 0..M-1) + 9-WG WAR-safe cell_va[2] rollback (WGs M..M+8)
+    const uint32_t s4_wg = M + 9u;
+    ppc.n_wg = s4_wg;
+    if (!agx_cdm_dispatch(stream, kernels->k_stage3_top8,
+                          s4_wg, 1u, 1u, &ppc, sizeof(ppc), post_barrier)) {
+        return false;
+    }
+
+    return true;
+}

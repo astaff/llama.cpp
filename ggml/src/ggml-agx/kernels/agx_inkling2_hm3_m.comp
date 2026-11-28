@@ -1,0 +1,930 @@
+#version 450
+
+// ============================================================================
+// Wave 17: agx_inkling2_hm3_m.comp
+// Zero-SENSE_BARRIER, Hardware-Scheduled 32-ActSG (<= 103 hGPR, 1024T/core)
+// Multi-Token (M = 2..8) Post-Attention -> FFN Loop Ctrl -> Router -> Top-8
+// ============================================================================
+// Replaces HYBRID_MODE=3 Phases 1..4 in agx_inkling2_hybrid_b1.comp AFTER
+// unfused 32-ActSG W_o (`dispatch_dense_mm`) has written `wo_out_va` (`L.x_k`).
+// Reads the exact same `agx_w5_pass_desc` via `agx_w5_persist_push` (`descs_va`).
+//
+// ZERO software spin-barriers; reads M and dimensions strictly from W5PassDesc.
+// Uses hardware `AGX_BARRIER_STRONG_USC` between stages and L1-cached
+// non-coherent buffer references for maximum M4 Max (40-core) bandwidth.
+//
+// Stages (`HM3_STAGE`):
+//   HM3_STAGE == 0 (HAS_LOOP = 0 | 1, local_size_x = 256):
+//     Grid: M WGs (HAS_LOOP=0) or 2*M WGs (HAS_LOOP=1).
+//     Parallel per-token `attn_post_conv` + residual + `ffn_depth_mix`
+//     + (HAS_LOOP==0: fused `ffn_norm` -> `x_q` + `x_q_f16`;
+//        HAS_LOOP==1: folded `FFN ctrl norm_cat` on WGs 0..2M-1).
+//
+//   HM3_STAGE == 1 (HAS_LOOP = 1, BATCH_M = 2|4|5|8, local_size_x = 256):
+//     Grid: 64 WGs (1 row/WG, 8 SGs/row).
+//     High-occupancy F32 `FFN ctrl_down[3]` (64 x 4608) -> `ctrl_gate_va[0]`,
+//     2x DRAM prefetch reading each weight ONCE across all M tokens in registers!
+//
+//   HM3_STAGE == 2 (HAS_LOOP = 1, local_size_x = 512):
+//     Grid: M WGs (1 token/WG, 16 SGs/core).
+//     Fused `FFN ctrl_up_mix` + `FFN RMSNorm` -> writes `x_q` + `x_q_f16`
+//     directly from TG SRAM `sh_cur[2304]` (ZERO SLC round-trip!).
+//
+//   HM3_STAGE == 3 (BATCH_M = 2|4|5|8, local_size_x = 128):
+//     Grid: 128 WGs (3.2 WGs/core = 100% 40-core active, 4 SGs/row).
+//     High-occupancy F32/F16/BF16 Router GEMM (n_expert x 2304) -> `router_logits_va`,
+//     2x DRAM prefetch reading each weight ONCE across all M tokens in registers!
+//
+//   HM3_STAGE == 4 (local_size_x = 256):
+//     Grid: (M + 9) WGs.
+//     WGs 0..M-1: Hybrid subgroup-shuffle + shared Bitonic Top-8 (6 barriers @ 128 exp).
+//     WGs M..M+8: 9-WG parallel channel-partitioned WAR-safe `cell_va[2]` rollback
+//                 (supports both single-seq multi-slot rollback & multi_seq permutation).
+// ============================================================================
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef HM3_STAGE
+#define HM3_STAGE 0
+#endif
+
+#ifndef HAS_LOOP
+#define HAS_LOOP 0
+#endif
+
+#ifndef BATCH_M
+#define BATCH_M 4
+#endif
+
+#if HM3_STAGE == 0
+#define LOCAL_X 256u
+#define N_SG    8u
+#elif HM3_STAGE == 1
+#define LOCAL_X 256u
+#define N_SG    8u
+#elif HM3_STAGE == 2
+#define LOCAL_X 512u
+#define N_SG    16u
+#elif HM3_STAGE == 3
+#define LOCAL_X 128u
+#define N_SG    4u
+#else // HM3_STAGE == 4
+#define LOCAL_X 256u
+#define N_SG    8u
+#endif
+
+layout(local_size_x = LOCAL_X, local_size_y = 1, local_size_z = 1) in;
+
+// Non-coherent L1-cached buffer references (synchronized across stages by AGX_BARRIER_STRONG_USC)
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer ConstBufF32   { float     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer ConstBufVec4  { vec4      v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer ConstBufI32   { int       v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer ConstBufUvec2 { uvec2     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer ConstBufU64   { uint64_t  v[]; };
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer BufF32R       { float     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly  buffer BufVec4R      { vec4      v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer BufF32W       { float     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer BufVec4W      { vec4      v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer BufI32W       { int       v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8)  writeonly buffer BufF16Vec4W   { f16vec4   v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)            buffer BufF32RW      { float     v[]; };
+
+// Exact binary match with struct agx_w5_pass_desc (1152 B = 9 x 128B cache lines)
+#define PFLAG_POST_ATTN_ADD_RES (1u << 8)
+#define PFLAG_POST_ATTN_DO_NORM (1u << 9)
+#define PFLAG_MULTI_SEQ         (1u << 21)
+
+struct W5PassDesc {
+    uint64_t x_q_va;
+    uint64_t x_k_va;
+    uint64_t x_v_va;
+    uint64_t qkv_in_va[3];
+    uint64_t qkv_buf_va;
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t q_out_va;
+    uint64_t attn_out_va;
+    uint64_t wo_out_va;
+    uint64_t ffn_inp_va;
+    uint64_t k_dyn_va;
+    uint64_t v_dyn_va;
+    uint64_t router_logits_va;
+    uint64_t router_topk_va;
+    uint64_t router_topk_w_va;
+    uint64_t moe_inter_va;
+    uint64_t moe_out_va;
+    uint64_t h_msg_va;
+    uint64_t ctrl_cat_va[3];
+    uint64_t ctrl_gate_va[3];
+    uint64_t ctrl_gain_va[3];
+
+    uint64_t msg_state_va[2];
+    uint64_t msg_query_va;
+    uint64_t qkv_mix_cur_va;
+    uint64_t qkv_mix_bptrs_va;
+    uint64_t qkv_mix_query_va;
+    uint64_t ctrl_down_w_va[4];
+    uint64_t ctrl_gain_w_va[4];
+    uint64_t ctrl_forget_w_va[4];
+    uint64_t attn_norm_w_va[3];
+    uint64_t ffn_norm_w_va;
+
+    uint64_t w_attn_in_va;
+    uint64_t wk_byte_off;
+    uint64_t wv_byte_off;
+    uint64_t sink_proj_va;
+    uint64_t sinks_va;
+    uint64_t k_conv_proj_va;
+    uint64_t v_conv_proj_va;
+    uint64_t q_clip_va;
+    uint64_t r_clip_va;
+    uint64_t k_conv_w_va;
+    uint64_t v_conv_w_va;
+    uint64_t rel_bias_va;
+    uint64_t inp_pos_va;
+    uint64_t r_l_va;
+    uint64_t s_copy_va;
+    uint64_t cell_va[4];
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t k_store_va;
+    uint64_t v_store_va;
+    uint64_t k_idxs_va;
+    uint64_t v_idxs_va;
+    uint64_t rel_pos_va;
+    uint64_t base_mask_va;
+    uint64_t kq_mask_va;
+    uint64_t wo_va;
+
+    uint64_t attn_post_conv_w_va;
+    uint64_t attn_res_va;
+    uint64_t attn_bptrs_va;
+    uint64_t ffn_res_query_va;
+    uint64_t post_attn_mix_out_va;
+
+    uint64_t router_w_va;
+    uint64_t exp_probs_b_va;
+    uint64_t gu_exps_va;
+    uint64_t dn_exps_va;
+    uint64_t gu_slice_B;
+    uint64_t dn_slice_B;
+    uint64_t gu_scale_va;
+    uint64_t dn_scale_va;
+
+    uint64_t ffn_post_conv_w_va;
+    uint64_t next_cur_va;
+    uint64_t export_l_out_va;
+    uint64_t ffn_bptrs_va;
+    uint64_t next_attn_query_va;
+    uint64_t next_norm_w_va[3];
+    uint64_t next_mix_out_va[3];
+    uint64_t next_mix_export_va;
+
+    uint     flags;
+    uint     total_coal_rows;
+    uint     q_prefix_rows;
+    uint     wk_rows;
+    uint     wv_rows;
+    uint     q_row_off;
+    uint     qgate_row_off;
+    uint     r_row_off;
+    uint     sink_proj_wtype;
+    uint     qkv_mix_n_blocks;
+    uint     k_proj_wtype;
+    uint     k_proj_row_B;
+    uint     v_proj_wtype;
+    uint     v_proj_row_B;
+    uint     r_nb1_f32;
+    uint     k_nb1;
+    uint     k_nb2;
+    uint     v_nb1;
+    uint     v_nb2;
+    uint     k_store_nb1;
+    uint     v_store_nb1;
+    uint     k_ids_nb0;
+    uint     v_ids_nb0;
+    uint     n_rel;
+    uint     n_extent;
+    uint     n_kv;
+    uint     kq_mask_stride;
+    uint     bias_wtype;
+    uint     bias_nb1_B;
+    uint     post_attn_n_blocks;
+    uint     post_ffn_n_blocks;
+    uint     post_ffn_n_queries;
+    uint     router_wtype;
+    uint     router_row_B;
+    uint     n_expert;
+    uint     n_ff_exp;
+    float    kv_conv_res_scale;
+    float    post_conv_res_scale;
+    float    qk_clip;
+    float    rel_clip;
+    float    rms_eps;
+    float    log_scale_alpha;
+    float    inv_log_floor;
+    float    router_norm_eps;
+    float    router_w_scale;
+    float    situ_beta;
+    float    situ_linear_beta;
+    uint     sink_proj_row_B;
+    uint     n_tokens;
+    uint     rollback_slots;
+    uint     rollback_stride_f32;
+    uint     rel_qp_off;
+    uint64_t next_mix_f16_va[3];
+    uint     reserved[18];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W5PassDescBuf {
+    W5PassDesc d;
+};
+
+// Exact binary match with struct agx_w5_persist_push (24 B)
+layout(push_constant) uniform PushArgs {
+    uint64_t descs_va;
+    uint64_t barrier_va;
+    uint     n_passes;
+    uint     n_wg;
+} pc;
+
+#define D_FLD(va, f) (W5PassDescBuf(va).d.f)
+
+// ============================================================================
+// HM3_STAGE == 0: Parallel M-WG (HAS_LOOP=0) or 2*M-WG (HAS_LOOP=1)
+//   stage_post_attn + residual + ffn_depth_mix + (ffn_norm | FFN ctrl norm_cat)
+// ============================================================================
+#if HM3_STAGE == 0
+
+shared float    sh_cur[2304];    // 9,216 B
+shared float    sh_red[2][8];    //    64 B
+shared float    sh_inv_rms[16];  //    64 B
+shared float    sh_prob[16];     //    64 B
+shared uint64_t sh_bva[16];      //   128 B (covers all B <= 15 blocks without bptrs fallback!)
+
+float wg_sum1_256(float val, uint sg, uint ln) {
+    float s = subgroupAdd(val);
+    if (ln == 0u) sh_red[0][sg] = s;
+    barrier();
+    if (sg == 0u) {
+        float t = subgroupAdd((ln < 8u) ? sh_red[0][ln] : 0.0);
+        if (ln == 0u) sh_red[0][0] = t;
+    }
+    barrier();
+    float res = sh_red[0][0];
+    barrier();
+    return res;
+}
+
+vec2 wg_sum2_256(vec2 v, uint sg, uint ln) {
+    vec2 s = vec2(subgroupAdd(v.x), subgroupAdd(v.y));
+    if (ln == 0u) {
+        sh_red[0][sg] = s.x;
+        sh_red[1][sg] = s.y;
+    }
+    barrier();
+    if (sg < 2u) {
+        float t = subgroupAdd((ln < 8u) ? sh_red[sg][ln] : 0.0);
+        if (ln == 0u) sh_red[sg][0] = t;
+    }
+    barrier();
+    vec2 res = vec2(sh_red[0][0], sh_red[1][0]);
+    barrier();
+    return res;
+}
+
+void main() {
+    const uint     wg         = gl_WorkGroupID.x;
+    const uint     tid        = gl_LocalInvocationID.x;
+    const uint     sg         = tid >> 5u;
+    const uint     ln         = tid & 31u;
+    const uint64_t desc_va    = pc.descs_va;
+    const uint     n_tok      = min(D_FLD(desc_va, n_tokens), 8u);
+    const uint     D          = 2304u;
+    const uint     D4         = 576u;
+    const float    inv_D      = 1.0 / 2304.0;
+    const float    inv_sqrt_D = 0.020833333333333332;
+
+#if HAS_LOOP == 1
+    if (wg >= 2u * n_tok) return;
+    if (wg >= n_tok) {
+        // Folded FFN ctrl norm_cat second half: unweighted RMSNorm(h_msg[tok*4 + 3]) -> ctrl_cat[0][tok*2 + 1]
+        const uint     tok    = wg - n_tok;
+        const uint64_t src_va = D_FLD(desc_va, h_msg_va) + uint64_t((tok * 4u + 3u) * D) * 4ul;
+        const uint64_t dst_va = D_FLD(desc_va, ctrl_cat_va)[0] + uint64_t((tok * 2u + 1u) * D) * 4ul;
+        BufVec4R sb = BufVec4R(src_va);
+        BufVec4W db = BufVec4W(dst_va);
+        float ss = 0.0;
+        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+            vec4 v = sb.v[i4];
+            uint b = i4 << 2u;
+            sh_cur[b + 0u] = v.x;
+            sh_cur[b + 1u] = v.y;
+            sh_cur[b + 2u] = v.z;
+            sh_cur[b + 3u] = v.w;
+            ss += dot(v, v);
+        }
+        float rms = inversesqrt(wg_sum1_256(ss, sg, ln) * inv_D + 1e-6);
+        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+            uint b = i4 << 2u;
+            db.v[i4] = vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]) * rms;
+        }
+        return;
+    }
+#else
+    if (wg >= n_tok) return;
+#endif
+
+    const uint     tok   = wg;
+    const uint64_t tok_B = uint64_t(tok * D) * 4ul;
+
+    float ss_cur = 0.0;
+    {
+        const uint     flags        = D_FLD(desc_va, flags);
+        const bool     multi_seq    = (flags & PFLAG_MULTI_SEQ) != 0u;
+        const int      src_cell     = max(ConstBufI32(D_FLD(desc_va, s_copy_va)).v[multi_seq ? tok : 0u], 0);
+        const uint64_t hist_cell_va = D_FLD(desc_va, r_l_va) + uint64_t(src_cell) * uint64_t(D_FLD(desc_va, r_nb1_f32)) * 4ul;
+        const bool     add_res      = ((flags & PFLAG_POST_ATTN_ADD_RES) != 0u) && (D_FLD(desc_va, attn_res_va) != 0ul);
+        const uint64_t res_va       = D_FLD(desc_va, attn_res_va) + tok_B;
+        const float    res_sc       = D_FLD(desc_va, post_conv_res_scale);
+        const bool     need_past    = multi_seq || (tok < 3u);
+        BufF32R        src_b        = BufF32R(D_FLD(desc_va, wo_out_va));
+        ConstBufVec4   cwb          = ConstBufVec4(D_FLD(desc_va, attn_post_conv_w_va));
+        BufF32W        out_b        = BufF32W(D_FLD(desc_va, ffn_inp_va) + tok_B);
+
+        for (uint ch = tid; ch < D; ch += LOCAL_X) {
+            float p0 = 0.0, p1 = 0.0, p2 = 0.0;
+            if (need_past) {
+                BufF32R pb = BufF32R(hist_cell_va + uint64_t((2048u + ch) * 3u) * 4ul);
+                p0 = pb.v[0]; p1 = pb.v[1]; p2 = pb.v[2];
+            }
+            float x3 = (multi_seq || tok < 3u) ? ((multi_seq || tok == 0u) ? p0 : ((tok == 1u) ? p1 : p2))
+                                               : src_b.v[(tok - 3u) * D + ch];
+            float x2 = (multi_seq || tok < 2u) ? ((multi_seq || tok == 0u) ? p1 : p2)
+                                               : src_b.v[(tok - 2u) * D + ch];
+            float x1 = (multi_seq || tok < 1u) ? p2
+                                               : src_b.v[(tok - 1u) * D + ch];
+            float x0 = src_b.v[tok * D + ch];
+            vec4  cw = cwb.v[ch];
+            float out_v = (x0 + (x3 * cw.x + x2 * cw.y + x1 * cw.z + x0 * cw.w)) * res_sc;
+            if (add_res) out_v += BufF32R(res_va).v[ch];
+            sh_cur[ch] = out_v;
+            ss_cur += out_v * out_v;
+            out_b.v[ch] = out_v;
+        }
+    }
+
+    const uint B = D_FLD(desc_va, post_attn_n_blocks);
+    const uint S = B + 1u;
+    if (tid < B && tid < 16u) {
+        sh_bva[tid] = ConstBufU64(D_FLD(desc_va, attn_bptrs_va)).v[tid] + tok_B;
+    }
+    barrier();
+
+    {
+        ConstBufVec4 qb = ConstBufVec4(D_FLD(desc_va, ffn_res_query_va));
+        for (uint s = 0u; s < B; ++s) {
+            vec2     acc = vec2(0.0);
+            BufVec4R xb  = BufVec4R(sh_bva[s]);
+            for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+                vec4 xv = xb.v[i4];
+                acc.x += dot(xv, xv);
+                acc.y += dot(xv, qb.v[i4]);
+            }
+            vec2 tot = wg_sum2_256(acc, sg, ln);
+            if (tid == 0u) {
+                float ir = inversesqrt(tot.x * inv_D + 1e-6);
+                sh_inv_rms[s] = ir;
+                sh_prob[s]    = tot.y * ir * inv_sqrt_D;
+            }
+        }
+        {
+            vec2 acc = vec2(ss_cur, 0.0);
+            for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+                uint b  = i4 << 2u;
+                vec4 xv = vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]);
+                acc.y += dot(xv, qb.v[i4]);
+            }
+            vec2 tot = wg_sum2_256(acc, sg, ln);
+            if (tid == 0u) {
+                float ir = inversesqrt(tot.x * inv_D + 1e-6);
+                sh_inv_rms[B] = ir;
+                sh_prob[B]    = tot.y * ir * inv_sqrt_D;
+            }
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float m = sh_prob[0];
+        for (uint s = 1u; s < S; ++s) m = max(m, sh_prob[s]);
+        float sum_e = 0.0;
+        for (uint s = 0u; s < S; ++s) {
+            float e = exp(sh_prob[s] - m);
+            sh_prob[s] = e;
+            sum_e += e;
+        }
+        float is = 1.0 / sum_e;
+        for (uint s = 0u; s < S; ++s) sh_prob[s] = (sh_prob[s] * is) * sh_inv_rms[s];
+    }
+    barrier();
+
+    const float wb = sh_prob[B];
+#if HAS_LOOP == 0
+    const bool  do_norm = (D_FLD(desc_va, flags) & PFLAG_POST_ATTN_DO_NORM) != 0u;
+#endif
+    float ss_y = 0.0;
+    {
+        BufVec4W db = BufVec4W(D_FLD(desc_va, post_attn_mix_out_va) + tok_B);
+        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+            uint b  = i4 << 2u;
+            vec4 yv = wb * vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]);
+            for (uint s = 0u; s < B; ++s) {
+                yv += sh_prob[s] * BufVec4R(sh_bva[s]).v[i4];
+            }
+            sh_cur[b + 0u] = yv.x;
+            sh_cur[b + 1u] = yv.y;
+            sh_cur[b + 2u] = yv.z;
+            sh_cur[b + 3u] = yv.w;
+#if HAS_LOOP == 1
+            db.v[i4] = yv;
+            ss_y += dot(yv, yv);
+#else
+            if (do_norm) {
+                ss_y += dot(yv, yv);
+            } else {
+                db.v[i4] = yv;
+            }
+#endif
+        }
+    }
+
+#if HAS_LOOP == 1
+    {
+        float    rms_c = inversesqrt(wg_sum1_256(ss_y, sg, ln) * inv_D + 1e-6);
+        BufVec4W cb0   = BufVec4W(D_FLD(desc_va, ctrl_cat_va)[0] + uint64_t(tok * 2u * D) * 4ul);
+        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+            uint b = i4 << 2u;
+            cb0.v[i4] = vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]) * rms_c;
+        }
+    }
+#else
+    if (do_norm) {
+        float          rms      = inversesqrt(wg_sum1_256(ss_y, sg, ln) * inv_D + D_FLD(desc_va, rms_eps));
+        BufVec4W       db       = BufVec4W(D_FLD(desc_va, post_attn_mix_out_va) + tok_B);
+        ConstBufVec4   nw       = ConstBufVec4(D_FLD(desc_va, ffn_norm_w_va));
+        const uint64_t f16_base = D_FLD(desc_va, next_mix_f16_va)[0];
+        BufF16Vec4W    fb       = BufF16Vec4W(f16_base + uint64_t(tok * D) * 2ul);
+        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+            uint b  = i4 << 2u;
+            vec4 ov = (vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]) * rms) * nw.v[i4];
+            db.v[i4] = ov;
+            if (f16_base != 0ul) fb.v[i4] = f16vec4(ov);
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// HM3_STAGE == 1: High-Occupancy 64-WG x 256T (8 SGs/row) F32 FFN ctrl_down[3]
+//   64 rows x K=4608 (1152 vec4s = 4*256 + 128), 2x DRAM prefetch, 1-pass M<=8!
+// ============================================================================
+#elif HM3_STAGE == 1
+
+shared float sh_red[BATCH_M][8]; // <= 256 B
+
+void main() {
+    const uint     row     = gl_WorkGroupID.x;
+    const uint     tid     = gl_LocalInvocationID.x;
+    const uint     sg      = tid >> 5u;
+    const uint     ln      = tid & 31u;
+    if (row >= 64u) return;
+
+    const uint64_t desc_va = pc.descs_va;
+    const uint     n_tok   = min(D_FLD(desc_va, n_tokens), 8u);
+    BufVec4R       xb      = BufVec4R(D_FLD(desc_va, ctrl_cat_va)[0]);
+    ConstBufVec4   wb      = ConstBufVec4(D_FLD(desc_va, ctrl_down_w_va)[3] + uint64_t(row) * 4608ul * 4ul);
+
+    float acc[BATCH_M];
+    [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) acc[m] = 0.0;
+
+    // Unified branchless 2x software-pipelined DRAM prefetch across K4 = 1152 (4*256 + 128)
+    vec4 w_cur = wb.v[tid];
+    [[dont_unroll]] for (uint k_cur = tid; k_cur < 1152u; k_cur += 256u) {
+        const vec4 w_nxt = wb.v[min(k_cur + 256u, 1151u)];
+        [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) {
+            const uint tm = (m < n_tok) ? m : 0u;
+            acc[m] += dot(w_cur, xb.v[tm * 1152u + k_cur]);
+        }
+        w_cur = w_nxt;
+    }
+
+    // Subgroup -> WG reduction across 8 SGs
+    [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) {
+        float s = subgroupAdd(acc[m]);
+        if (ln == 0u) sh_red[m][sg] = s;
+    }
+    barrier();
+
+    if (sg == 0u && ln < BATCH_M && ln < n_tok) {
+        float tot = (sh_red[ln][0] + sh_red[ln][1]) + (sh_red[ln][2] + sh_red[ln][3])
+                  + (sh_red[ln][4] + sh_red[ln][5]) + (sh_red[ln][6] + sh_red[ln][7]);
+        BufF32W(D_FLD(desc_va, ctrl_gate_va)[0]).v[ln * 64u + row] = tot;
+    }
+}
+
+// ============================================================================
+// HM3_STAGE == 2: Fused FFN ctrl_up_mix + FFN RMSNorm -> x_q + x_q_f16
+//   M WGs x 512T (16 SGs/core), ZERO SLC round-trip!
+// ============================================================================
+#elif HM3_STAGE == 2
+
+shared float sh_cur[2304]; // 9,216 B
+shared float sh_h[64];     //   256 B
+shared float sh_red[16];   //    64 B
+
+void main() {
+    const uint     tok     = gl_WorkGroupID.x;
+    const uint     tid     = gl_LocalInvocationID.x;
+    const uint     sg      = tid >> 5u;
+    const uint     ln      = tid & 31u;
+    const uint64_t desc_va = pc.descs_va;
+    const uint     n_tok   = min(D_FLD(desc_va, n_tokens), 8u);
+    if (tok >= n_tok) return;
+
+    const uint  D     = 2304u;
+    const uint  D4    = 576u;
+    const float inv_D = 1.0 / 2304.0;
+
+    // Load ffn_ctrl_h[tok][0..63] into SRAM
+    if (tid < 64u) {
+        sh_h[tid] = BufF32R(D_FLD(desc_va, ctrl_gate_va)[0]).v[tok * 64u + tid];
+    }
+    barrier();
+
+    const uint     r_sg        = ln >> 3u;           // 0..3 (4 rows/sg)
+    const uint     l8          = ln & 7u;            // 0..7 (8 lanes x 8 floats = 64)
+    const uint     row_in_step = sg * 4u + r_sg;     // 0..63 (64 rows/step -> 36 exact steps!)
+    const uint     k0          = l8 * 4u;
+    const uint     k1          = (l8 + 8u) * 4u;
+    const vec4     x0          = vec4(sh_h[k0], sh_h[k0 + 1u], sh_h[k0 + 2u], sh_h[k0 + 3u]);
+    const vec4     x1          = vec4(sh_h[k1], sh_h[k1 + 1u], sh_h[k1 + 2u], sh_h[k1 + 3u]);
+
+    const uint64_t tok_B       = uint64_t(tok * D) * 4ul;
+    const uint64_t gw_base     = D_FLD(desc_va, ctrl_gain_w_va)[3];
+    const uint64_t fw_base     = D_FLD(desc_va, ctrl_forget_w_va)[3];
+    BufF32R        cur_b       = BufF32R(D_FLD(desc_va, qkv_in_va)[0] + tok_B);
+    BufF32R        msg_b       = BufF32R(D_FLD(desc_va, h_msg_va) + uint64_t((tok * 4u + 3u) * D) * 4ul);
+
+    float ss = 0.0;
+    for (uint row = row_in_step; row < D; row += 64u) {
+        const uint64_t row_off = uint64_t(row) * 256ul;
+        ConstBufVec4   gw      = ConstBufVec4(gw_base + row_off);
+        ConstBufVec4   fw      = ConstBufVec4(fw_base + row_off);
+        vec4 g0 = gw.v[l8];
+        vec4 g1 = gw.v[l8 + 8u];
+        vec4 f0 = fw.v[l8];
+        vec4 f1 = fw.v[l8 + 8u];
+        float dg = dot(g0, x0) + dot(g1, x1);
+        float df = dot(f0, x0) + dot(f1, x1);
+        dg += subgroupShuffleXor(dg, 1u);
+        dg += subgroupShuffleXor(dg, 2u);
+        dg += subgroupShuffleXor(dg, 4u);
+        df += subgroupShuffleXor(df, 1u);
+        df += subgroupShuffleXor(df, 2u);
+        df += subgroupShuffleXor(df, 4u);
+        if (l8 == 0u) {
+            float cv = cur_b.v[row];
+            float mv = msg_b.v[row];
+            float yv = (cv - tanh(df) * cv) + tanh(dg) * mv;
+            sh_cur[row] = yv;
+            ss += yv * yv;
+        }
+    }
+
+    // 512T (16-SG) sum-of-squares reduction + fused weighted FFN RMSNorm -> x_q + x_q_f16
+    float sg_ss = subgroupAdd(ss);
+    if (ln == 0u) sh_red[sg] = sg_ss;
+    barrier();
+    if (sg == 0u) {
+        float t = subgroupAdd((ln < 16u) ? sh_red[ln] : 0.0);
+        if (ln == 0u) sh_red[0] = t;
+    }
+    barrier();
+
+    const float    rms      = inversesqrt(sh_red[0] * inv_D + D_FLD(desc_va, rms_eps));
+    ConstBufVec4   nw       = ConstBufVec4(D_FLD(desc_va, ffn_norm_w_va));
+    BufVec4W       db       = BufVec4W(D_FLD(desc_va, x_q_va) + tok_B);
+    const uint64_t f16_base = D_FLD(desc_va, next_mix_f16_va)[0];
+    BufF16Vec4W    fb       = BufF16Vec4W(f16_base + uint64_t(tok * D) * 2ul);
+
+    for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+        uint b  = i4 << 2u;
+        vec4 ov = (vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]) * rms) * nw.v[i4];
+        db.v[i4] = ov;
+        if (f16_base != 0ul) fb.v[i4] = f16vec4(ov);
+    }
+}
+
+// ============================================================================
+// HM3_STAGE == 3: High-Occupancy 128-WG x 128T (4 SGs/row, 100% 40-core!)
+//   F32 / F16 / BF16 Router GEMM (n_expert x 2304) -> router_logits_va
+//   2x DRAM prefetch reading each weight ONCE across all M tokens in registers!
+// ============================================================================
+#elif HM3_STAGE == 3
+
+shared float sh_red[BATCH_M][4]; // <= 128 B
+
+vec4 decode_bf16_uvec2(uvec2 p) {
+    return vec4(
+        uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+        uintBitsToFloat(p.x & 0xFFFF0000u),
+        uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+        uintBitsToFloat(p.y & 0xFFFF0000u));
+}
+
+void main() {
+    const uint     wg      = gl_WorkGroupID.x;
+    const uint     tid     = gl_LocalInvocationID.x;
+    const uint     sg      = tid >> 5u;
+    const uint     ln      = tid & 31u;
+    if (wg >= 128u) return;
+
+    const uint64_t desc_va = pc.descs_va;
+    const uint     n_exp   = D_FLD(desc_va, n_expert);
+    if (wg >= n_exp) return;
+
+    const uint     n_tok   = min(D_FLD(desc_va, n_tokens), 8u);
+    const uint     rw_wt   = D_FLD(desc_va, router_wtype);
+    const uint64_t x_base  = D_FLD(desc_va, x_q_va);
+#if BATCH_M > 5
+    BufVec4R       xb      = BufVec4R(x_base);
+#endif
+
+    for (uint row = wg; row < n_exp; row += 128u) {
+        const uint64_t r_va = D_FLD(desc_va, router_w_va) + uint64_t(row) * uint64_t(D_FLD(desc_va, router_row_B));
+        float acc[BATCH_M];
+        [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) acc[m] = 0.0;
+
+        // Branch on weight type ONCE outside the branchless 2x-prefetched K loop (K4 = 576)
+        if (rw_wt == 2u) {
+            ConstBufUvec2 wb = ConstBufUvec2(r_va);
+            uvec2 p_cur = wb.v[tid];
+            [[dont_unroll]] for (uint k_cur = tid; k_cur < 576u; k_cur += 128u) {
+                const uvec2 p_nxt = wb.v[min(k_cur + 128u, 575u)];
+                const vec4  wv    = decode_bf16_uvec2(p_cur);
+#if BATCH_M <= 5
+                uint64_t xp = x_base + uint64_t(k_cur) * 16ul;
+                [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) {
+                    acc[m] += dot(wv, BufVec4R(xp).v[0]);
+                    if (m + 1u < n_tok) xp += 9216ul; // 576 * 16B
+                }
+#else
+                [[dont_unroll]] for (uint m = 0u; m < n_tok; ++m) {
+                    acc[m] += dot(wv, xb.v[m * 576u + k_cur]);
+                }
+#endif
+                p_cur = p_nxt;
+            }
+        } else if (rw_wt == 0u) {
+            ConstBufVec4 wb = ConstBufVec4(r_va);
+            vec4 w_cur = wb.v[tid];
+            [[dont_unroll]] for (uint k_cur = tid; k_cur < 576u; k_cur += 128u) {
+                const vec4 w_nxt = wb.v[min(k_cur + 128u, 575u)];
+#if BATCH_M <= 5
+                uint64_t xp = x_base + uint64_t(k_cur) * 16ul;
+                [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) {
+                    acc[m] += dot(w_cur, BufVec4R(xp).v[0]);
+                    if (m + 1u < n_tok) xp += 9216ul;
+                }
+#else
+                [[dont_unroll]] for (uint m = 0u; m < n_tok; ++m) {
+                    acc[m] += dot(w_cur, xb.v[m * 576u + k_cur]);
+                }
+#endif
+                w_cur = w_nxt;
+            }
+        } else {
+            ConstBufUvec2 wb = ConstBufUvec2(r_va);
+            uvec2 p_cur = wb.v[tid];
+            [[dont_unroll]] for (uint k_cur = tid; k_cur < 576u; k_cur += 128u) {
+                const uvec2 p_nxt = wb.v[min(k_cur + 128u, 575u)];
+                const vec4  wv    = vec4(unpackHalf2x16(p_cur.x), unpackHalf2x16(p_cur.y));
+#if BATCH_M <= 5
+                uint64_t xp = x_base + uint64_t(k_cur) * 16ul;
+                [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) {
+                    acc[m] += dot(wv, BufVec4R(xp).v[0]);
+                    if (m + 1u < n_tok) xp += 9216ul;
+                }
+#else
+                [[dont_unroll]] for (uint m = 0u; m < n_tok; ++m) {
+                    acc[m] += dot(wv, xb.v[m * 576u + k_cur]);
+                }
+#endif
+                p_cur = p_nxt;
+            }
+        }
+
+        [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) {
+            float s = subgroupAdd(acc[m]);
+            if (ln == 0u) sh_red[m][sg] = s;
+        }
+        barrier();
+
+        if (sg == 0u && ln < BATCH_M && ln < n_tok) {
+            BufF32W(D_FLD(desc_va, router_logits_va)).v[ln * n_exp + row] =
+                (sh_red[ln][0] + sh_red[ln][1]) + (sh_red[ln][2] + sh_red[ln][3]);
+        }
+        if (row + 128u < n_exp) barrier();
+    }
+}
+
+// ============================================================================
+// HM3_STAGE == 4: Parallel Subgroup-Shuffle Bitonic Top-8 (WGs 0..M-1)
+//               + 9-WG Parallel WAR-Safe `cell_va[2]` Rollback (WGs M..M+8)
+// ============================================================================
+#else // HM3_STAGE == 4
+
+shared float sh_buf[2048]; // 8,192 B: Top-8 [0..255]=val, [256..511]=prob | Rollback [0..2047]=p1/p2
+shared int   sh_idx[256];  // 1,024 B: Top-8 expert indices
+
+float eval_conv4_tap_r(uint64_t src_va, uint D, uint ch, uint t, float p0, float p1, float p2, uint lag) {
+    if (t >= lag) return BufF32R(src_va).v[(t - lag) * D + ch];
+    uint idx = 3u - (lag - t);
+    return (idx == 0u) ? p0 : ((idx == 1u) ? p1 : p2);
+}
+
+void main() {
+    const uint     wg      = gl_WorkGroupID.x;
+    const uint     tid     = gl_LocalInvocationID.x;
+    const uint64_t desc_va = pc.descs_va;
+    const uint     n_tok   = min(D_FLD(desc_va, n_tokens), 8u);
+
+    if (wg < n_tok) {
+        // Hybrid Subgroup-Shuffle + Shared Bitonic Top-8 (only 6 barriers @ n_exp=128 vs 28!)
+        const uint     tok       = wg;
+        const uint     n_exp     = D_FLD(desc_va, n_expert);
+        uint           n_pad     = 32u;
+        while (n_pad < n_exp) n_pad <<= 1u;
+
+        const uint64_t logits_va = D_FLD(desc_va, router_logits_va) + uint64_t(tok * n_exp) * 4ul;
+        const uint64_t bias_va   = D_FLD(desc_va, exp_probs_b_va);
+
+        float my_v = uintBitsToFloat(0xFF800000u);
+        int   my_i = int(0x40000000u + tid);
+        if (tid < n_exp) {
+            float x = BufF32R(logits_va).v[tid];
+            float p = 1.0 / (1.0 + exp(-x));
+            float s = (bias_va != 0ul) ? (p + ConstBufF32(bias_va).v[tid]) : p;
+            sh_buf[256u + tid] = p;
+            my_v = s;
+            my_i = int(tid);
+        } else if (tid < n_pad) {
+            sh_buf[256u + tid] = 0.0;
+        }
+
+        // Stages k = 2, 4, 8, 16, 32: 100% pure-register subgroupShuffleXor (ZERO barriers!)
+        [[unroll]] for (uint k = 2u; k <= 32u; k <<= 1u) {
+            [[unroll]] for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                float oth_v       = subgroupShuffleXor(my_v, j);
+                int   oth_i       = subgroupShuffleXor(my_i, j);
+                bool  want_before = (((tid & j) == 0u) == ((tid & k) == 0u));
+                bool  my_before   = (my_v > oth_v) || (my_v == oth_v && my_i < oth_i);
+                if (my_before != want_before) {
+                    my_v = oth_v;
+                    my_i = oth_i;
+                }
+            }
+        }
+
+        // Stages k = 64 .. n_pad: cross-subgroup shared steps followed by intra-subgroup shuffle steps
+        for (uint k = 64u; k <= n_pad; k <<= 1u) {
+            for (uint j = k >> 1u; j >= 32u; j >>= 1u) {
+                sh_buf[tid] = my_v;
+                sh_idx[tid] = my_i;
+                barrier();
+                if (tid < n_pad) {
+                    uint  partner     = tid ^ j;
+                    float oth_v       = sh_buf[partner];
+                    int   oth_i       = sh_idx[partner];
+                    bool  want_before = (((tid & j) == 0u) == ((tid & k) == 0u));
+                    bool  my_before   = (my_v > oth_v) || (my_v == oth_v && my_i < oth_i);
+                    if (my_before != want_before) {
+                        my_v = oth_v;
+                        my_i = oth_i;
+                    }
+                }
+                barrier();
+            }
+            [[unroll]] for (uint j = 16u; j > 0u; j >>= 1u) {
+                float oth_v       = subgroupShuffleXor(my_v, j);
+                int   oth_i       = subgroupShuffleXor(my_i, j);
+                bool  want_before = (((tid & j) == 0u) == ((tid & k) == 0u));
+                bool  my_before   = (my_v > oth_v) || (my_v == oth_v && my_i < oth_i);
+                if (my_before != want_before) {
+                    my_v = oth_v;
+                    my_i = oth_i;
+                }
+            }
+        }
+
+        if (tid < 8u) {
+            sh_idx[tid] = my_i;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float sum_p = 0.0;
+            for (uint k = 0u; k < 8u; ++k) sum_p += sh_buf[256u + uint(sh_idx[k])];
+            float inv_s = 1.0 / (sum_p + D_FLD(desc_va, router_norm_eps));
+            float w_sc  = D_FLD(desc_va, router_w_scale);
+            BufI32W idb = BufI32W(D_FLD(desc_va, router_topk_va)   + uint64_t(tok * 8u) * 4ul);
+            BufF32W wb  = BufF32W(D_FLD(desc_va, router_topk_w_va) + uint64_t(tok * 8u) * 4ul);
+            for (uint k = 0u; k < 8u; ++k) {
+                int eid = sh_idx[k];
+                idb.v[k] = eid;
+                wb.v[k]  = (sh_buf[256u + uint(eid)] * inv_s) * w_sc;
+            }
+        }
+        return;
+    }
+
+    // WGs n_tok .. n_tok + 8: 9-WG Parallel Channel-Partitioned WAR-Safe cell_va[2] Rollback Store
+    const uint rb_wg = wg - n_tok;
+    if (rb_wg >= 9u) return;
+
+    const uint64_t cell_va = D_FLD(desc_va, cell_va)[2];
+    if (cell_va == 0ul) return;
+
+    const uint     D           = 2304u;
+    const uint     ch_base     = rb_wg * 256u;
+    const uint64_t conv_src_va = D_FLD(desc_va, wo_out_va);
+    const uint64_t r_l_va      = D_FLD(desc_va, r_l_va);
+    const uint64_t s_copy_va   = D_FLD(desc_va, s_copy_va);
+    const uint     r_nb1_f32   = D_FLD(desc_va, r_nb1_f32);
+    const bool     multi_seq   = (D_FLD(desc_va, flags) & PFLAG_MULTI_SEQ) != 0u;
+
+    if (multi_seq) {
+        // WAR-safe multi-sequence rollback on disjoint channels [ch_base .. ch_base + 255]:
+        // Buffer (p1, p2) across all M sequences in sh_buf[2048] BEFORE writing any cell_va[t].
+        const uint c_loc  = tid & 127u;
+        const uint half_p = tid >> 7u; // 0 -> p1, 1 -> p2
+        for (uint sub = 0u; sub < 256u; sub += 128u) {
+            const uint ch = ch_base + sub + c_loc;
+            for (uint t = 0u; t < n_tok; ++t) {
+                const int      sc  = max(ConstBufI32(s_copy_va).v[t], 0);
+                const uint64_t pva = r_l_va + uint64_t(sc) * uint64_t(r_nb1_f32) * 4ul
+                                   + uint64_t((2048u + ch) * 3u) * 4ul;
+                sh_buf[tid * 8u + t] = BufF32RW(pva).v[1u + half_p];
+            }
+            barrier();
+            if (tid < 128u) {
+                for (uint t = 0u; t < n_tok; ++t) {
+                    const uint64_t dst_va = cell_va
+                        + uint64_t(t) * uint64_t(r_nb1_f32) * 4ul
+                        + uint64_t(ch * 3u) * 4ul;
+                    BufF32RW cb = BufF32RW(dst_va);
+                    cb.v[0] = sh_buf[tid * 8u + t];
+                    cb.v[1] = sh_buf[(128u + tid) * 8u + t];
+                    cb.v[2] = BufF32R(conv_src_va).v[t * D + ch];
+                }
+            }
+            barrier();
+        }
+        return;
+    }
+
+    // Single-sequence multi-slot rollback (1 channel per thread, p0/p1/p2 buffered in registers)
+    const int      src_cell     = max(ConstBufI32(s_copy_va).v[0], 0);
+    const uint64_t hist_cell_va = r_l_va + uint64_t(src_cell) * uint64_t(r_nb1_f32) * 4ul;
+    const uint     Kw           = min(D_FLD(desc_va, rollback_slots), n_tok);
+    const uint     rb_stride    = D_FLD(desc_va, rollback_stride_f32);
+    const uint     ch           = ch_base + tid;
+    const uint64_t past_va      = hist_cell_va + uint64_t((2048u + ch) * 3u) * 4ul;
+    BufF32RW       pb           = BufF32RW(past_va);
+    const float    p0 = pb.v[0], p1 = pb.v[1], p2 = pb.v[2];
+    for (uint w = 0u; w < Kw; ++w) {
+        const uint     slot        = (Kw - 1u) - w;
+        const uint     t_end       = (n_tok - Kw) + w;
+        const uint64_t dst_slot_va = cell_va
+            + uint64_t(slot) * uint64_t(rb_stride) * 4ul
+            + uint64_t(ch * 3u) * 4ul;
+        BufF32RW cb = BufF32RW(dst_slot_va);
+        cb.v[0] = eval_conv4_tap_r(conv_src_va, D, ch, t_end, p0, p1, p2, 2u);
+        cb.v[1] = eval_conv4_tap_r(conv_src_va, D, ch, t_end, p0, p1, p2, 1u);
+        cb.v[2] = BufF32R(conv_src_va).v[t_end * D + ch];
+    }
+}
+
+#endif

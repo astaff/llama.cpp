@@ -1,4 +1,6 @@
 #include "agx-inkling2.h"
+#include "agx-inkling2-w17-hm3.h"
+#include "agx-inkling2-w17-hm4.h"
 #include "agx-graph-exec.h"
 #include "agx-gemm.h"
 #include "agx-kv-hybrid.h"
@@ -1569,6 +1571,8 @@ struct agx_inkling2_engine {
     bool               w5_hybrid_ok[2]               = {};
     bool               w5_hybrid_m_tried             = false;
     bool               w5_hybrid_m_ok                = false;
+    agx_w17_hm3_kernels w17_hm3;
+    agx_w17_hm4_kernels w17_hm4;
 
     agx_w4_bound_model        w4_model;
     agx_bo *                  dspark_scratch_bo = nullptr;
@@ -1988,6 +1992,8 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
         eng->k_w9_attn_in_m5_f16 = compile_ain_m("agx_w15_attn_in_m5_f16", "BATCH_M=5");
         eng->k_w9_attn_in_m8_f16 = compile_ain_m("agx_w15_attn_in_m8_f16", "BATCH_M=8");
     }
+    agx_w17_hm3_compile(comp, &eng->w17_hm3);
+    agx_w17_hm4_compile(comp, &eng->w17_hm4);
     eng->w5_hybrid_m_ok = eng->k_w5_hybrid_post_attn_rtr_m[0][0] &&
                           eng->k_w5_hybrid_post_attn_rtr_m[0][1] &&
                           eng->k_w5_hybrid_post_attn_rtr_m[0][2] &&
@@ -6826,7 +6832,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 if (!d.ffn_bptrs_va) return false;
             }
 
-            const bool fuse_wo = (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
+            const bool fuse_wo = !eng->w17_hm3.ok && (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
                                  (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
             d.flags = (P.is_swa         ? AGX_W5_PFLAG_IS_SWA            : 0u) |
                       (need_qkv_mix     ? AGX_W5_PFLAG_NEED_QKV_MIX      : 0u) |
@@ -7052,7 +7058,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
 
             // Stage 1b: FlashAttention (+ fused FWHT64 + sigmoid(qgate) + OUT_F16!) -> slc->attn_out
             const uint64_t qgate_cont_va  = need_pack_qgate ? L.qgate_compact : raw_va[1];
-            const bool     use_w10_wo_f16 = (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
+            const bool     use_w10_wo_f16 = !eng->w17_hm3.ok && (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
                                             (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
             {
                 const uint32_t n_str = G.n_stream;
@@ -7168,8 +7174,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 }
             }
 
-            // Stage 1c (Fused W_o) + Stage 2a + FFN Loop Ctrl + Stage 2b (Router): 40-WG x 256T M=2..8 Hybrid
-            {
+            // Stage 1c (Fused W_o) + Stage 2a + FFN Loop Ctrl + Stage 2b (Router):
+            // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=3)
+            if (eng->w17_hm3.ok) {
+                if (!agx_w17_hm3_dispatch(stream, &eng->w17_hm3, w5m_descs_gpu_va, v, M, P.has_loop)) {
+                    return false;
+                }
+            } else {
                 agx_w5_persist_push ppc{};
                 ppc.descs_va   = w5m_descs_gpu_va + (uint64_t) v * sizeof(agx_w5_pass_desc);
                 ppc.barrier_va = slc->sense_barrier_va;
@@ -7230,18 +7241,25 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 }
             }
 
-            // Stage 3b -> NEXT PASS Stage 0a FUSED: 40-WG loop ctrl OR (M+1)-WG parallel non-loop transition
+            // Stage 3b -> NEXT PASS Stage 0a FUSED:
+            // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=4)
             const bool next_has_loop = (v < 47u && G.passes[v + 1u].has_loop);
-            agx_w5_persist_push ppc{};
-            ppc.descs_va   = w5m_descs_gpu_va + (uint64_t) v * sizeof(agx_w5_pass_desc);
-            ppc.barrier_va = slc->sense_barrier_va;
-            ppc.n_passes   = 1u;
-            ppc.n_wg       = next_has_loop ? 40u : (M + 1u);
-            const agx_kernel * k_pffn = next_has_loop ? eng->k_w5_hybrid_post_ffn_ctrl_m[M == 5u ? 1u : 0u]
-                                                      : eng->k_w5_hybrid_post_ffn_nl_m;
-            if (!agx_cdm_dispatch(stream, k_pffn, ppc.n_wg, 1u, 1u,
-                                  &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
-                return false;
+            if (eng->w17_hm4.compiled) {
+                if (!agx_w17_hm4_dispatch(stream, &eng->w17_hm4, w5m_descs_gpu_va, v, M, next_has_loop)) {
+                    return false;
+                }
+            } else {
+                agx_w5_persist_push ppc{};
+                ppc.descs_va   = w5m_descs_gpu_va + (uint64_t) v * sizeof(agx_w5_pass_desc);
+                ppc.barrier_va = slc->sense_barrier_va;
+                ppc.n_passes   = 1u;
+                ppc.n_wg       = next_has_loop ? 40u : (M + 1u);
+                const agx_kernel * k_pffn = next_has_loop ? eng->k_w5_hybrid_post_ffn_ctrl_m[M == 5u ? 1u : 0u]
+                                                          : eng->k_w5_hybrid_post_ffn_nl_m;
+                if (!agx_cdm_dispatch(stream, k_pffn, ppc.n_wg, 1u, 1u,
+                                      &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                    return false;
+                }
             }
             if (!emit_layer_inp_stores(P.layer_inp_stores, mdescs[v].next_cur_va)) {
                 return false;
