@@ -71,6 +71,13 @@ struct agx_drm_syncobj_timeline_wait {
     uint32_t pad;
 };
 
+struct agx_drm_syncobj_timeline_array {
+    uint64_t handles;
+    uint64_t points;
+    uint32_t count_handles;
+    uint32_t flags;
+};
+
 constexpr uint32_t AGX_DRM_SYNCOBJ_WAIT_ALL        = (1u << 0);
 constexpr uint32_t AGX_DRM_SYNCOBJ_WAIT_FOR_SUBMIT = (1u << 1);
 
@@ -79,6 +86,7 @@ constexpr unsigned long AGX_IOCTL_DRM_GEM_CLOSE             = AGX_DRM_IOW(0x09, 
 constexpr unsigned long AGX_IOCTL_DRM_SYNCOBJ_CREATE        = AGX_DRM_IOWR(0xBF, struct agx_drm_syncobj_create);
 constexpr unsigned long AGX_IOCTL_DRM_SYNCOBJ_DESTROY       = AGX_DRM_IOWR(0xC0, struct agx_drm_syncobj_destroy);
 constexpr unsigned long AGX_IOCTL_DRM_SYNCOBJ_TIMELINE_WAIT = AGX_DRM_IOWR(0xCA, struct agx_drm_syncobj_timeline_wait);
+constexpr unsigned long AGX_IOCTL_DRM_SYNCOBJ_QUERY         = AGX_DRM_IOWR(0xCB, struct agx_drm_syncobj_timeline_array);
 
 // ---- drm_asahi UAPI ----
 
@@ -190,11 +198,13 @@ struct asahi_get_time {
     uint64_t gpu_timestamp;
 };
 
+constexpr uint32_t ASAHI_VM_CREATE_HAL200 = (1u << 0);
+
 struct asahi_vm_create {
     uint64_t kernel_start;
     uint64_t kernel_end;
     uint32_t vm_id;
-    uint32_t pad;
+    uint32_t flags;
 };
 
 struct asahi_vm_destroy {
@@ -508,7 +518,9 @@ struct agx_drm_device {
     // Submission serialization + monotonic timeline
     std::mutex            submit_mutex;
     uint64_t              timeline_value = 0;
+    std::atomic<uint64_t> submitted_timeline{ 0 };
     std::atomic<uint64_t> completed_timeline{ 0 };
+    std::atomic<bool>     syncobj_query_supported{ true };
 
     // Monotonic BO allocation/free epoch (invalidates recorded CDM replay on any VA change)
     std::atomic<uint64_t> bo_epoch{ 1 };
@@ -519,6 +531,38 @@ struct agx_drm_device {
     std::atomic<uint64_t> exec_bytes{ 0 };
     std::atomic<uint64_t> cmdstream_bytes{ 0 };
 };
+
+// Non-coherent T6041 (M4 Max) CPU->GPU PoC clean for ASAHI_GEM_WRITEBACK buffers.
+static inline void agx_drm_clean_dcache_range(const void * ptr, size_t bytes) {
+    if (!ptr || bytes == 0u) {
+        return;
+    }
+#if defined(__aarch64__)
+    static const size_t dline = []() -> size_t {
+        uint64_t ctr = 0;
+        __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+        const uint64_t dmin = (ctr >> 16) & 0xFu;
+        const size_t sz = static_cast<size_t>(4u) << dmin;
+        return (sz >= 16u && sz <= 256u) ? sz : 64u;
+    }();
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr) & ~(dline - 1u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+    for (; addr < end; addr += dline) {
+        __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+    }
+#else
+    (void) ptr;
+    (void) bytes;
+#endif
+}
+
+static inline void agx_drm_dsb_sy() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("dsb sy" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
+}
 
 static int vm_bind_single(agx_drm_device * dev, uint32_t handle, uint64_t va,
                           uint64_t range, uint64_t offset, uint32_t flags) {
@@ -604,6 +648,8 @@ static void g17p_build_usc_base_page(uint8_t * page, size_t size,
             std::memcpy(page + off, kHelperTerminal, 16u);
         }
     }
+    agx_drm_clean_dcache_range(page, size);
+    agx_drm_dsb_sy();
 }
 
 static agx_bo * alloc_fixed_bo(agx_drm_device * dev, size_t size, uint64_t fixed_va,
@@ -793,15 +839,26 @@ agx_drm_device * agx_drm_open(int device_index) {
     dev->ts_mul = 1000000000ULL / g;
     dev->ts_div = info.timestamp_freq_hz / g;
 
-    // Create GPU VM with 32 GiB kernel reservation at top of [vm_start, vm_end)
+    // Create GPU VM with 32 GiB kernel reservation at top of [vm_start, vm_end).
+    // Acknowledge HAL200 when reported; fall back cleanly to flags=0 on older kernels.
     const uint64_t kernel_size = std::max<uint64_t>(params.vm_kernel_min_size, 32ULL << 30);
     struct asahi_vm_create vmc = {};
     vmc.kernel_start = params.vm_end - kernel_size;
     vmc.kernel_end   = params.vm_end;
+    vmc.flags        = (info.gpu_hal_generation == 200u) ? ASAHI_VM_CREATE_HAL200 : 0u;
     if (drm_ioctl_retry(dev->fd, IOCTL_ASAHI_VM_CREATE, &vmc) != 0) {
-        AGX_LOG_ERROR("DRM_IOCTL_ASAHI_VM_CREATE failed: %s", std::strerror(errno));
-        agx_drm_close(dev);
-        return nullptr;
+        if (vmc.flags != 0u && errno == EINVAL) {
+            vmc.flags = 0u;
+            if (drm_ioctl_retry(dev->fd, IOCTL_ASAHI_VM_CREATE, &vmc) != 0) {
+                AGX_LOG_ERROR("DRM_IOCTL_ASAHI_VM_CREATE failed: %s", std::strerror(errno));
+                agx_drm_close(dev);
+                return nullptr;
+            }
+        } else {
+            AGX_LOG_ERROR("DRM_IOCTL_ASAHI_VM_CREATE failed: %s", std::strerror(errno));
+            agx_drm_close(dev);
+            return nullptr;
+        }
     }
     dev->vm_id = vmc.vm_id;
 
@@ -891,19 +948,33 @@ agx_drm_device * agx_drm_open(int device_index) {
         }
     }
 
-    // Create dedicated compute command queue with bit-40 USC base and extended watchdog
+    // Create dedicated compute command queue with bit-40 USC base and extended watchdog.
+    // Request ASAHI_PRIORITY_HIGH (firmware class 1 work ring on G17P) when permitted
+    // (CAP_SYS_NICE or DRM master), falling back cleanly to ASAHI_PRIORITY_MEDIUM on EACCES.
     struct asahi_queue_create qc = {};
     qc.flags              = 0;
     qc.vm_id              = dev->vm_id;
-    qc.priority           = ASAHI_PRIORITY_MEDIUM;
+    qc.priority           = ASAHI_PRIORITY_HIGH;
     qc.usc_exec_base      = AGX_USC_WINDOW_BASE;
     qc.compute_timeout_ms = info.has_compute_timeout ? 30000u : 0u;
     if (drm_ioctl_retry(dev->fd, IOCTL_ASAHI_QUEUE_CREATE, &qc) != 0) {
-        AGX_LOG_ERROR("DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %s", std::strerror(errno));
-        agx_drm_close(dev);
-        return nullptr;
+        if (errno == EACCES || errno == EPERM || errno == EINVAL) {
+            qc.priority           = ASAHI_PRIORITY_MEDIUM;
+            qc.queue_id           = 0;
+            qc.compute_timeout_ms = info.has_compute_timeout ? 30000u : 0u;
+            if (drm_ioctl_retry(dev->fd, IOCTL_ASAHI_QUEUE_CREATE, &qc) != 0) {
+                AGX_LOG_ERROR("DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %s", std::strerror(errno));
+                agx_drm_close(dev);
+                return nullptr;
+            }
+        } else {
+            AGX_LOG_ERROR("DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %s", std::strerror(errno));
+            agx_drm_close(dev);
+            return nullptr;
+        }
     }
-    dev->queue_id = qc.queue_id;
+    dev->queue_id       = qc.queue_id;
+    info.queue_priority = qc.priority;
 
     // Create timeline syncobj for queue completion tracking
     struct agx_drm_syncobj_create sc = {};
@@ -915,12 +986,13 @@ agx_drm_device * agx_drm_open(int device_index) {
     dev->syncobj = sc.handle;
 
     AGX_LOG_INFO("Opened %s (%s): %u cores (%u clusters x %u), %u MHz, USC=%u HAL=%u, "
-                 "limit=%.2f GiB (client=%.2f GiB), residency=%d vm_mirror=%d timeout=%ums",
+                 "limit=%.2f GiB (client=%.2f GiB), prio=%s residency=%d vm_mirror=%d timeout=%ums",
                  info.device_name, info.render_node, info.num_cores, info.num_clusters,
                  info.cores_per_cluster, info.max_frequency_khz / 1000u,
                  info.usc_generation, info.gpu_hal_generation,
                  (double) info.memory_limit / (1024.0 * 1024.0 * 1024.0),
                  (double) info.client_memory_limit / (1024.0 * 1024.0 * 1024.0),
+                 (info.queue_priority == ASAHI_PRIORITY_HIGH) ? "high" : "medium",
                  (int) info.has_gem_residency, (int) (dev->vm_mirror_word != nullptr),
                  qc.compute_timeout_ms);
 
@@ -1330,10 +1402,12 @@ int agx_drm_submit_cdm(agx_drm_device * dev,
     }
 
     const uint64_t next_point = dev->timeline_value + 1;
+    // Plain ASAHI_SYNC_TIMELINE_SYNCOBJ (not CUMULATIVE): this queue submits strictly
+    // single-engine Compute kicks onto one FIFO hardware QID with 1 output syncobj, so
+    // retirement is strictly ordered and bypassing CUMULATIVE avoids per-submit kernel
+    // SignalBundle + asahi_g17_scope kzalloc/callback/scope-drain overhead.
     struct asahi_sync out_sync = {};
-    out_sync.sync_type      = dev->info.has_cumulative_signals
-                                  ? ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE
-                                  : ASAHI_SYNC_TIMELINE_SYNCOBJ;
+    out_sync.sync_type      = ASAHI_SYNC_TIMELINE_SYNCOBJ;
     out_sync.handle         = dev->syncobj;
     out_sync.timeline_value = next_point;
 
@@ -1356,6 +1430,7 @@ int agx_drm_submit_cdm(agx_drm_device * dev,
     }
 
     dev->timeline_value = next_point;
+    dev->submitted_timeline.store(next_point, std::memory_order_release);
     if (out_timeline_point) {
         *out_timeline_point = next_point;
     }
@@ -1367,13 +1442,74 @@ int agx_drm_wait_timeline(agx_drm_device * dev, uint64_t timeline_point, uint64_
         return 0;
     }
 
+    auto advance_completed = [&](uint64_t pt) {
+        uint64_t cur_done = dev->completed_timeline.load(std::memory_order_relaxed);
+        while (pt > cur_done &&
+               !dev->completed_timeline.compare_exchange_weak(
+                   cur_done, pt, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    };
+
+    auto check_vm_error = [&]() -> int {
+        // Per drm_asahi UAPI contract: a signalled fence does NOT imply execution success;
+        // always check sticky VM status before trusting GPU outputs (zero-ioctl via vm_mirror).
+        const int32_t vm_err = agx_drm_vm_error(dev);
+        if (vm_err != 0) {
+            AGX_LOG_ERROR("GPU VM %u sticky error after timeline %llu: %d (%s)",
+                          dev->vm_id, (unsigned long long) timeline_point, vm_err, std::strerror(-vm_err));
+            return vm_err;
+        }
+        return 0;
+    };
+
+    // Fast path 1: already known completed -> 0 DRM ioctls!
+    if (timeline_point <= dev->completed_timeline.load(std::memory_order_acquire)) {
+        return check_vm_error();
+    }
+
+    // Fast path 2: non-blocking poll via lock-free DRM_IOCTL_SYNCOBJ_QUERY.
+    // Avoids clock_gettime, ktime_get, WAIT_FOR_SUBMIT list locks, extra kmallocs, and
+    // dma_fence_add_callback/remove_callback spinlock contention against the RTKit RX thread.
+    if (timeout_ns == 0 && dev->syncobj_query_supported.load(std::memory_order_relaxed)) {
+        uint32_t handle  = dev->syncobj;
+        uint64_t done_pt = 0;
+        struct agx_drm_syncobj_timeline_array q = {};
+        q.handles       = reinterpret_cast<uint64_t>(&handle);
+        q.points        = reinterpret_cast<uint64_t>(&done_pt);
+        q.count_handles = 1;
+        q.flags         = 0;
+
+        if (drm_ioctl_retry(dev->fd, AGX_IOCTL_DRM_SYNCOBJ_QUERY, &q) == 0) {
+            if (done_pt > 0) {
+                advance_completed(done_pt);
+            }
+            if (done_pt >= timeline_point) {
+                return check_vm_error();
+            }
+            return -ETIME;
+        }
+        if (errno == EOPNOTSUPP || errno == EINVAL) {
+            dev->syncobj_query_supported.store(false, std::memory_order_relaxed);
+        } else {
+            return -errno;
+        }
+    }
+
     int64_t deadline = INT64_MAX;
-    if (timeout_ns != UINT64_MAX) {
+    if (timeout_ns == 0) {
+        // Kernel drm_timeout_abs_to_jiffies(0) returns 0 directly without ktime_get().
+        deadline = 0;
+    } else if (timeout_ns != UINT64_MAX) {
         const int64_t now = monotonic_now_ns();
         if (timeout_ns < static_cast<uint64_t>(INT64_MAX - now)) {
             deadline = now + static_cast<int64_t>(timeout_ns);
         }
     }
+
+    // Omit WAIT_FOR_SUBMIT when this point is already installed in dev->syncobj to avoid
+    // drm_syncobj_fence_add_wait/remove_wait spinlock pair in drm_syncobj.c.
+    const bool already_submitted =
+        (timeline_point <= dev->submitted_timeline.load(std::memory_order_acquire));
 
     uint32_t handle = dev->syncobj;
     uint64_t point  = timeline_point;
@@ -1382,7 +1518,8 @@ int agx_drm_wait_timeline(agx_drm_device * dev, uint64_t timeline_point, uint64_
     wait.points        = reinterpret_cast<uint64_t>(&point);
     wait.timeout_nsec  = deadline;
     wait.count_handles = 1;
-    wait.flags         = AGX_DRM_SYNCOBJ_WAIT_ALL | AGX_DRM_SYNCOBJ_WAIT_FOR_SUBMIT;
+    wait.flags         = AGX_DRM_SYNCOBJ_WAIT_ALL |
+                         (already_submitted ? 0u : AGX_DRM_SYNCOBJ_WAIT_FOR_SUBMIT);
 
     if (drm_ioctl_retry(dev->fd, AGX_IOCTL_DRM_SYNCOBJ_TIMELINE_WAIT, &wait) != 0) {
         return -errno;
@@ -1390,21 +1527,8 @@ int agx_drm_wait_timeline(agx_drm_device * dev, uint64_t timeline_point, uint64_
 
     // Record monotonic completed timeline so subsequent synchronous submits can
     // elide redundant cross-submission CDM barriers.
-    uint64_t cur_done = dev->completed_timeline.load(std::memory_order_relaxed);
-    while (timeline_point > cur_done &&
-           !dev->completed_timeline.compare_exchange_weak(
-               cur_done, timeline_point, std::memory_order_release, std::memory_order_relaxed)) {
-    }
-
-    // Per drm_asahi UAPI contract: a signalled fence does NOT imply execution success;
-    // always check sticky VM status before trusting GPU outputs.
-    const int32_t vm_err = agx_drm_vm_error(dev);
-    if (vm_err != 0) {
-        AGX_LOG_ERROR("GPU VM %u sticky error after timeline %llu: %d (%s)",
-                      dev->vm_id, (unsigned long long) timeline_point, vm_err, std::strerror(-vm_err));
-        return vm_err;
-    }
-    return 0;
+    advance_completed(timeline_point);
+    return check_vm_error();
 }
 
 uint64_t agx_drm_get_bo_epoch(const agx_drm_device * dev) {
@@ -1540,7 +1664,8 @@ void agx_slc_arena_zero_sense_barrier(agx_slc_arena * arena) {
         return;
     }
     std::memset(arena->sense_barrier_cpu, 0, sizeof(agx_sense_barrier_state));
-    __sync_synchronize();
+    agx_drm_clean_dcache_range(arena->sense_barrier_cpu, sizeof(agx_sense_barrier_state));
+    agx_drm_dsb_sy();
 }
 
 void agx_slc_arena_reset_sense_barrier(agx_slc_arena * arena, uint32_t n_workgroups) {
@@ -1549,7 +1674,8 @@ void agx_slc_arena_reset_sense_barrier(agx_slc_arena * arena, uint32_t n_workgro
     }
     std::memset(arena->sense_barrier_cpu, 0, sizeof(agx_sense_barrier_state));
     arena->sense_barrier_cpu->n_workgroups = n_workgroups;
-    __sync_synchronize();
+    agx_drm_clean_dcache_range(arena->sense_barrier_cpu, sizeof(agx_sense_barrier_state));
+    agx_drm_dsb_sy();
 }
 
 void agx_slc_arena_prepare_sense_barrier_replay(agx_slc_arena * arena) {
@@ -1562,17 +1688,18 @@ void agx_slc_arena_prepare_sense_barrier_replay(agx_slc_arena * arena) {
     st->epoch   = 0u;
     st->stage   = 0u;
     st->pass    = 0u;
-    __sync_synchronize();
+    agx_drm_clean_dcache_range(st, sizeof(agx_sense_barrier_state));
+    agx_drm_dsb_sy();
 }
 
 void agx_slc_arena_reset_sconv_state(agx_slc_arena * arena) {
     if (!arena || !arena->cpu_base) {
         return;
     }
-    std::memset(static_cast<uint8_t *>(arena->cpu_base) + AGX_SLC_ARENA_OFF_SCONV_STATE,
-                0,
-                AGX_SLC_ARENA_SCONV_STATE_BYTES);
-    __sync_synchronize();
+    uint8_t * ptr = static_cast<uint8_t *>(arena->cpu_base) + AGX_SLC_ARENA_OFF_SCONV_STATE;
+    std::memset(ptr, 0, AGX_SLC_ARENA_SCONV_STATE_BYTES);
+    agx_drm_clean_dcache_range(ptr, AGX_SLC_ARENA_SCONV_STATE_BYTES);
+    agx_drm_dsb_sy();
 }
 
 agx_slc_arena * agx_backend_get_slc_arena(agx_backend_context * ctx) {

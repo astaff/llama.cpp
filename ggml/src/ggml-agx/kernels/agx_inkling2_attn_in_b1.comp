@@ -284,8 +284,10 @@ void main() {
         const uint d_slot    = lane16 >> 1u;
 
         float acc[BATCH_M];
+        uint  xb_base[BATCH_M];
         [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
-            acc[m] = 0.0;
+            acc[m]     = 0.0;
+            xb_base[m] = min(m, n_tok - 1u) * K4 + lane16 * 4u;
         }
 
         uvec4 qv = w_buf.blk[row_chk0].qs[lane16];
@@ -299,10 +301,9 @@ void main() {
             const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
             const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
             const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
-            const uint c4 = c * 64u + lane16 * 4u;
+            const uint c64 = c * 64u;
             [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
-                const uint mi = min(m, n_tok - 1u);
-                const uint xb = mi * K4 + c4;
+                const uint xb = xb_base[m] + c64;
                 const f16vec4 x0 = x_buf4.v[xb + 0u];
                 const f16vec4 x1 = x_buf4.v[xb + 1u];
                 const f16vec4 x2 = x_buf4.v[xb + 2u];
@@ -326,10 +327,8 @@ void main() {
             const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
             const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
             const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
-            const uint c4 = 8u * 64u + lane16 * 4u;
             [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
-                const uint mi = min(m, n_tok - 1u);
-                const uint xb = mi * K4 + c4;
+                const uint xb = xb_base[m] + 512u;
                 const f16vec4 x0 = x_buf4.v[xb + 0u];
                 const f16vec4 x1 = x_buf4.v[xb + 1u];
                 const f16vec4 x2 = x_buf4.v[xb + 2u];

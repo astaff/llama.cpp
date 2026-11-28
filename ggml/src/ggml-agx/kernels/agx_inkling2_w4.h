@@ -27,9 +27,11 @@
 #define AGX_W4_QKV_FLAG_BASE_MASK_F16  (1u << 6)
 #define AGX_W4_QKV_FLAG_FUSE_REL_MASK  (1u << 7)
 #define AGX_W4_QKV_FLAG_PACK_QGATE     (1u << 8)
-#define AGX_W10_QKV_FLAG_FWHT64_K      (1u << 9)
-#define AGX_W10_QKV_FLAG_FWHT64_V      (1u << 10)
+#define AGX_W10_QKV_FLAG_FWHT64_K        (1u << 9)
+#define AGX_W10_QKV_FLAG_FWHT64_V        (1u << 10)
 #define AGX_W10_QKV_FLAG_BANDED_REL_PACK (1u << 11)
+#define AGX_W15_QKV_FLAG_MULTI_SEQ       (1u << 12)
+#define AGX_W15_QKV_FLAG_SPLIT_STREAM    (1u << 13)
 
 struct alignas(16) agx_w4_qkv_prep_desc {
     uint64_t q_raw_va;
@@ -144,11 +146,13 @@ struct agx_w4_desc_va_push {
 };
 
 // DSpark Fused Markov Head (agx_inkling2_dspark_mtp.comp)
-#define AGX_W4_DSPARK_F_HAS_FRNN     (1u << 0)
-#define AGX_W4_DSPARK_F_ZERO_STATE   (1u << 1)
-#define AGX_W4_DSPARK_F_HAS_W2_BIAS  (1u << 2)
-#define AGX_W4_DSPARK_F_EMIT_TOP64   (1u << 3)
-#define AGX_W4_DSPARK_F_BASE_ONLY    (1u << 4)
+#define AGX_W4_DSPARK_F_HAS_FRNN        (1u << 0)
+#define AGX_W4_DSPARK_F_ZERO_STATE      (1u << 1)
+#define AGX_W4_DSPARK_F_HAS_W2_BIAS     (1u << 2)
+#define AGX_W4_DSPARK_F_EMIT_TOP64      (1u << 3)
+#define AGX_W4_DSPARK_F_BASE_ONLY       (1u << 4)
+#define AGX_W15_DSPARK_F_FUSED_MERGE    (1u << 5)
+#define AGX_W15_DSPARK_F_SKIP_WRITE_OUT (1u << 6)
 
 struct agx_w7_dspark_topk_entry {
     uint64_t ids_va;
@@ -191,8 +195,16 @@ struct agx_w4_dspark_w2_push {
     float    inv_softcap;
     uint32_t base_stride_f32; // 0 -> n_vocab (non-zero reads padded LM head directly!)
     uint32_t pad0;
+    // Wave 15: lock-free last-WG fused merge epilogue in Mode 13 (active when AGX_W15_DSPARK_F_FUSED_MERGE)
+    uint64_t done_cnt_va;       // [n_blocks] x 128B isolated atomic counters (zeroed by Step 0, self-reset)
+    uint64_t rnn_state_va;      // optional [M, n_embd] for softmax draw (0 -> greedy)
+    uint64_t prev_tok_va;       // output chosen_tok[blk]
+    uint64_t out_pack_va;       // optional output h_nextn[blk, draft_pos]
+    uint64_t out_topk_table_va; // optional [n_tokens] table of agx_w7_dspark_topk_entry
+    uint32_t n_embd;
+    uint32_t n_cand;
 };
-static_assert(sizeof(agx_w4_dspark_w2_push) <= 256, "agx_w4_dspark_w2_push > 256B");
+static_assert(sizeof(agx_w4_dspark_w2_push) == 160, "agx_w4_dspark_w2_push must be 160B (<= 256B)");
 
 struct agx_w4_dspark_merge_push {
     uint64_t cand_val_va;
@@ -222,12 +234,12 @@ struct agx_w4_dspark_merge_push {
 };
 static_assert(sizeof(agx_w4_dspark_merge_push) <= 256, "agx_w4_dspark_merge_push > 256B");
 
-// Wave 7 DSpark Fused Accelerator push structs (agx_inkling2_dspark_mtp.comp DSPARK_FUSED_MODE=4..7)
+// Wave 7/15 DSpark Fused Accelerator push structs (agx_inkling2_dspark_mtp.comp DSPARK_FUSED_MODE=4..7)
 struct agx_w7_dspark_joint_gru_push {
     uint64_t joint_in_va;
     uint64_t joint_w_va;
     uint64_t joint_b_va;
-    uint64_t state_va;
+    uint64_t state_va;            // output state_va (and input state_va when direct_w1_va == 0)
     uint64_t markov_out_va;
     uint32_t n_joint;
     uint32_t rank;
@@ -235,8 +247,22 @@ struct agx_w7_dspark_joint_gru_push {
     uint32_t w_wtype;
     uint32_t w_row_bytes;
     uint32_t zero_state;
+    // Wave 15: zero-staging direct read (eliminates MARKOV_INIT & L.dspark_in pack; overlaps step-1 with LM Head!)
+    uint64_t state_in_va;         // ping-pong read-only state buffer (disjoint from state_va -> 0 WAR!)
+    uint64_t direct_w1_va;        // non-zero -> read [zero/state_in, w1[prev], hidden[draft_pos], f_rnn] directly
+    uint64_t direct_prev_tok_va;  // anchor_toks_va (strided by block_drafts) or prev_tok_va[blk]
+    uint64_t direct_hidden_va;    // hidden_va [n_tokens, D]
+    uint64_t direct_f_rnn_va;     // f_rnn_va [n_tokens, D] or 0
+    uint64_t init_prev_out_va;    // optional: WG 0 stores anchor_tok -> prev_tok[blk]
+    uint64_t init_zero_hnextn_va; // optional: WG 0 zeroes h_nextn[blk, 0]
+    uint32_t n_embd;
+    uint32_t block_drafts;
+    uint32_t draft_pos;
+    uint32_t w1_wtype;
+    uint32_t w1_row_bytes;
+    uint32_t direct_flags;        // bit0: prev_tok strided by block_drafts, bit1: has_frnn
 };
-static_assert(sizeof(agx_w7_dspark_joint_gru_push) <= 256, "agx_w7_dspark_joint_gru_push > 256B");
+static_assert(sizeof(agx_w7_dspark_joint_gru_push) == 144, "agx_w7_dspark_joint_gru_push must be 144B (<= 256B)");
 
 struct agx_w7_dspark_inp_block_push {
     uint64_t tok_embd_va;
@@ -364,10 +390,14 @@ struct agx_w9_q8_gemv_m_push {
     float    softcap;   // > 0.0 -> softcap * tanh(acc * inv_softcap) when SOFTCAP_EPILOGUE=1
     float    inv_softcap;
     uint32_t pad0;
+    // Wave 15: optional direct slot-0 routing for DSpark LM Head (!sample_from_anchor -> 0 slot-0 copy!)
+    uint64_t slot0_y_va;       // non-zero -> tokens with (m % slot0_blk_drafts) == 0 write directly here
+    uint32_t slot0_y_stride;   // elements per block (block_drafts * n_vocab)
+    uint32_t slot0_blk_drafts; // block_drafts (>= 2)
 };
-static_assert(sizeof(agx_w9_q8_gemv_m_push) == 56, "agx_w9_q8_gemv_m_push must be 56B");
+static_assert(sizeof(agx_w9_q8_gemv_m_push) == 72, "agx_w9_q8_gemv_m_push must be 72B");
 
-// Wave 14: Fused 32-ActSG Q8_0_8BLK Direct-L1 FP16 GEMV + ResAdd + [out_scale] + Next RMSNorm + FP16-Mirror
+// Wave 14/15: Fused 32-ActSG Q8_0_8BLK Direct-L1 FP16 GEMV + [post_norm] + ResAdd + [out_scale] + Next RMSNorm + FP16-Mirror
 // (DSPARK_FUSED_MODE=15, BATCH_CAP=4|5): eliminates STRONG_USC + va_wo_out round-trip!
 struct agx_w14_dspark_gemv_res_norm_push {
     uint64_t w_va;
@@ -385,8 +415,9 @@ struct agx_w14_dspark_gemv_res_norm_push {
     uint32_t N;               // D (multiple of 8, <= 3072)
     uint32_t K;               // multiple of 256
     float    rms_eps;
+    uint64_t post_nw_va;      // Wave 15: optional F32 [N] post_attention_norm / post_ffw_norm (0 -> none)
 };
-static_assert(sizeof(agx_w14_dspark_gemv_res_norm_push) == 104, "agx_w14_dspark_gemv_res_norm_push must be 104B");
+static_assert(sizeof(agx_w14_dspark_gemv_res_norm_push) == 112, "agx_w14_dspark_gemv_res_norm_push must be 112B");
 
 // Wave 14: Fused 32-ActSG Q8_0_8BLK Coalesced W_qkv + Head-Local Q/K RMSNorm + RoPE + [FWHT] + KV-Store
 // (DSPARK_FUSED_MODE=16, BATCH_CAP=4|5, head_dim=128): eliminates STRONG_USC + qkv_rope dispatch!
@@ -519,6 +550,7 @@ static_assert(sizeof(agx_w8_dspark_inject_kv_push) <= 256, "agx_w8_dspark_inject
 #define AGX_W5_PFLAG_V_ROT_64          (1u << 18)
 #define AGX_W5_PFLAG_BANDED_REL_PACK   (1u << 19)
 #define AGX_W5_PFLAG_EMIT_X_F16        (1u << 20)
+#define AGX_W15_PFLAG_MULTI_SEQ        (1u << 21)
 
 struct alignas(16) agx_w5_pass_desc {
     // 1. SLC Arena / Activation VAs (30 x u64)
@@ -711,3 +743,45 @@ struct agx_w5_attn_in_push {
     uint64_t x_v_f16_va;
 };
 static_assert(sizeof(agx_w5_attn_in_push) == 176, "agx_w5_attn_in_push must be 176B (<= 256B)");
+
+// Wave 15c: 1-Dispatch Lock-Free Split-K GQA=3 Batched Multi-Stream Flash-Decode
+// Matches kernels/agx_inkling2_hybrid_b1.comp (HYBRID_MODE=5, KV_Q8=0|1)
+#define AGX_W15_BFA_FLAG_BANDED_REL      (1u << 0)
+#define AGX_W15_BFA_FLAG_BMASK_F16       (1u << 1)
+#define AGX_W15_BFA_FLAG_REL_TABLE_SINK  (1u << 2)
+#define AGX_W15_BFA_FLAG_FWHT64          (1u << 3)
+#define AGX_W15_BFA_FLAG_OUT_F16         (1u << 4)
+#define AGX_W15_BFA_MAX_SPLITS           15u
+#define AGX_W15_BFA_PARTIAL_STRIDE_F32   132u // 128 O + m + l + 2 pad (16B-aligned vec4!)
+
+struct agx_w15_batch_fa_push {
+    uint64_t q_va;
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t mask_va;
+    uint64_t rel_table_va;
+    uint64_t rel_pos_pack_va;
+    uint64_t sinks_va;
+    uint64_t q_gate_va;
+    uint64_t out_va;
+    uint64_t partial_va;
+    uint64_t done_cnt_va;
+
+    uint32_t n_streams;
+    uint32_t n_kv;
+    uint32_t n_splits;
+    uint32_t flags;
+    uint32_t k_nb1;
+    uint32_t k_nb2;
+    uint32_t k_nb3;
+    uint32_t v_nb1;
+    uint32_t v_nb2;
+    uint32_t v_nb3;
+    uint32_t mask_nb3_B;
+    uint32_t mask_head_nb_B;
+    uint32_t rel_extent;
+    uint32_t rel_table_len;
+    float    kq_scale;
+    uint32_t pad0;
+};
+static_assert(sizeof(agx_w15_batch_fa_push) == 152, "agx_w15_batch_fa_push must be 152B (<= 256B)");

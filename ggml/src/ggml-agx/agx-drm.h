@@ -48,6 +48,7 @@ struct agx_drm_device_info {
     bool     has_userptr_no_memlock;
     bool     has_soft_faults;
     bool     has_cumulative_signals;
+    uint32_t queue_priority;       // achieved drm_asahi_priority (2=HIGH, 1=MEDIUM, 0=LOW)
 };
 
 struct agx_drm_memory_stats {

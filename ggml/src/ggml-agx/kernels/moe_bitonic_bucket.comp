@@ -7,6 +7,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
 
 // ============================================================================
 // Pillar 5a: GPU-Resident Bitonic Token-to-Expert Bucketing & Indirect Grid
@@ -146,56 +147,96 @@ void write_indirect_grids(uint n_active, uint n_vm, uint n_gt, uint total_valid,
 
 #if BUCKET_MODE == 0
 
+// Wave 15: Register-only subgroupShuffleXor 32/64-element bitonic sort (0 shared barriers
+// during sort!) + parallel ballot bucket emission on fast gemm_min_m<=1 path!
 shared uint s_keys[64];
+
+void bitonic_step32(inout uint v, uint lane, uint stride, bool asc) {
+    const uint other    = subgroupShuffleXor(v, stride);
+    const bool hi       = (lane & stride) != 0u;
+    const bool take_max = asc ? hi : !hi;
+    v = take_max ? max(v, other) : min(v, other);
+}
+
+void bitonic_sort32(inout uint v, uint lane, bool final_asc) {
+    bool dir;
+    dir = ((lane & 2u) == 0u) == final_asc;
+    bitonic_step32(v, lane, 1u, dir);
+
+    dir = ((lane & 4u) == 0u) == final_asc;
+    bitonic_step32(v, lane, 2u, dir);
+    bitonic_step32(v, lane, 1u, dir);
+
+    dir = ((lane & 8u) == 0u) == final_asc;
+    bitonic_step32(v, lane, 4u, dir);
+    bitonic_step32(v, lane, 2u, dir);
+    bitonic_step32(v, lane, 1u, dir);
+
+    dir = ((lane & 16u) == 0u) == final_asc;
+    bitonic_step32(v, lane, 8u, dir);
+    bitonic_step32(v, lane, 4u, dir);
+    bitonic_step32(v, lane, 2u, dir);
+    bitonic_step32(v, lane, 1u, dir);
+
+    bitonic_step32(v, lane, 16u, final_asc);
+    bitonic_step32(v, lane, 8u,  final_asc);
+    bitonic_step32(v, lane, 4u,  final_asc);
+    bitonic_step32(v, lane, 2u,  final_asc);
+    bitonic_step32(v, lane, 1u,  final_asc);
+}
+
+void bitonic_merge32_asc(inout uint v, uint lane) {
+    bitonic_step32(v, lane, 16u, true);
+    bitonic_step32(v, lane, 8u,  true);
+    bitonic_step32(v, lane, 4u,  true);
+    bitonic_step32(v, lane, 2u,  true);
+    bitonic_step32(v, lane, 1u,  true);
+}
 
 void main() {
     const uint lane  = gl_LocalInvocationID.x;
     const uint total = pc.n_tokens * pc.top_k;
+    const bool pow2_k  = (pc.top_k != 0u) && ((pc.top_k & (pc.top_k - 1u)) == 0u);
+    const uint k_shift = pow2_k ? uint(findLSB(pc.top_k)) : 0u;
+    const uint k_mask  = pc.top_k - 1u;
 
     BufI32R ids = BufI32R(pc.topk_ids_va);
-
-    uint idx0 = lane;
-    uint idx1 = lane + 32u;
 
     // Encode valid keys as (eid << 8) | orig_idx; invalid/skipped as (0xFFFFFEu << 8) | orig_idx;
     // padding >= total as 0xFFFFFFFFu -> sorts valid first, then skipped, then padding!
     uint k0 = 0xFFFFFFFFu;
-    if (idx0 < total) {
-        uint tok0 = idx0 / pc.top_k;
-        uint ksl0 = idx0 % pc.top_k;
-        int  raw  = ids.d[tok0 * pc.ids_row_stride + ksl0];
+    if (lane < total) {
+        const uint tok0 = pow2_k ? (lane >> k_shift) : (lane / pc.top_k);
+        const uint ksl0 = pow2_k ? (lane & k_mask)   : (lane - tok0 * pc.top_k);
+        const int  raw  = ids.d[tok0 * pc.ids_row_stride + ksl0];
         k0 = (raw >= 0 && uint(raw) < pc.n_expert)
-            ? ((uint(raw) << 8) | idx0)
-            : (0xFFFFFE00u | idx0);
+            ? ((uint(raw) << 8) | lane)
+            : (0xFFFFFE00u | lane);
     }
+
     uint k1 = 0xFFFFFFFFu;
-    if (idx1 < total) {
-        uint tok1 = idx1 / pc.top_k;
-        uint ksl1 = idx1 % pc.top_k;
-        int  raw  = ids.d[tok1 * pc.ids_row_stride + ksl1];
-        k1 = (raw >= 0 && uint(raw) < pc.n_expert)
-            ? ((uint(raw) << 8) | idx1)
-            : (0xFFFFFE00u | idx1);
-    }
-
-    s_keys[idx0] = k0;
-    s_keys[idx1] = k1;
-    subgroupMemoryBarrierShared();
-
-    for (uint size = 2u; size <= 64u; size <<= 1) {
-        for (uint stride = size >> 1; stride >= 1u; stride >>= 1) {
-            uint low_mask = stride - 1u;
-            uint i        = ((lane & ~low_mask) << 1) | (lane & low_mask);
-            uint j        = i | stride;
-            bool asc      = ((i & size) == 0u);
-
-            uint a = s_keys[i];
-            uint b = s_keys[j];
-            bool swap_ab = asc ? (a > b) : (a < b);
-            s_keys[i] = swap_ab ? b : a;
-            s_keys[j] = swap_ab ? a : b;
-            subgroupMemoryBarrierShared();
+    if (total <= 32u) {
+        // Pure-register 32-element bitonic sort (15 shuffles, 0 SRAM, 0 barriers!)
+        bitonic_sort32(k0, lane, true);
+    } else {
+        const uint idx1 = lane + 32u;
+        if (idx1 < total) {
+            const uint tok1 = pow2_k ? (idx1 >> k_shift) : (idx1 / pc.top_k);
+            const uint ksl1 = pow2_k ? (idx1 & k_mask)   : (idx1 - tok1 * pc.top_k);
+            const int  raw  = ids.d[tok1 * pc.ids_row_stride + ksl1];
+            k1 = (raw >= 0 && uint(raw) < pc.n_expert)
+                ? ((uint(raw) << 8) | idx1)
+                : (0xFFFFFE00u | idx1);
         }
+        // Pure-register 64-element bitonic sort: k0 asc + k1 desc -> local split -> merge asc
+        bitonic_sort32(k0, lane, true);
+        bitonic_sort32(k1, lane, false);
+        const uint lo = min(k0, k1);
+        const uint hi = max(k0, k1);
+        k0 = lo;
+        k1 = hi;
+        bitonic_merge32_asc(k0, lane);
+        bitonic_merge32_asc(k1, lane);
     }
 
     BufU32W out_tok  = BufU32W(pc.sorted_tok_va);
@@ -204,29 +245,96 @@ void main() {
     const bool has_w = (pc.topk_w_va != 0ul);
     BufF32R in_w     = BufF32R(pc.topk_w_va);
 
-    for (uint pass = 0u; pass < 2u; ++pass) {
-        uint pos = lane + pass * 32u;
-        if (pos < total && (s_keys[pos] >> 8) < pc.n_expert) {
-            uint orig = s_keys[pos] & 0xFFu;
-            out_tok.d[pos] = orig / pc.top_k;
-            out_ksl.d[pos] = orig % pc.top_k;
-            float w = has_w ? in_w.d[orig] : 1.0f;
-            out_w.d[pos] = w * pc.exp_scale0;
+    const uint eid0   = k0 >> 8;
+    const bool valid0 = (lane < total) && (eid0 < pc.n_expert);
+    if (valid0) {
+        const uint orig = k0 & 0xFFu;
+        out_tok.d[lane] = pow2_k ? (orig >> k_shift) : (orig / pc.top_k);
+        out_ksl.d[lane] = pow2_k ? (orig & k_mask)   : (orig % pc.top_k);
+        out_w.d[lane]   = (has_w ? in_w.d[orig] : 1.0f) * pc.exp_scale0;
+    }
+    const uint eid1   = k1 >> 8;
+    const bool valid1 = (total > 32u) && ((lane + 32u) < total) && (eid1 < pc.n_expert);
+    if (valid1) {
+        const uint pos  = lane + 32u;
+        const uint orig = k1 & 0xFFu;
+        out_tok.d[pos]  = pow2_k ? (orig >> k_shift) : (orig / pc.top_k);
+        out_ksl.d[pos]  = pow2_k ? (orig & k_mask)   : (orig % pc.top_k);
+        out_w.d[pos]    = (has_w ? in_w.d[orig] : 1.0f) * pc.exp_scale0;
+    }
+
+    // Fast parallel ballot bucket emission when all valid experts route to gemm_tiles (1 tile/expert)
+    const uint g_tile_m  = (pc.gemm_tile_m != 0u) ? pc.gemm_tile_m : 32u;
+    const uint vmask0    = subgroupBallot(valid0).x;
+    const uint vmask1    = (total > 32u) ? subgroupBallot(valid1).x : 0u;
+    const uint n_valid   = bitCount(vmask0) + bitCount(vmask1);
+    const uint n_skip    = total - n_valid;
+
+    if (pc.gemm_min_m <= 1u && n_skip == 0u) {
+        const uint prev_eid0 = subgroupShuffleUp(eid0, 1u);
+        const bool is_head0  = valid0 && ((lane == 0u) || (eid0 != prev_eid0));
+        const uint hmask0    = subgroupBallot(is_head0).x;
+
+        const uint last_lo   = subgroupBroadcast(eid0, 31u);
+        const uint prev_eid1 = (lane == 0u) ? last_lo : subgroupShuffleUp(eid1, 1u);
+        const bool is_head1  = valid1 && (eid1 != prev_eid1);
+        const uint hmask1    = (total > 32u) ? subgroupBallot(is_head1).x : 0u;
+
+        uint cnt0 = 0u;
+        if (is_head0) {
+            const uint after0 = (lane < 31u) ? (hmask0 & (~0u << (lane + 1u))) : 0u;
+            const uint end0   = (after0 != 0u) ? uint(findLSB(after0))
+                              : (hmask1 != 0u) ? (32u + uint(findLSB(hmask1)))
+                                               : n_valid;
+            cnt0 = end0 - lane;
+        }
+        uint cnt1 = 0u;
+        if (is_head1) {
+            const uint after1 = (lane < 31u) ? (hmask1 & (~0u << (lane + 1u))) : 0u;
+            const uint end1   = (after1 != 0u) ? (32u + uint(findLSB(after1))) : n_valid;
+            cnt1 = end1 - (lane + 32u);
+        }
+
+        if (subgroupBallot((is_head0 && cnt0 > g_tile_m) || (is_head1 && cnt1 > g_tile_m)).x == 0u) {
+            BufBucketArr gt_arr = BufBucketArr(pc.gemm_tiles_va);
+            const uint n_h0 = bitCount(hmask0);
+            const uint n_h1 = bitCount(hmask1);
+            if (is_head0) {
+                const uint u0 = bitCount(hmask0 & ((1u << lane) - 1u));
+                if (u0 < pc.max_gemm_tiles) {
+                    gt_arr.b[u0] = AgxMoeBucket(eid0, lane, cnt0, 0u);
+                }
+            }
+            if (is_head1) {
+                const uint u1 = n_h0 + bitCount(hmask1 & ((1u << lane) - 1u));
+                if (u1 < pc.max_gemm_tiles) {
+                    gt_arr.b[u1] = AgxMoeBucket(eid1, lane + 32u, cnt1, 0u);
+                }
+            }
+            if (lane == 0u) {
+                const uint n_act = n_h0 + n_h1;
+                write_indirect_grids(n_act, 0u, min(n_act, pc.max_gemm_tiles), n_valid, 0u);
+            }
+            return;
         }
     }
+
+    // General path (mixed vecmat/gemm, multi-tile expert cnt > g_tile_m, or skipped slots)
+    s_keys[lane]       = k0;
+    s_keys[lane + 32u] = k1;
+    subgroupMemoryBarrierShared();
 
     if (lane == 0u) {
         BufBucketArr vm_arr   = BufBucketArr(pc.vecmat_buckets_va);
         BufBucketArr gt_arr   = BufBucketArr(pc.gemm_tiles_va);
         BufU32W      skip_arr = BufU32W(pc.skipped_slots_va);
 
-        const uint max_vm   = max(pc.max_vecmat_m, 1u);
-        const uint g_tile_m = (pc.gemm_tile_m != 0u) ? pc.gemm_tile_m : 32u;
+        const uint max_vm = max(pc.max_vecmat_m, 1u);
         uint n_active = 0u;
         uint n_vm     = 0u;
         uint n_gt     = 0u;
-        uint n_valid  = 0u;
-        uint n_skip   = 0u;
+        uint n_val    = 0u;
+        uint n_skp    = 0u;
 
         uint p = 0u;
         while (p < total && (s_keys[p] >> 8) < pc.n_expert) {
@@ -237,7 +345,7 @@ void main() {
             }
             uint cnt = end - p;
             n_active++;
-            n_valid += cnt;
+            n_val += cnt;
 
             if (cnt >= pc.gemm_min_m) {
                 for (uint off = 0u; off < cnt; off += g_tile_m) {
@@ -259,11 +367,11 @@ void main() {
 
         // Record any skipped slots (0 iterations during real LLM inference!)
         while (p < total && s_keys[p] != 0xFFFFFFFFu) {
-            skip_arr.d[n_skip++] = s_keys[p] & 0xFFu;
+            skip_arr.d[n_skp++] = s_keys[p] & 0xFFu;
             p++;
         }
 
-        write_indirect_grids(n_active, n_vm, n_gt, n_valid, n_skip);
+        write_indirect_grids(n_active, n_vm, n_gt, n_val, n_skp);
     }
 }
 

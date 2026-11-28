@@ -349,6 +349,7 @@ layout(buffer_reference, std430, buffer_reference_align = 2)  buffer BufU16 { ui
 #define QKV_FLAG_PACK_QGATE     (1u << 8)
 #define QKV_FLAG_FWHT64_K       (1u << 9)
 #define QKV_FLAG_FWHT64_V       (1u << 10)
+#define QKV_FLAG_MULTI_SEQ      (1u << 12)
 
 struct QkvPrepDesc {
     uint64_t q_raw_va;
@@ -425,6 +426,8 @@ layout(push_constant) uniform PushArgs {
 } pc;
 
 #define Q_FLD(f) (DescBuf(pc.desc_va).d.f)
+
+shared float sh_ms_sp[32][16]; // 2,048 B: WAR-free multi-seq rollback staging (p1[0..7], p2[0..7] per lane)
 
 void fwht128_in_reg(inout float reg[4], uint lane) {
     const float sc = 0.08838834764831845;
@@ -566,12 +569,18 @@ void main() {
         const float conv_res_sc = Q_FLD(conv_res_scale);
         const float qk_clip     = Q_FLD(qk_clip);
         const float rms_eps     = Q_FLD(rms_eps);
+        const bool  multi_seq   = (flags & QKV_FLAG_MULTI_SEQ) != 0u;
+        const uint  r_nb1       = Q_FLD(r_nb1_f32);
 
-        const int src_cell = max(ConstBufI32(Q_FLD(s_copy_va)).v[0], 0);
-        const uint64_t hist_cell_va = Q_FLD(r_l_va) + uint64_t(src_cell) * uint64_t(Q_FLD(r_nb1_f32)) * 4ul;
+        const int src_cell0 = max(ConstBufI32(Q_FLD(s_copy_va)).v[0], 0);
+        const uint64_t hist_cell0_va = Q_FLD(r_l_va) + uint64_t(src_cell0) * uint64_t(r_nb1) * 4ul;
 
         // 4 SGs process all M tokens of this K/V head IN PARALLEL (shared L1 hist_cell + conv_w)!
         for (uint t = sg; t < n_tok; t += 4u) {
+            const int src_cell_t = multi_seq ? max(ConstBufI32(Q_FLD(s_copy_va)).v[t], 0) : src_cell0;
+            const uint64_t hist_cell_va = multi_seq
+                ? (Q_FLD(r_l_va) + uint64_t(src_cell_t) * uint64_t(r_nb1) * 4ul)
+                : hist_cell0_va;
             float reg[4];
             float ss = 0.0;
             vec4 dw = (is_full && dyn_va != 0ul) ? ConstBufVec4(dyn_va).v[t * 8u + head] : vec4(0.0);
@@ -581,9 +590,9 @@ void main() {
                 float p0 = ConstBufF32(past_va).v[0];
                 float p1 = ConstBufF32(past_va).v[1];
                 float p2 = ConstBufF32(past_va).v[2];
-                float x3 = eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 3u);
-                float x2 = eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 2u);
-                float x1 = eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 1u);
+                float x3 = multi_seq ? p0 : eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 3u);
+                float x2 = multi_seq ? p1 : eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 2u);
+                float x1 = multi_seq ? p2 : eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 1u);
                 float x0 = ConstBufF32(raw_va).v[t * raw_stride + ch];
                 vec4  cw = ConstBufVec4(conv_w_va).v[ch];
                 float csum = x3 * cw.x + x2 * cw.y + x1 * cw.z + x0 * cw.w;
@@ -613,23 +622,45 @@ void main() {
         barrier();
 
         if (sg == 0u && cell_va != 0ul) {
-            const uint Kw        = min(Q_FLD(rollback_slots), n_tok);
-            const uint rb_stride = Q_FLD(rollback_stride_f32);
-            for (uint k = 0u; k < 4u; ++k) {
-                const uint ch = head * 128u + k * 32u + ln;
-                const uint64_t past_va = hist_cell_va + uint64_t((conv_ch_off + ch) * 3u) * 4ul;
-                float p0 = ConstBufF32(past_va).v[0];
-                float p1 = ConstBufF32(past_va).v[1];
-                float p2 = ConstBufF32(past_va).v[2];
-                for (uint w = 0u; w < Kw; ++w) {
-                    const uint slot  = (Kw - 1u) - w;
-                    const uint t_end = (n_tok - Kw) + w;
-                    const uint64_t dst_slot_va = cell_va +
-                        uint64_t(slot) * uint64_t(rb_stride) * 4ul +
-                        uint64_t(ch * 3u) * 4ul;
-                    BufF32(dst_slot_va).v[0] = eval_conv4_tap(raw_va, raw_stride, ch, t_end, p0, p1, p2, 2u);
-                    BufF32(dst_slot_va).v[1] = eval_conv4_tap(raw_va, raw_stride, ch, t_end, p0, p1, p2, 1u);
-                    BufF32(dst_slot_va).v[2] = ConstBufF32(raw_va).v[t_end * raw_stride + ch];
+            if (multi_seq) {
+                // Multi-sequence (n_seqs == M, n_seq_tokens == 1): buffer all (p1, p2) before writing so arbitrary s_copy permutations are WAR-free!
+                for (uint k = 0u; k < 4u; ++k) {
+                    const uint ch = head * 128u + k * 32u + ln;
+                    for (uint t = 0u; t < n_tok; ++t) {
+                        const int sc_t = max(ConstBufI32(Q_FLD(s_copy_va)).v[t], 0);
+                        const uint64_t past_va = Q_FLD(r_l_va) + uint64_t(sc_t) * uint64_t(r_nb1) * 4ul +
+                                                 uint64_t((conv_ch_off + ch) * 3u) * 4ul;
+                        sh_ms_sp[ln][t]      = ConstBufF32(past_va).v[1];
+                        sh_ms_sp[ln][8u + t] = ConstBufF32(past_va).v[2];
+                    }
+                    for (uint t = 0u; t < n_tok; ++t) {
+                        const uint64_t dst_slot_va = cell_va +
+                            uint64_t(t) * uint64_t(r_nb1) * 4ul +
+                            uint64_t(ch * 3u) * 4ul;
+                        BufF32(dst_slot_va).v[0] = sh_ms_sp[ln][t];
+                        BufF32(dst_slot_va).v[1] = sh_ms_sp[ln][8u + t];
+                        BufF32(dst_slot_va).v[2] = ConstBufF32(raw_va).v[t * raw_stride + ch];
+                    }
+                }
+            } else {
+                const uint Kw        = min(Q_FLD(rollback_slots), n_tok);
+                const uint rb_stride = Q_FLD(rollback_stride_f32);
+                for (uint k = 0u; k < 4u; ++k) {
+                    const uint ch = head * 128u + k * 32u + ln;
+                    const uint64_t past_va = hist_cell0_va + uint64_t((conv_ch_off + ch) * 3u) * 4ul;
+                    float p0 = ConstBufF32(past_va).v[0];
+                    float p1 = ConstBufF32(past_va).v[1];
+                    float p2 = ConstBufF32(past_va).v[2];
+                    for (uint w = 0u; w < Kw; ++w) {
+                        const uint slot  = (Kw - 1u) - w;
+                        const uint t_end = (n_tok - Kw) + w;
+                        const uint64_t dst_slot_va = cell_va +
+                            uint64_t(slot) * uint64_t(rb_stride) * 4ul +
+                            uint64_t(ch * 3u) * 4ul;
+                        BufF32(dst_slot_va).v[0] = eval_conv4_tap(raw_va, raw_stride, ch, t_end, p0, p1, p2, 2u);
+                        BufF32(dst_slot_va).v[1] = eval_conv4_tap(raw_va, raw_stride, ch, t_end, p0, p1, p2, 1u);
+                        BufF32(dst_slot_va).v[2] = ConstBufF32(raw_va).v[t_end * raw_stride + ch];
+                    }
                 }
             }
         }
@@ -667,6 +698,7 @@ layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer Co
 #define QKV_FLAG_IS_FULL_ATTN    (1u << 0)
 #define QKV_FLAG_BASE_MASK_F16   (1u << 6)
 #define QKV_FLAG_BANDED_REL_PACK (1u << 11)
+#define QKV_FLAG_SPLIT_STREAM    (1u << 13)
 
 struct QkvPrepDesc {
     uint64_t q_raw_va;
@@ -864,10 +896,16 @@ void main() {
     }
 
     const bool     banded_pack  = (flags & QKV_FLAG_BANDED_REL_PACK) != 0u;
+    const bool     split_stream = (flags & QKV_FLAG_SPLIT_STREAM) != 0u;
     const uint64_t rpos_base_va = Q_FLD(rel_pos_va);
-    int d_idx = banded_pack
-        ? (ConstBufI32(rpos_base_va).v[Q_FLD(rpos_nb1_B) + tok] - ConstBufI32(rpos_base_va).v[j])
-        : ConstBufI32(rpos_base_va + uint64_t(tok) * uint64_t(Q_FLD(rpos_nb1_B))).v[j];
+    int d_idx;
+    if (banded_pack) {
+        const uint cp_off = split_stream ? (tok * n_kv) : 0u;
+        const uint qp_off = split_stream ? (n_tok * n_kv + tok) : (Q_FLD(rpos_nb1_B) + tok);
+        d_idx = ConstBufI32(rpos_base_va).v[qp_off] - ConstBufI32(rpos_base_va).v[cp_off + j];
+    } else {
+        d_idx = ConstBufI32(rpos_base_va + uint64_t(tok) * uint64_t(Q_FLD(rpos_nb1_B))).v[j];
+    }
 
     if (d_idx >= 0 && uint(d_idx) < Q_FLD(n_extent)) {
         vec4 w[8];
@@ -1220,6 +1258,224 @@ struct w4_scatter_rows_f32_push {
     uint32_t ids_is_i64;
 };
 
+// Wave 15: 1-Dispatch Lock-Free Last-WG Greedy Argmax (-bs backend sampling for Plain 1x & Batch 2x/4x/8x!)
+// Supports optional per-row sparse logit_bias (e.g. --ignore-eos EOG -INF biases) without mutating result_output!
+// Grid: (40, n_out, 1), Local: (256, 1, 1). Self-resets per-row counter so it is 100% idempotent across steps.
+static const char * k_glsl_w15_greedy_argmax = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufI32 { int   v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer BufF32               { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer BufI32               { int   v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  coherent buffer CohBufF32   { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  coherent buffer CohBufI32   { int   v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  coherent buffer CohBufU32   { uint  v[]; };
+
+struct GreedyWriteEntry {
+    uint64_t dst_va;
+    uint     row;
+    uint     is_val;
+};
+
+struct GreedyRowBias {
+    uint64_t vals_va;
+    uint64_t idxs_va;
+    uint     n_bias;
+    uint     pad0;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer WriteListBuf {
+    GreedyWriteEntry e[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer RowBiasBuf {
+    GreedyRowBias r[];
+};
+
+layout(push_constant) uniform PushArgs {
+    uint64_t logits_va;
+    uint64_t part_val_va;
+    uint64_t part_idx_va;
+    uint64_t done_cnt_va;
+    uint64_t writes_va;
+    uint64_t row_bias_va;
+    uint     n_vocab;
+    uint     n_out;
+    uint     n_splits;
+    uint     n_writes;
+} pc;
+
+shared float sh_v[8];
+shared int   sh_i[8];
+shared uint  sh_is_last;
+shared int   sh_b_idx[64];
+shared float sh_b_val[64];
+
+void main() {
+    const uint wg  = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    if (wg >= pc.n_splits || row >= pc.n_out) return;
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg  = tid >> 5u;
+    const uint ln  = tid & 31u;
+
+    uint n_bias = 0u;
+    if (pc.row_bias_va != 0ul) {
+        RowBiasBuf rb = RowBiasBuf(pc.row_bias_va);
+        n_bias = min(rb.r[row].n_bias, 64u);
+        if (n_bias != 0u) {
+            if (tid < n_bias) {
+                sh_b_idx[tid] = ConstBufI32(rb.r[row].idxs_va).v[tid];
+                sh_b_val[tid] = ConstBufF32(rb.r[row].vals_va).v[tid];
+            }
+            barrier();
+        }
+    }
+
+    const uint  V       = pc.n_vocab;
+    const uint  chunk   = (V + pc.n_splits - 1u) / pc.n_splits;
+    const uint  beg     = wg * chunk;
+    const uint  end     = min(V, beg + chunk);
+    const float neg_inf = uintBitsToFloat(0xFF800000u);
+
+    const uint64_t row_va = pc.logits_va + uint64_t(row) * uint64_t(V) * 4ul;
+    ConstBufF32 lb = ConstBufF32(row_va);
+
+    float bv = neg_inf;
+    int   bi = 0x7FFFFFFF;
+    bool  has_v = false;
+    for (uint i = beg + tid; i < end; i += 256u) {
+        float val = lb.v[i];
+        if (n_bias != 0u) {
+            float b_add = 0.0;
+            for (uint b = 0u; b < n_bias; ++b) {
+                if (int(i) == sh_b_idx[b]) b_add = sh_b_val[b];
+            }
+            val += b_add;
+        }
+        if (!has_v || val > bv || (val == bv && int(i) < bi)) {
+            bv = val;
+            bi = int(i);
+            has_v = true;
+        }
+    }
+
+    float sg_max = subgroupMax(bv);
+    int   sg_idx = subgroupMin((has_v && bv == sg_max) ? bi : 0x7FFFFFFF);
+    if (ln == 0u) {
+        sh_v[sg] = (sg_idx == 0x7FFFFFFF) ? neg_inf : sg_max;
+        sh_i[sg] = sg_idx;
+    }
+    barrier();
+
+    if (sg == 0u) {
+        float v = (ln < 8u) ? sh_v[ln] : neg_inf;
+        int   i = (ln < 8u) ? sh_i[ln] : 0x7FFFFFFF;
+        float wm = subgroupMax(v);
+        int   wi = subgroupMin((i != 0x7FFFFFFF && v == wm) ? i : 0x7FFFFFFF);
+        if (ln == 0u) {
+            CohBufF32(pc.part_val_va).v[row * 64u + wg] = (wi == 0x7FFFFFFF) ? neg_inf : wm;
+            CohBufI32(pc.part_idx_va).v[row * 64u + wg] = wi;
+            memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                          gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            const uint cnt_off = row * 32u;
+            uint prev = atomicAdd(CohBufU32(pc.done_cnt_va).v[cnt_off], 1u,
+                                  gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                  gl_SemanticsAcquireRelease);
+            uint last = (prev + 1u == pc.n_splits) ? 1u : 0u;
+            if (last != 0u) {
+                atomicStore(CohBufU32(pc.done_cnt_va).v[cnt_off], 0u,
+                            gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                            gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            }
+            sh_is_last = last;
+        }
+    }
+    barrier();
+    if (sh_is_last == 0u) return;
+
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
+    if (sg == 0u) {
+        float fv = neg_inf;
+        int   fi = 0x7FFFFFFF;
+        for (uint s = ln; s < pc.n_splits; s += 32u) {
+            float pv = CohBufF32(pc.part_val_va).v[row * 64u + s];
+            int   pi = CohBufI32(pc.part_idx_va).v[row * 64u + s];
+            if (pi != 0x7FFFFFFF && (fi == 0x7FFFFFFF || pv > fv || (pv == fv && pi < fi))) {
+                fv = pv;
+                fi = pi;
+            }
+        }
+        float gm = subgroupMax(fv);
+        int   gi = subgroupMin((fi != 0x7FFFFFFF && fv == gm) ? fi : 0x7FFFFFFF);
+        if (ln == 0u) {
+            if (gi == 0x7FFFFFFF) {
+                gi = 0;
+                gm = lb.v[0];
+                if (n_bias != 0u) {
+                    float b_add = 0.0;
+                    for (uint b = 0u; b < n_bias; ++b) {
+                        if (0 == sh_b_idx[b]) b_add = sh_b_val[b];
+                    }
+                    gm += b_add;
+                }
+            }
+            WriteListBuf wl = WriteListBuf(pc.writes_va);
+            for (uint w = 0u; w < pc.n_writes; ++w) {
+                if (wl.e[w].row == row) {
+                    if (wl.e[w].is_val != 0u) {
+                        BufF32(wl.e[w].dst_va).v[0] = gm;
+                    } else {
+                        BufI32(wl.e[w].dst_va).v[0] = gi;
+                    }
+                }
+            }
+        }
+    }
+}
+)GLSL";
+
+struct w15_greedy_write_entry {
+    uint64_t dst_va;
+    uint32_t row;
+    uint32_t is_val;
+};
+static_assert(sizeof(w15_greedy_write_entry) == 16u, "w15_greedy_write_entry ABI");
+
+struct w15_greedy_row_bias {
+    uint64_t vals_va;
+    uint64_t idxs_va;
+    uint32_t n_bias;
+    uint32_t pad0;
+};
+static_assert(sizeof(w15_greedy_row_bias) == 24u, "w15_greedy_row_bias ABI");
+
+struct w15_greedy_argmax_push {
+    uint64_t logits_va;
+    uint64_t part_val_va;
+    uint64_t part_idx_va;
+    uint64_t done_cnt_va;
+    uint64_t writes_va;
+    uint64_t row_bias_va;
+    uint32_t n_vocab;
+    uint32_t n_out;
+    uint32_t n_splits;
+    uint32_t n_writes;
+};
+static_assert(sizeof(w15_greedy_argmax_push) == 64u, "w15_greedy_argmax_push ABI");
+
 // Coalesced W_attn_in descriptor per physical layer (order: [wq, wqkv_gate, attn_rel, attn_sink_proj, wk, wv])
 struct agx_w4_layer_coalesced {
     agx_coalesced_weight w_attn_in{};
@@ -1294,6 +1550,7 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w12_qkv_prep                = nullptr;
     const agx_kernel * k_w12_swa_rel_mask            = nullptr;
     const agx_kernel * k_w12_rel_bias_table_m        = nullptr;
+    const agx_kernel * k_w15_greedy_argmax           = nullptr;
     bool               w4_compiled                   = false;
 
     // 40-WG SENSE_BARRIER Hybrid Megakernel kernels (B=1 512T & M=2..8 256T)
@@ -1307,6 +1564,7 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w5_hybrid_post_attn_rtr_m[2][3] = {}; // [has_loop][0:M<=4, 1:M==5, 2:M=6..8]
     const agx_kernel * k_w5_hybrid_post_ffn_ctrl_m[2]    = {}; // [0:M!=5, 1:M==5]
     const agx_kernel * k_w5_hybrid_post_ffn_nl_m         = nullptr;
+    const agx_kernel * k_w15d_batch_fa[2]                = {}; // [kv_q8]: HYBRID_MODE=5 lock-free split-K GQA=3 multi-stream FA
     bool               w5_hybrid_tried[2]            = {};
     bool               w5_hybrid_ok[2]               = {};
     bool               w5_hybrid_m_tried             = false;
@@ -1314,6 +1572,9 @@ struct agx_inkling2_engine {
 
     agx_w4_bound_model        w4_model;
     agx_bo *                  dspark_scratch_bo = nullptr;
+    agx_bo *                  batch_fa_bo       = nullptr;
+    uint64_t                  va_batch_fa_part  = 0;
+    uint64_t                  va_batch_fa_cnt   = 0;
 
     struct {
         agx_bo * w2_q4_bo                                 = nullptr; // 28.81 MB Q4_32 SLC-pinned!
@@ -1330,11 +1591,12 @@ struct agx_inkling2_engine {
         bool     inject_bound                             = false;
     } dspark_bound;
 
-    // Minimal SLC-pinned argmax scratch BO (partial val/idx + greedy token)
+    // Minimal SLC-pinned argmax scratch BO (partial val/idx + greedy token + per-row lock-free counters)
     agx_bo * slc_bo        = nullptr;
     uint64_t va_part_val   = 0;
     uint64_t va_part_idx   = 0;
     uint64_t va_greedy_tok = 0;
+    uint64_t va_argmax_cnt = 0;
 };
 
 void agx_inkling2_fill_default_hparams(agx_inkling2_hparams * hp) {
@@ -1419,13 +1681,15 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
         return nullptr;
     }
 
-    const size_t M      = eng->max_tokens;
+    const size_t M      = std::max<size_t>(eng->max_tokens, AGX_SLC_ARENA_MAX_M);
     const size_t part_B = agx_align_up(M * 64u * sizeof(float), AGX_CACHE_LINE_BYTES);
     const size_t tok_B  = agx_align_up(M * sizeof(int32_t), AGX_CACHE_LINE_BYTES);
+    const size_t cnt_B  = M * AGX_CACHE_LINE_BYTES;
     const size_t o_part_val   = 0u;
     const size_t o_part_idx   = o_part_val + part_B;
     const size_t o_greedy_tok = o_part_idx + part_B;
-    const size_t total_B      = o_greedy_tok + tok_B;
+    const size_t o_argmax_cnt = o_greedy_tok + tok_B;
+    const size_t total_B      = o_argmax_cnt + cnt_B;
 
     eng->slc_bo = agx_bo_alloc(ctx->drm, total_B,
                                AGX_BO_SLC_PIN | AGX_BO_WRITEBACK | AGX_BO_ZERO,
@@ -1440,6 +1704,7 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
     eng->va_part_val       = base_va + o_part_val;
     eng->va_part_idx       = base_va + o_part_idx;
     eng->va_greedy_tok     = base_va + o_greedy_tok;
+    eng->va_argmax_cnt     = base_va + o_argmax_cnt;
     return eng;
 }
 
@@ -1464,6 +1729,7 @@ void agx_inkling2_engine_destroy(agx_inkling2_engine * eng) {
             }
         }
         if (eng->dspark_scratch_bo) agx_bo_free(eng->ctx->drm, eng->dspark_scratch_bo);
+        if (eng->batch_fa_bo)       agx_bo_free(eng->ctx->drm, eng->batch_fa_bo);
         if (eng->slc_bo)            agx_bo_free(eng->ctx->drm, eng->slc_bo);
     }
     delete eng;
@@ -1589,49 +1855,50 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
 
     eng->k_w4_stage_post_ffn  = compile_file("agx_w4_stage_post_ffn",  "agx_inkling2_stage_prep.comp", "STAGE_MODE=1");
     eng->k_w4_dspark_gru      = compile_file("agx_w4_dspark_gru",      "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=3");
-    eng->k_w4_dspark_w2       = compile_file("agx_w4_dspark_w2",       "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=1");
+    eng->k_w4_dspark_w2       = compile_file("agx_w15_dspark_w2",      "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=1");
     eng->k_w4_dspark_merge    = compile_file("agx_w4_dspark_merge",    "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=2");
-    eng->k_w7_dspark_joint_gru= compile_file("agx_w7_dspark_joint_gru","agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=4");
+    eng->k_w7_dspark_joint_gru= compile_file("agx_w15_dspark_joint_gru","agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=4");
     eng->k_w7_dspark_inp_block= compile_file("agx_w14_dspark_inp_block","agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=5");
     eng->k_w7_dspark_qkv_rope = compile_file("agx_w7_dspark_qkv_rope", "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=6");
     eng->k_w7_dspark_post_op  = compile_file("agx_w7_dspark_post_op",  "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=7");
-    eng->k_w12_dspark_gate_up_f16     = compile_file_defs("agx_w12_dspark_gate_up_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w12_dspark_gate_up_f16     = compile_file_defs("agx_w15_dspark_gate_up_f16", "agx_inkling2_dspark_mtp.comp",
                                                           { "DSPARK_FUSED_MODE=8", "BATCH_CAP=4" });
-    eng->k_w14_dspark_gate_up_m5_f16  = compile_file_defs("agx_w14_dspark_gate_up_m5_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w14_dspark_gate_up_m5_f16  = compile_file_defs("agx_w15_dspark_gate_up_m5_f16", "agx_inkling2_dspark_mtp.comp",
                                                           { "DSPARK_FUSED_MODE=8", "BATCH_CAP=5" });
-    eng->k_w12_dspark_gate_up_m8_f16  = compile_file_defs("agx_w12_dspark_gate_up_m8_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w12_dspark_gate_up_m8_f16  = compile_file_defs("agx_w15_dspark_gate_up_m8_f16", "agx_inkling2_dspark_mtp.comp",
                                                           { "DSPARK_FUSED_MODE=8", "BATCH_CAP=8" });
-    eng->k_w14_dspark_gemv_res_norm_m4 = compile_file_defs("agx_w14b_dspark_gemv_res_norm_m4", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w14_dspark_gemv_res_norm_m4 = compile_file_defs("agx_w15_dspark_gemv_res_norm_m4", "agx_inkling2_dspark_mtp.comp",
                                                            { "DSPARK_FUSED_MODE=15", "BATCH_CAP=4" });
-    eng->k_w14_dspark_gemv_res_norm_m5 = compile_file_defs("agx_w14b_dspark_gemv_res_norm_m5", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w14_dspark_gemv_res_norm_m5 = compile_file_defs("agx_w15_dspark_gemv_res_norm_m5", "agx_inkling2_dspark_mtp.comp",
                                                            { "DSPARK_FUSED_MODE=15", "BATCH_CAP=5" });
-    eng->k_w14_dspark_qkv_rope_fused_m4 = compile_file_defs("agx_w14b_dspark_qkv_rope_fused_m4", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w14_dspark_qkv_rope_fused_m4 = compile_file_defs("agx_w15_dspark_qkv_rope_fused_m4", "agx_inkling2_dspark_mtp.comp",
                                                             { "DSPARK_FUSED_MODE=16", "BATCH_CAP=4" });
-    eng->k_w14_dspark_qkv_rope_fused_m5 = compile_file_defs("agx_w14b_dspark_qkv_rope_fused_m5", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w14_dspark_qkv_rope_fused_m5 = compile_file_defs("agx_w15_dspark_qkv_rope_fused_m5", "agx_inkling2_dspark_mtp.comp",
                                                             { "DSPARK_FUSED_MODE=16", "BATCH_CAP=5" });
     eng->k_w8_dspark_prep            = compile_file("agx_w8_dspark_prep",            "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=9");
     eng->k_w8_dspark_inject_mix      = compile_file("agx_w8_dspark_inject_mix",      "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=10");
     eng->k_w11_dspark_inject_mix_fused = compile_file("agx_w11_dspark_inject_mix_fused", "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=14");
     eng->k_w8_dspark_inject_kv       = compile_file("agx_w11_dspark_inject_kv",      "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=11");
-    eng->k_w9_q8_gemv_m4_f16         = compile_file_defs("agx_w9_q8_gemv_m4_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w9_q8_gemv_m4_f16         = compile_file_defs("agx_w15_q8_gemv_m4_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=4" });
-    eng->k_w9_q8_gemv_m5_f16         = compile_file_defs("agx_w9_q8_gemv_m5_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w9_q8_gemv_m5_f16         = compile_file_defs("agx_w15_q8_gemv_m5_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=5" });
-    eng->k_w9_q8_gemv_m8_f16         = compile_file_defs("agx_w9_q8_gemv_m8_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w9_q8_gemv_m8_f16         = compile_file_defs("agx_w15_q8_gemv_m8_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=8" });
-    eng->k_w12_q8_lm_softcap_m4_f16  = compile_file_defs("agx_w12_q8_lm_softcap_m4_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w12_q8_lm_softcap_m4_f16  = compile_file_defs("agx_w15_q8_lm_softcap_m4_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=4", "SOFTCAP_EPILOGUE=1" });
-    eng->k_w12_q8_lm_softcap_m5_f16  = compile_file_defs("agx_w12_q8_lm_softcap_m5_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w12_q8_lm_softcap_m5_f16  = compile_file_defs("agx_w15_q8_lm_softcap_m5_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=5", "SOFTCAP_EPILOGUE=1" });
-    eng->k_w12_q8_lm_softcap_m8_f16  = compile_file_defs("agx_w12_q8_lm_softcap_m8_f16", "agx_inkling2_dspark_mtp.comp",
+    eng->k_w12_q8_lm_softcap_m8_f16  = compile_file_defs("agx_w15_q8_lm_softcap_m8_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=8", "SOFTCAP_EPILOGUE=1" });
-    eng->k_w9_dspark_w2_q4           = compile_file("agx_w9_dspark_w2_q4",           "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=13");
+    eng->k_w9_dspark_w2_q4           = compile_file("agx_w15_dspark_w2_q4",          "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=13");
     eng->k_w4_gather_f32             = compile_inline("agx_w4_gather_f32",           k_glsl_w4_gather_f32);
     eng->k_w4_fill_f32               = compile_inline("agx_w4_fill_f32",             k_glsl_w4_fill_f32);
     eng->k_w4_scatter_rows_f32       = compile_inline("agx_w4_scatter_rows_f32",     k_glsl_w4_scatter_rows_f32);
-    eng->k_w12_qkv_prep              = compile_inline("agx_w12_qkv_prep",            k_glsl_w12_qkv_prep);
-    eng->k_w12_swa_rel_mask          = compile_inline("agx_w12_swa_rel_mask",        k_glsl_w12_swa_rel_mask);
+    eng->k_w12_qkv_prep              = compile_inline("agx_w15_qkv_prep",            k_glsl_w12_qkv_prep);
+    eng->k_w12_swa_rel_mask          = compile_inline("agx_w15_swa_rel_mask",        k_glsl_w12_swa_rel_mask);
     eng->k_w12_rel_bias_table_m      = compile_inline("agx_w12_rel_bias_table_m",    k_glsl_w12_rel_bias_table_m);
+    eng->k_w15_greedy_argmax         = compile_inline("agx_w15b_greedy_argmax",      k_glsl_w15_greedy_argmax);
 
     eng->w4_compiled = eng->k_w4_stage_post_ffn &&
                        eng->k_w4_dspark_gru && eng->k_w4_dspark_w2 && eng->k_w4_dspark_merge &&
@@ -1647,7 +1914,8 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
                        eng->k_w12_q8_lm_softcap_m4_f16 && eng->k_w12_q8_lm_softcap_m5_f16 && eng->k_w12_q8_lm_softcap_m8_f16 &&
                        eng->k_w9_dspark_w2_q4 &&
                        eng->k_w4_gather_f32 && eng->k_w4_fill_f32 && eng->k_w4_scatter_rows_f32 &&
-                       eng->k_w12_qkv_prep && eng->k_w12_swa_rel_mask && eng->k_w12_rel_bias_table_m;
+                       eng->k_w12_qkv_prep && eng->k_w12_swa_rel_mask && eng->k_w12_rel_bias_table_m &&
+                       eng->k_w15_greedy_argmax;
     return eng->w4_compiled;
 }
 
@@ -1699,15 +1967,15 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
     if (eng->w5_hybrid_m_tried) return eng->w5_hybrid_m_ok;
     eng->w5_hybrid_m_tried = true;
     agx_compiler * comp = eng->ctx->compiler;
-    eng->k_w5_hybrid_post_attn_rtr_m[0][0] = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_attn_rtr_m_nl_m4", 3, 0, 0, 4);
-    eng->k_w5_hybrid_post_attn_rtr_m[0][1] = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_attn_rtr_m_nl_m5", 3, 0, 0, 5);
-    eng->k_w5_hybrid_post_attn_rtr_m[0][2] = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_attn_rtr_m_nl_m8", 3, 0, 0, 8);
-    eng->k_w5_hybrid_post_attn_rtr_m[1][0] = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_attn_rtr_m_lp_m4", 3, 1, 0, 4);
-    eng->k_w5_hybrid_post_attn_rtr_m[1][1] = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_attn_rtr_m_lp_m5", 3, 1, 0, 5);
-    eng->k_w5_hybrid_post_attn_rtr_m[1][2] = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_attn_rtr_m_lp_m8", 3, 1, 0, 8);
-    eng->k_w5_hybrid_post_ffn_ctrl_m[0]    = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_ffn_ctrl_m4",      4, 1, 0, 4);
-    eng->k_w5_hybrid_post_ffn_ctrl_m[1]    = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_ffn_ctrl_m5",      4, 1, 0, 5);
-    eng->k_w5_hybrid_post_ffn_nl_m         = compile_w5_hybrid_kernel(comp, "agx_w14_hybrid_post_ffn_nl_m",         4, 0, 0, 4);
+    eng->k_w5_hybrid_post_attn_rtr_m[0][0] = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_attn_rtr_m_nl_m4", 3, 0, 0, 4);
+    eng->k_w5_hybrid_post_attn_rtr_m[0][1] = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_attn_rtr_m_nl_m5", 3, 0, 0, 5);
+    eng->k_w5_hybrid_post_attn_rtr_m[0][2] = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_attn_rtr_m_nl_m8", 3, 0, 0, 8);
+    eng->k_w5_hybrid_post_attn_rtr_m[1][0] = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_attn_rtr_m_lp_m4", 3, 1, 0, 4);
+    eng->k_w5_hybrid_post_attn_rtr_m[1][1] = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_attn_rtr_m_lp_m5", 3, 1, 0, 5);
+    eng->k_w5_hybrid_post_attn_rtr_m[1][2] = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_attn_rtr_m_lp_m8", 3, 1, 0, 8);
+    eng->k_w5_hybrid_post_ffn_ctrl_m[0]    = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_ffn_ctrl_m4",      4, 1, 0, 4);
+    eng->k_w5_hybrid_post_ffn_ctrl_m[1]    = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_ffn_ctrl_m5",      4, 1, 0, 5);
+    eng->k_w5_hybrid_post_ffn_nl_m         = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_ffn_nl_m",         4, 0, 0, 4);
     {
         auto compile_ain_m = [&](const char * name, const char * m_def) -> const agx_kernel * {
             agx_compile_opts opts;
@@ -1716,9 +1984,9 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
             opts.defines.emplace_back(m_def);
             return agx_compiler_compile_file(comp, name, "agx_inkling2_attn_in_b1.comp", opts);
         };
-        eng->k_w9_attn_in_m4_f16 = compile_ain_m("agx_w9_attn_in_m4_f16", "BATCH_M=4");
-        eng->k_w9_attn_in_m5_f16 = compile_ain_m("agx_w9_attn_in_m5_f16", "BATCH_M=5");
-        eng->k_w9_attn_in_m8_f16 = compile_ain_m("agx_w9_attn_in_m8_f16", "BATCH_M=8");
+        eng->k_w9_attn_in_m4_f16 = compile_ain_m("agx_w15_attn_in_m4_f16", "BATCH_M=4");
+        eng->k_w9_attn_in_m5_f16 = compile_ain_m("agx_w15_attn_in_m5_f16", "BATCH_M=5");
+        eng->k_w9_attn_in_m8_f16 = compile_ain_m("agx_w15_attn_in_m8_f16", "BATCH_M=8");
     }
     eng->w5_hybrid_m_ok = eng->k_w5_hybrid_post_attn_rtr_m[0][0] &&
                           eng->k_w5_hybrid_post_attn_rtr_m[0][1] &&
@@ -1733,6 +2001,56 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
                           eng->k_w9_attn_in_m5_f16 &&
                           eng->k_w9_attn_in_m8_f16;
     return eng->w5_hybrid_m_ok;
+}
+
+static bool ensure_w15d_batch_fa(agx_inkling2_engine * eng, uint32_t kv_q8) {
+    if (!eng || !eng->ctx || !eng->ctx->drm || !eng->ctx->compiler || kv_q8 > 1u) return false;
+    if (!eng->batch_fa_bo) {
+        const size_t part_B = agx_align_up(
+            (size_t) AGX_SLC_ARENA_MAX_M * 24u * AGX_W15_BFA_MAX_SPLITS *
+            AGX_W15_BFA_PARTIAL_STRIDE_F32 * sizeof(float),
+            AGX_CACHE_LINE_BYTES);
+        const size_t cnt_B  = (size_t) AGX_SLC_ARENA_MAX_M * 8u * AGX_CACHE_LINE_BYTES;
+        eng->batch_fa_bo = agx_bo_alloc(eng->ctx->drm, part_B + cnt_B,
+                                        AGX_BO_SLC_PIN | AGX_BO_WRITEBACK | AGX_BO_ZERO,
+                                        "inkling2-w15d-batch-fa");
+        if (!eng->batch_fa_bo) {
+            AGX_LOG_ERROR("ensure_w15d_batch_fa: failed to allocate %zu B SLC scratch BO", part_B + cnt_B);
+            return false;
+        }
+        eng->va_batch_fa_part = eng->batch_fa_bo->gpu_va;
+        eng->va_batch_fa_cnt  = eng->batch_fa_bo->gpu_va + part_B;
+    }
+    if (!eng->k_w15d_batch_fa[kv_q8]) {
+        const char * nm = kv_q8 ? "agx_w15d_batch_fa_q8" : "agx_w15d_batch_fa_f16";
+        eng->k_w15d_batch_fa[kv_q8] = compile_w5_hybrid_kernel(eng->ctx->compiler, nm, 5, 0, (int) kv_q8);
+    }
+    return eng->k_w15d_batch_fa[kv_q8] != nullptr;
+}
+
+static uint32_t choose_w15d_batch_fa_splits(uint32_t n_kv, uint32_t n_streams) {
+    if (n_kv <= 192u) return 1u;
+    const uint32_t base_wgs = 8u * n_streams;
+    uint32_t target_wgs = 160u;
+    if (n_streams <= 2u) {
+        // Batch 2x: saturate 4-6 WGs/core (160-240 WGs) to hide DRAM latency!
+        target_wgs = (n_kv <= 512u) ? 80u : ((n_kv <= 4096u) ? 160u : 240u);
+    } else if (n_streams <= 4u) {
+        target_wgs = (n_kv <= 4096u) ? 160u : 320u;
+    } else {
+        target_wgs = (n_kv <= 16384u) ? 320u : 640u;
+    }
+    uint32_t sp = (target_wgs + base_wgs - 1u) / base_wgs;
+    if ((base_wgs % 40u) != 0u && (base_wgs % 8u) == 0u) {
+        const uint32_t sp5 = ((sp + 4u) / 5u) * 5u;
+        if (sp5 <= AGX_W15_BFA_MAX_SPLITS && (n_kv / sp5) >= 64u) {
+            sp = sp5;
+        }
+    }
+    const uint32_t max_by_kv = std::max<uint32_t>(1u, n_kv / 64u);
+    sp = std::min<uint32_t>(sp, max_by_kv);
+    sp = std::min<uint32_t>(sp, AGX_W15_BFA_MAX_SPLITS);
+    return std::max<uint32_t>(1u, sp);
 }
 
 // Static SLC arena sub-layout across `slc->extra_scratch` (2.43 MiB) & `slc->sconv_state` (3.65 MiB)
@@ -1901,7 +2219,10 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
                                                uint32_t                          block_drafts,
                                                agx_barrier_mode                  post_barrier,
                                                const agx_w7_dspark_topk_entry *  topk_table = nullptr,
-                                               uint32_t                          n_topk_rows = 0u) {
+                                               uint32_t                          n_topk_rows = 0u,
+                                               bool                              pre_ran_step1_gru = false,
+                                               bool                              slot0_written = false,
+                                               uint64_t                          w2_done_cnt_va = 0ull) {
     if (!eng || !stream || !w.markov_w1 || !w.markov_w2 || n_blocks == 0 || n_blocks > 4 || block_drafts == 0) {
         return false;
     }
@@ -1944,9 +2265,30 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
     const uint32_t n_splits = 40u;  // 1 WG/core x 512T = 16 SGs/core (Top-1 Pigeonhole + 2x smaller merge!)
     const uint32_t n_cand   = std::min<uint32_t>(64u, w.n_vocab);
 
-    // 1-Dispatch Fused MARKOV_INIT: anchor_toks -> prev_tok + [slot-0 logit copy] + h_nextn[0] zero + step i_beg joint_in pack!
-    const bool can_pack_init = (w.joint_proj != nullptr && i_beg < block_drafts);
-    {
+    uint32_t jp_rb = 0;
+    const uint32_t jp_wt = w.joint_proj ? agx_inkling2_tensor_wtype(w.joint_proj, &jp_rb) : 0u;
+    const bool use_fused_joint_gru =
+        w.joint_proj != nullptr &&
+        (w.joint_proj->type == GGML_TYPE_F32 || w.joint_proj->type == GGML_TYPE_F16 ||
+         w.joint_proj->type == GGML_TYPE_BF16 || w.joint_proj->type == GGML_TYPE_Q8_0) &&
+        (w.joint_proj->ne[0] % 8 == 0);
+    const uint32_t n_joint = 2u * w.rank + (has_frnn ? 2u * w.n_embd : w.n_embd);
+
+    const bool use_w9_q4_mk = (eng->dspark_bound.w2_q4_bo &&
+                               eng->dspark_bound.w2_src_va == agx_tensor_gpu_va(w.markov_w2) &&
+                               eng->dspark_bound.w2_n_vocab == w.n_vocab &&
+                               w.rank == 256u && w.n_vocab <= 204800u &&
+                               eng->k_w9_dspark_w2_q4 != nullptr);
+    const bool use_w15_direct_gru = use_fused_joint_gru && (eng->k_w7_dspark_joint_gru != nullptr) &&
+                                    (w.rank > 0u && w.rank <= 256u);
+    const bool skip_markov_init   = pre_ran_step1_gru && slot0_written && !w.sample_from_anchor;
+    const bool overlap_slot0_topk = need_slot0_topk && skip_markov_init && use_w9_q4_mk &&
+                                    (n_blocks <= 2u) && (i_beg < block_drafts);
+    const uint64_t slot0_cand_off = 81920ull; // disjoint upper half of 163,840 B cand_val/cand_idx (n_blocks<=2)
+
+    if (!skip_markov_init) {
+        // 1-Dispatch Fused MARKOV_INIT: anchor_toks -> prev_tok + [slot-0 logit copy] + h_nextn[0] zero + step i_beg joint_in pack!
+        const bool can_pack_init = (w.joint_proj != nullptr && i_beg < block_drafts && !use_w15_direct_gru);
         agx_w7_dspark_post_op_push ipc{};
         ipc.va0 = anchor_toks_va;
         ipc.va1 = base_logits_va;
@@ -1969,8 +2311,8 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
         ipc.p8  = (w.sample_from_anchor ? 1u : 0u) |
                   (has_frnn ? 2u : 0u) |
                   (can_pack_init ? 4u : 0u) |
-                  (need_slot0_topk ? 8u : 0u);
-        const uint32_t init_wgs = need_slot0_topk ? 1u : 160u;
+                  ((need_slot0_topk || slot0_written) ? 8u : 0u);
+        const uint32_t init_wgs = (need_slot0_topk || slot0_written) ? 1u : 160u;
         const agx_barrier_mode init_bar = need_slot0_topk
             ? AGX_BARRIER_NONE
             : ((i_beg < block_drafts) ? AGX_BARRIER_STRONG_USC : post_barrier);
@@ -1980,10 +2322,10 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
         }
     }
 
-    if (need_slot0_topk) {
-        // Concurrent with 1-WG MARKOV_INIT: 160-WG copy slot 0 + emit top-64, then 1-WG merge -> top_k[0]!
+    if (need_slot0_topk && !overlap_slot0_topk) {
+        // Concurrent with 1-WG MARKOV_INIT: 40-WG copy slot 0 (or skip copy if slot0_written) + emit top-64, then 1-WG merge -> top_k[0]!
         agx_w4_dspark_w2_push w0{};
-        w0.base_va         = base_logits_va;
+        w0.base_va         = slot0_written ? out_logits_va : base_logits_va;
         w0.out_logits_va   = out_logits_va;
         w0.cand_val_va     = L.dspark_cand_val;
         w0.cand_idx_va     = L.dspark_cand_idx;
@@ -1993,8 +2335,9 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
         w0.block_drafts    = block_drafts;
         w0.draft_pos       = 0u;
         w0.n_splits        = n_splits;
-        w0.flags           = AGX_W4_DSPARK_F_BASE_ONLY | AGX_W4_DSPARK_F_EMIT_TOP64;
-        w0.base_stride_f32 = base_str;
+        w0.flags           = AGX_W4_DSPARK_F_BASE_ONLY | AGX_W4_DSPARK_F_EMIT_TOP64 |
+                             (slot0_written ? AGX_W15_DSPARK_F_SKIP_WRITE_OUT : 0u);
+        w0.base_stride_f32 = slot0_written ? w.n_vocab : base_str;
         if (!agx_cdm_dispatch(stream, eng->k_w4_dspark_w2, n_splits, n_blocks, 1u,
                               &w0, sizeof(w0), AGX_BARRIER_STRONG_USC)) {
             return false;
@@ -2021,23 +2364,70 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
         w2_scale = *static_cast<const float *>(w.markov_w2_s->data);
     }
 
-    uint32_t jp_rb = 0;
-    const uint32_t jp_wt = w.joint_proj ? agx_inkling2_tensor_wtype(w.joint_proj, &jp_rb) : 0u;
-    const bool use_fused_joint_gru =
-        w.joint_proj != nullptr &&
-        (w.joint_proj->type == GGML_TYPE_F32 || w.joint_proj->type == GGML_TYPE_F16 ||
-         w.joint_proj->type == GGML_TYPE_BF16 || w.joint_proj->type == GGML_TYPE_Q8_0) &&
-        (w.joint_proj->ne[0] % 8 == 0);
-    const uint32_t n_joint = 2u * w.rank + (has_frnn ? 2u * w.n_embd : w.n_embd);
+    // Ping-pong state_va across two 4 KiB halves of L.dspark_state (16 KiB) for WAR-free direct-read Mode 4!
+    // pre_ran_step1_gru wrote step i_beg's state into L.dspark_state + 4096.
+    uint64_t cur_state_va = pre_ran_step1_gru ? (L.dspark_state + 4096ull) : L.dspark_state;
+    bool pending_slot0_merge = false;
 
     for (uint32_t i = i_beg; i < block_drafts; ++i) {
         const bool is_last   = (i + 1u == block_drafts);
         const bool cur_topk  = step_has_topk(i);
         const bool need_draw = (rnn_state_va != 0ull || !is_last || cur_topk);
 
-        if (w.joint_proj) {
-            if (use_fused_joint_gru && eng->k_w7_dspark_joint_gru) {
-                // 1 SINGLE 40-core dispatch reading joint_in ONCE across 3 rows + joint_b + GRU!
+        if (pending_slot0_merge) {
+            // Overlap 1-WG merge0 (AGX_BARRIER_NONE) concurrently with step i's joint_gru_direct!
+            agx_w4_dspark_merge_push m0{};
+            m0.cand_val_va       = L.dspark_cand_val + slot0_cand_off;
+            m0.cand_idx_va       = L.dspark_cand_idx + slot0_cand_off;
+            m0.out_topk_table_va = topk_table_va;
+            m0.n_embd            = w.n_embd;
+            m0.n_blocks          = n_blocks;
+            m0.block_drafts      = block_drafts;
+            m0.draft_pos         = 0u;
+            m0.n_splits          = n_splits;
+            m0.n_cand            = n_cand;
+            if (!agx_cdm_dispatch(stream, eng->k_w4_dspark_merge, n_blocks, 1u, 1u,
+                                  &m0, sizeof(m0), AGX_BARRIER_NONE)) {
+                return false;
+            }
+            pending_slot0_merge = false;
+        }
+
+        if (w.joint_proj && !(i == i_beg && pre_ran_step1_gru)) {
+            if (use_w15_direct_gru) {
+                // Wave 15: Zero-staging direct-read Mode 4 with ping-pong state_in_va -> state_va (0 WAR race!)
+                const uint64_t next_state_va = (cur_state_va == L.dspark_state)
+                    ? (L.dspark_state + 4096ull) : L.dspark_state;
+                agx_w7_dspark_joint_gru_push jpc{};
+                jpc.joint_in_va        = L.dspark_in;
+                jpc.joint_w_va         = agx_tensor_gpu_va(w.joint_proj);
+                jpc.joint_b_va         = w.joint_proj_b ? agx_tensor_gpu_va(w.joint_proj_b) : 0ull;
+                jpc.state_va           = next_state_va;
+                jpc.markov_out_va      = L.dspark_markov;
+                jpc.n_joint            = n_joint;
+                jpc.rank               = w.rank;
+                jpc.n_blocks           = n_blocks;
+                jpc.w_wtype            = jp_wt;
+                jpc.w_row_bytes        = jp_rb;
+                jpc.zero_state         = (i == i_beg) ? 1u : 0u;
+                jpc.state_in_va        = cur_state_va;
+                jpc.direct_w1_va       = agx_tensor_gpu_va(w.markov_w1);
+                jpc.direct_prev_tok_va = L.dspark_prev;
+                jpc.direct_hidden_va   = hidden_va;
+                jpc.direct_f_rnn_va    = has_frnn ? f_rnn_va : 0ull;
+                jpc.n_embd             = w.n_embd;
+                jpc.block_drafts       = block_drafts;
+                jpc.draft_pos          = i;
+                jpc.w1_wtype           = w1_wt;
+                jpc.w1_row_bytes       = w1_rb;
+                jpc.direct_flags       = has_frnn ? 2u : 0u;
+                if (!agx_cdm_dispatch(stream, eng->k_w7_dspark_joint_gru, w.rank, n_blocks, 1u,
+                                      &jpc, sizeof(jpc), AGX_BARRIER_STRONG_USC)) {
+                    return false;
+                }
+                cur_state_va = next_state_va;
+            } else if (use_fused_joint_gru && eng->k_w7_dspark_joint_gru) {
+                // Legacy staged Mode 4 (when rank > 256)
                 agx_w7_dspark_joint_gru_push jpc{};
                 jpc.joint_in_va   = L.dspark_in;
                 jpc.joint_w_va    = agx_tensor_gpu_va(w.joint_proj);
@@ -2074,22 +2464,41 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
             }
         }
 
-        bool use_w9_q4_mk = false;
+        if (i == i_beg && overlap_slot0_topk) {
+            // Overlap slot 0 top-64 extraction (SKIP_WRITE_OUT, upper cand_val/idx half) concurrently with i==1 w2_q4!
+            agx_w4_dspark_w2_push w0{};
+            w0.base_va         = out_logits_va;
+            w0.out_logits_va   = out_logits_va;
+            w0.cand_val_va     = L.dspark_cand_val + slot0_cand_off;
+            w0.cand_idx_va     = L.dspark_cand_idx + slot0_cand_off;
+            w0.rank            = w.rank;
+            w0.n_vocab         = w.n_vocab;
+            w0.n_blocks        = n_blocks;
+            w0.block_drafts    = block_drafts;
+            w0.draft_pos       = 0u;
+            w0.n_splits        = n_splits;
+            w0.flags           = AGX_W4_DSPARK_F_BASE_ONLY | AGX_W4_DSPARK_F_EMIT_TOP64 |
+                                 AGX_W15_DSPARK_F_SKIP_WRITE_OUT;
+            w0.base_stride_f32 = w.n_vocab;
+            if (!agx_cdm_dispatch(stream, eng->k_w4_dspark_w2, n_splits, n_blocks, 1u,
+                                  &w0, sizeof(w0), AGX_BARRIER_NONE)) {
+                return false;
+            }
+            pending_slot0_merge = true;
+        }
+
+        const bool fuse_w15_merge = use_w9_q4_mk && need_draw && (w2_done_cnt_va != 0ull) &&
+                                    (use_w15_direct_gru || is_last || w.joint_proj == nullptr);
 
         agx_w4_dspark_w2_push wpc{};
         wpc.markov_va       = L.dspark_markov;
         wpc.w2_va           = agx_tensor_gpu_va(w.markov_w2);
         wpc.w2_wtype        = w2_wt;
         wpc.w2_row_bytes    = w2_rb;
-        if (eng->dspark_bound.w2_q4_bo &&
-            eng->dspark_bound.w2_src_va == wpc.w2_va &&
-            eng->dspark_bound.w2_n_vocab == w.n_vocab &&
-            w.rank == 256u && w.n_vocab <= 204800u &&
-            eng->k_w9_dspark_w2_q4 != nullptr) {
+        if (use_w9_q4_mk) {
             wpc.w2_va        = eng->dspark_bound.w2_q4_bo->gpu_va;
             wpc.w2_wtype     = AGX_W8_WTYPE_Q4_32;
             wpc.w2_row_bytes = AGX_W8_Q4_32_R256_ROW_BYTES;
-            use_w9_q4_mk     = true;
         }
         const uint32_t step_splits = use_w9_q4_mk ? 160u : n_splits;
         wpc.w2_bias_va      = w.markov_w2_b ? agx_tensor_gpu_va(w.markov_w2_b) : 0ull;
@@ -2104,21 +2513,32 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
         wpc.draft_pos       = i;
         wpc.n_splits        = step_splits;
         wpc.flags           = (w.markov_w2_b ? AGX_W4_DSPARK_F_HAS_W2_BIAS : 0u) |
-                              (need_draw ? AGX_W4_DSPARK_F_EMIT_TOP64 : 0u);
+                              (need_draw ? AGX_W4_DSPARK_F_EMIT_TOP64 : 0u) |
+                              (fuse_w15_merge ? AGX_W15_DSPARK_F_FUSED_MERGE : 0u);
         wpc.w2_scale        = w2_scale;
         wpc.softcap         = w.softcap;
         wpc.inv_softcap     = (w.softcap > 0.0f) ? (1.0f / w.softcap) : 0.0f;
         wpc.base_stride_f32 = base_str;
+        if (fuse_w15_merge) {
+            wpc.done_cnt_va       = w2_done_cnt_va;
+            wpc.rnn_state_va      = rnn_state_va;
+            wpc.prev_tok_va       = L.dspark_prev;
+            wpc.out_pack_va       = out_h_nextn_va;
+            wpc.out_topk_table_va = cur_topk ? topk_table_va : 0ull;
+            wpc.n_embd            = w.n_embd;
+            wpc.n_cand            = n_cand;
+        }
 
         const agx_kernel * k_w2 = use_w9_q4_mk ? eng->k_w9_dspark_w2_q4 : eng->k_w4_dspark_w2;
+        const bool last_dispatch_of_head = is_last && !pending_slot0_merge && (!need_draw || fuse_w15_merge);
+        const agx_barrier_mode w2_bar = last_dispatch_of_head ? post_barrier : AGX_BARRIER_STRONG_USC;
         if (!agx_cdm_dispatch(stream, k_w2, step_splits, n_blocks, 1u,
-                              &wpc, sizeof(wpc),
-                              need_draw ? AGX_BARRIER_STRONG_USC : (is_last ? post_barrier : AGX_BARRIER_STRONG_USC))) {
+                              &wpc, sizeof(wpc), w2_bar)) {
             return false;
         }
 
-        if (need_draw) {
-            const bool fuse_next_pack = (!is_last && w.joint_proj != nullptr);
+        if (need_draw && !fuse_w15_merge) {
+            const bool fuse_next_pack = (!is_last && w.joint_proj != nullptr && !use_w15_direct_gru);
             agx_w4_dspark_merge_push mpc{};
             mpc.cand_val_va       = L.dspark_cand_val;
             mpc.cand_idx_va       = L.dspark_cand_idx;
@@ -2128,7 +2548,7 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
             mpc.next_w1_va        = fuse_next_pack ? agx_tensor_gpu_va(w.markov_w1) : 0ull;
             mpc.next_hidden_va    = fuse_next_pack ? hidden_va : 0ull;
             mpc.next_f_rnn_va     = fuse_next_pack ? f_rnn_va : 0ull;
-            mpc.next_state_va     = fuse_next_pack ? L.dspark_state : 0ull;
+            mpc.next_state_va     = fuse_next_pack ? cur_state_va : 0ull;
             mpc.next_joint_in_va  = fuse_next_pack ? L.dspark_in : 0ull;
             mpc.out_topk_table_va = cur_topk ? topk_table_va : 0ull;
             mpc.n_embd            = w.n_embd;
@@ -2142,11 +2562,29 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
             mpc.next_w1_wtype     = w1_wt;
             mpc.next_w1_row_bytes = w1_rb;
             mpc.next_flags        = has_frnn ? AGX_W4_DSPARK_F_HAS_FRNN : 0u;
+            const agx_barrier_mode m_bar = (is_last && !pending_slot0_merge) ? post_barrier : AGX_BARRIER_STRONG_USC;
             if (!agx_cdm_dispatch(stream, eng->k_w4_dspark_merge, n_blocks, 1u, 1u,
-                                  &mpc, sizeof(mpc),
-                                  is_last ? post_barrier : AGX_BARRIER_STRONG_USC)) {
+                                  &mpc, sizeof(mpc), m_bar)) {
                 return false;
             }
+        }
+    }
+
+    if (pending_slot0_merge) {
+        // Edge case: block_drafts == 2 so i == 1 was the last step
+        agx_w4_dspark_merge_push m0{};
+        m0.cand_val_va       = L.dspark_cand_val + slot0_cand_off;
+        m0.cand_idx_va       = L.dspark_cand_idx + slot0_cand_off;
+        m0.out_topk_table_va = topk_table_va;
+        m0.n_embd            = w.n_embd;
+        m0.n_blocks          = n_blocks;
+        m0.block_drafts      = block_drafts;
+        m0.draft_pos         = 0u;
+        m0.n_splits          = n_splits;
+        m0.n_cand            = n_cand;
+        if (!agx_cdm_dispatch(stream, eng->k_w4_dspark_merge, n_blocks, 1u, 1u,
+                              &m0, sizeof(m0), post_barrier)) {
+            return false;
         }
     }
     return true;
@@ -2204,8 +2642,10 @@ struct w4_pass_runtime {
     uint64_t v_va          = 0;
     uint32_t k_nb1         = 0;
     uint32_t k_nb2         = 0;
+    uint32_t k_nb3         = 0;
     uint32_t v_nb1         = 0;
     uint32_t v_nb2         = 0;
+    uint32_t v_nb3         = 0;
     uint32_t n_kv          = 0;
     uint64_t k_store_va    = 0;
     uint64_t v_store_va    = 0;
@@ -2250,6 +2690,9 @@ struct w4_discovered_graph {
 
     uint32_t n_tokens          = 0; // M (1..8)
     uint32_t n_out             = 0; // result_output->ne[1]
+    uint32_t n_seqs            = 1; // 1 (single-seq / verify) OR M (continuous batching)
+    bool     is_multi_seq      = false;
+    uint32_t n_stream          = 1; // 1 (unified KV) OR M (split-stream KV)
     uint64_t inp_tokens_va     = 0;
     uint64_t inp_pos_va        = 0;
     uint64_t s_copy_va         = 0;
@@ -2261,8 +2704,23 @@ struct w4_discovered_graph {
     uint64_t export_out_norm   = 0; // non-zero if t_layer_inp[48] is marked OUTPUT
     std::vector<w4_layer_inp_store> tok_norm_stores; // DSpark GPU layer_inp_dev SET_ROWS from tok_norm_out
     std::vector<w4_layer_inp_store> out_norm_stores; // DSpark GPU layer_inp_dev SET_ROWS from out_norm_out
+    struct w4_logits_copy {
+        uint64_t dst_va = 0;
+        uint32_t row    = 0;
+    };
+    std::vector<w15_greedy_write_entry> greedy_writes; // -bs backend greedy OUTPUTs (temp_max_idx, max_logit, greedy_sampled_token)
+    std::vector<w4_logits_copy>         logits_copies; // standalone greedy logits_seq OUTPUT views of PAD(result_output)
+    w15_greedy_row_bias                 greedy_row_bias[AGX_SLC_ARENA_MAX_M] = {};
+    bool                                has_greedy_row_bias = false;
     bool     output_prec_f32   = true;
 };
+
+static const struct ggml_tensor * w4_root_base(const struct ggml_tensor * t) {
+    while (t && t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
 
 static const struct ggml_tensor * w4_strip_views(const struct ggml_tensor * t) {
     while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW ||
@@ -2569,9 +3027,9 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
                        (long long) inp_tokens->ne[0], (long long) inp_tokens->ne[1],
                        (int) inp_tokens->type, (unsigned) AGX_SLC_ARENA_MAX_M);
     }
-    if (rs_s_copy->ne[0] != 1) {
-        // Multi-sequence batch: fall back cleanly to Wave 3 generic graph
-        W4_MK_FAIL("rs_s_copy->ne[0]=%lld != 1", (long long) rs_s_copy->ne[0]);
+    if (rs_s_copy->ne[0] < 1 || rs_s_copy->ne[0] > (int64_t) AGX_SLC_ARENA_MAX_M) {
+        W4_MK_FAIL("rs_s_copy->ne[0]=%lld out of [1..%u]",
+                       (long long) rs_s_copy->ne[0], (unsigned) AGX_SLC_ARENA_MAX_M);
     }
 
     // Harvest attn_rel_bias from fa_nodes[v]->src[6] (banded) or src[3] (legacy) BEFORE weight check:
@@ -2766,6 +3224,8 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
     }
 
     // 2. Discover per-pass (visit 0..47) KV cache, mask, rel_pos, and recurrent conv state VAs
+    uint32_t expected_n_stream = 0u;
+    uint32_t expected_n_seqs   = 0u;
     for (uint32_t v = 0; v < 48; ++v) {
         uint32_t il = 0, ip = 0;
         bool has_loop = false;
@@ -2793,11 +3253,25 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
         const struct ggml_tensor * v_l  = fa->src[2];
         const struct ggml_tensor * m_in = fa->src[3];
         if (!q_in || !k_l || !v_l || !m_in) W4_MK_FAIL("v=%u missing fa src", v);
-        if (q_in->ne[0] != 128 || q_in->ne[1] != (int64_t) out.n_tokens ||
-            q_in->ne[2] != 24 || q_in->ne[3] != 1 || k_l->ne[2] != 8 || v_l->ne[2] != 8) {
-            W4_MK_FAIL("v=%u fa dims q=[%lld,%lld,%lld] k2=%lld v2=%lld", v,
-                           (long long) q_in->ne[0], (long long) q_in->ne[1], (long long) q_in->ne[2],
-                           (long long) k_l->ne[2], (long long) v_l->ne[2]);
+        const bool is_unified_kv = (q_in->ne[1] == (int64_t) out.n_tokens && q_in->ne[3] == 1 &&
+                                    k_l->ne[3] == 1 && v_l->ne[3] == 1);
+        const bool is_split_kv   = (out.n_tokens > 1u && q_in->ne[1] == 1 &&
+                                    q_in->ne[3] == (int64_t) out.n_tokens &&
+                                    k_l->ne[3] == (int64_t) out.n_tokens &&
+                                    v_l->ne[3] == (int64_t) out.n_tokens);
+        if (q_in->ne[0] != 128 || q_in->ne[2] != 24 || k_l->ne[2] != 8 || v_l->ne[2] != 8 ||
+            (!is_unified_kv && !is_split_kv)) {
+            W4_MK_FAIL("v=%u fa dims q=[%lld,%lld,%lld,%lld] k=[%lld,%lld] v=[%lld,%lld]", v,
+                           (long long) q_in->ne[0], (long long) q_in->ne[1],
+                           (long long) q_in->ne[2], (long long) q_in->ne[3],
+                           (long long) k_l->ne[2], (long long) k_l->ne[3],
+                           (long long) v_l->ne[2], (long long) v_l->ne[3]);
+        }
+        const uint32_t cur_n_stream = is_split_kv ? out.n_tokens : 1u;
+        if (expected_n_stream == 0u) {
+            expected_n_stream = cur_n_stream;
+        } else if (expected_n_stream != cur_n_stream) {
+            W4_MK_FAIL("v=%u mixed n_stream=%u vs %u", v, cur_n_stream, expected_n_stream);
         }
         if ((k_l->type != GGML_TYPE_F16 && k_l->type != GGML_TYPE_Q8_0) || k_l->type != v_l->type) {
             W4_MK_FAIL("v=%u kv type k=%d v=%d", v, (int) k_l->type, (int) v_l->type);
@@ -2807,8 +3281,10 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
         P.v_va     = agx_tensor_gpu_va(v_l);
         P.k_nb1    = (uint32_t) k_l->nb[1];
         P.k_nb2    = (uint32_t) k_l->nb[2];
+        P.k_nb3    = (uint32_t) k_l->nb[3];
         P.v_nb1    = (uint32_t) v_l->nb[1];
         P.v_nb2    = (uint32_t) v_l->nb[2];
+        P.v_nb3    = (uint32_t) v_l->nb[3];
         P.n_kv     = (uint32_t) k_l->ne[1];
         P.graph_mask_va  = agx_tensor_gpu_va(m_in);
         P.graph_mask_nb1 = (uint32_t) m_in->nb[1];
@@ -2850,12 +3326,17 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
                 !rpos || rpos->type != GGML_TYPE_I32) {
                 W4_MK_FAIL("v=%u banded fa invalid raw_m/rtab/rpos", v);
             }
+            if (is_split_kv && (raw_m->ne[1] != 1 || raw_m->ne[3] != (int64_t) out.n_tokens)) {
+                W4_MK_FAIL("v=%u split-kv raw_m dims=[%lld,%lld,%lld,%lld]", v,
+                               (long long) raw_m->ne[0], (long long) raw_m->ne[1],
+                               (long long) raw_m->ne[2], (long long) raw_m->ne[3]);
+            }
             if (out.W.layers[ip].attn_rel_bias->ne[0] > 32) {
                 W4_MK_FAIL("v=%u banded n_rel=%lld > 32", v, (long long) out.W.layers[ip].attn_rel_bias->ne[0]);
             }
             P.has_banded_rel  = true;
             P.base_mask_va    = agx_tensor_gpu_va(raw_m);
-            P.bmask_nb1       = (uint32_t) raw_m->nb[1];
+            P.bmask_nb1       = is_split_kv ? (uint32_t) raw_m->nb[3] : (uint32_t) raw_m->nb[1];
             P.bmask_is_f16    = (raw_m->type == GGML_TYPE_F16);
             P.rel_table_va    = agx_tensor_gpu_va(rtab);
             P.rel_pos_pack_va = agx_tensor_gpu_va(rpos);
@@ -2879,7 +3360,7 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
                 W4_MK_FAIL("v=%u raw_m bad type=%d", v, raw_m ? (int) raw_m->type : -1);
             }
             P.base_mask_va = agx_tensor_gpu_va(raw_m);
-            P.bmask_nb1    = (uint32_t) raw_m->nb[1];
+            P.bmask_nb1    = is_split_kv ? (uint32_t) raw_m->nb[3] : (uint32_t) raw_m->nb[1];
             P.bmask_is_f16 = (raw_m->type == GGML_TYPE_F16);
 
             // kq_b_t = CONT(PERMUTE(RESHAPE(GET_ROWS(table, rel_pos))))
@@ -2905,8 +3386,12 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
         }
 
         const uint64_t r_size_B = (uint64_t) ggml_nbytes(r_raw);
-        const uint64_t k_size_B = (uint64_t) ggml_nbytes(k_l);
-        const uint64_t v_size_B = (uint64_t) ggml_nbytes(v_l);
+        const struct ggml_tensor * k_base = w4_root_base(k_l);
+        const struct ggml_tensor * v_base = w4_root_base(v_l);
+        const uint64_t k_base_va = (k_base && agx_tensor_gpu_va(k_base) != 0ull) ? agx_tensor_gpu_va(k_base) : P.k_va;
+        const uint64_t v_base_va = (v_base && agx_tensor_gpu_va(v_base) != 0ull) ? agx_tensor_gpu_va(v_base) : P.v_va;
+        const uint64_t k_size_B  = k_base ? (uint64_t) ggml_nbytes(k_base) : (uint64_t) ggml_nbytes(k_l);
+        const uint64_t v_size_B  = v_base ? (uint64_t) ggml_nbytes(v_base) : (uint64_t) ggml_nbytes(v_l);
 
         // Scan pass window [win_beg, win_end) to find k/v SET_ROWS, rs_zero FILL, and 4 conv state stores
         const int win_beg = (v == 0u) ? 0 : fa_node_idx[v - 1];
@@ -2917,13 +3402,13 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
             const struct ggml_tensor * nd = cgraph->nodes[j];
             if (!nd) continue;
             if (j < fa_node_idx[v] && nd->op == GGML_OP_SET_ROWS && nd->src[0] && nd->src[1]) {
-                if (!P.k_store_va && w4_tensor_in_va_range(nd, P.k_va, k_size_B) && nd->ne[0] == 1024) {
+                if (!P.k_store_va && w4_tensor_in_va_range(nd, k_base_va, k_size_B) && nd->ne[0] == 1024) {
                     P.k_store_va   = agx_tensor_gpu_va(nd);
                     P.k_store_nb1  = (uint32_t) nd->nb[1];
                     P.k_idxs_va    = agx_tensor_gpu_va(nd->src[1]);
                     P.k_ids_is_i64 = (nd->src[1]->type == GGML_TYPE_I64);
                     P.k_ids_nb0    = (uint32_t) nd->src[1]->nb[0];
-                } else if (!P.v_store_va && w4_tensor_in_va_range(nd, P.v_va, v_size_B) && nd->ne[0] == 1024) {
+                } else if (!P.v_store_va && w4_tensor_in_va_range(nd, v_base_va, v_size_B) && nd->ne[0] == 1024) {
                     P.v_store_va   = agx_tensor_gpu_va(nd);
                     P.v_store_nb1  = (uint32_t) nd->nb[1];
                     P.v_idxs_va    = agx_tensor_gpu_va(nd->src[1]);
@@ -2936,19 +3421,35 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
                 P.rs_zero_va    = agx_tensor_gpu_va(nd);
                 P.rs_zero_elems = (uint32_t) ggml_nelements(nd);
             }
-            if (n_conv_stores < 4 && (nd->op == GGML_OP_CPY || nd->op == GGML_OP_SET_ROWS) &&
+            if ((nd->op == GGML_OP_CPY || nd->op == GGML_OP_SET_ROWS) &&
                 w4_tensor_in_va_range(nd, P.r_l_va, r_size_B)) {
-                // Skip zero-size extra-state copy (`states_extra` when n_rs == 1)
+                // Skip zero-size extra-state copy (`states_extra` when n_rs == n_seqs)
                 if (ggml_nelements(nd) == 0) continue;
+                // Non-empty `states_extra` (ne[0] == 6656*3, n_rs > n_seqs): fall back cleanly for WAR safety!
+                if (nd->op == GGML_OP_CPY && nd->ne[0] == 6656 * 3) {
+                    W4_MK_FAIL("v=%u states_extra non-empty ne1=%lld (n_rs > n_seqs)", v, (long long) nd->ne[1]);
+                }
+                if (n_conv_stores >= 4) continue;
                 const uint64_t cva = agx_tensor_gpu_va(nd);
+                uint32_t store_n_seqs = 0u;
                 if (nd->op == GGML_OP_CPY) {
+                    store_n_seqs               = (uint32_t) nd->ne[1];
                     P.cell_va[n_conv_stores++] = cva;
                     P.rollback_slots           = 1u;
                     P.rollback_stride_f32      = 0u;
                 } else if (nd->op == GGML_OP_SET_ROWS && nd->src[0]) {
+                    store_n_seqs               = (uint32_t) nd->ne[3];
                     P.cell_va[n_conv_stores++] = cva;
                     P.rollback_slots           = (uint32_t) nd->src[0]->ne[1];
                     P.rollback_stride_f32      = (uint32_t) (nd->nb[1] / sizeof(float));
+                }
+                if (store_n_seqs != 1u && store_n_seqs != out.n_tokens) {
+                    W4_MK_FAIL("v=%u unsupported store_n_seqs=%u (M=%u)", v, store_n_seqs, out.n_tokens);
+                }
+                if (expected_n_seqs == 0u) {
+                    expected_n_seqs = store_n_seqs;
+                } else if (expected_n_seqs != store_n_seqs) {
+                    W4_MK_FAIL("v=%u mixed store_n_seqs=%u vs %u", v, store_n_seqs, expected_n_seqs);
                 }
             }
         }
@@ -2965,9 +3466,163 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
                            (long long) (P.cell_va[2] - P.cell_va[0]),
                            (long long) (P.cell_va[3] - P.cell_va[0]));
         }
+        if (expected_n_seqs > 1u && P.rollback_slots != 1u) {
+            W4_MK_FAIL("v=%u multi_seq requires rollback_slots==1 (got %u)", v, P.rollback_slots);
+        }
+    }
+    if ((int64_t) expected_n_seqs != rs_s_copy->ne[0]) {
+        W4_MK_FAIL("n_rs=%lld != n_seqs=%u", (long long) rs_s_copy->ne[0], expected_n_seqs);
+    }
+    out.n_seqs       = expected_n_seqs ? expected_n_seqs : 1u;
+    out.is_multi_seq = (out.n_seqs == out.n_tokens && out.n_tokens > 1u);
+    out.n_stream     = expected_n_stream ? expected_n_stream : 1u;
+
+    // 3. Audit EVERY GGML_TENSOR_FLAG_OUTPUT node in cgraph (handles DSpark t_layer_inp[0..48] & -bs greedy outputs!)
+    auto trace_ro_row = [&](const struct ggml_tensor * t, uint32_t * out_row) -> bool {
+        if (!t) return false;
+        const struct ggml_tensor * base = t->view_src ? t->view_src : t;
+        size_t offs = t->view_src ? t->view_offs : 0u;
+        while (base && base->view_src) {
+            offs += base->view_offs;
+            base = base->view_src;
+        }
+        if (base && base->op == GGML_OP_PAD && base->src[0]) {
+            const struct ggml_tensor * ps0 = w4_strip_views(base->src[0]);
+            if (ps0 != result_output && ps0 && (ps0->op == GGML_OP_CPY || ps0->op == GGML_OP_CONT)) {
+                ps0 = w4_strip_views(ps0->src[0]);
+            }
+            if (ps0 == result_output) {
+                base = result_output;
+            }
+        }
+        if (base != result_output) return false;
+        const size_t row_B = (size_t) out.hp.n_vocab_unpadded * sizeof(float);
+        if (row_B == 0u || (offs % row_B) != 0u) return false;
+        const uint32_t row = (uint32_t) (offs / row_B);
+        if (row >= out.n_out) return false;
+        *out_row = row;
+        return true;
+    };
+
+    // Recursively unwrap greedy-invariant logit transforms before temp<=0 / greedy:
+    //   - direct logits_seq = VIEW(PAD(result_output), row)
+    //   - logit_bias (--ignore-eos / suppress_tokens): ADD(logits, RESHAPE(SET_ROWS(FILL(0), bias_vals, bias_idxs)))
+    //   - min_p (default 0.05): ADD(logits, LOG(STEP(SUB(logits, SCALE_BIAS(GET_ROWS(logits, ARGMAX(logits)), 1.0, log(p)<=0)))))
+    //     (exact mathematical identity for both argmax and max_logit since log(p) <= 0!)
+    struct w15_traced_logits {
+        uint32_t            row = 0u;
+        w15_greedy_row_bias bias{};
+    };
+    auto trace_greedy_logits = [&](const struct ggml_tensor * t, w15_traced_logits * res) -> bool {
+        res->row  = 0u;
+        res->bias = w15_greedy_row_bias{};
+        const struct ggml_tensor * cur = t;
+        for (int depth = 0; depth < 8 && cur != nullptr; ++depth) {
+            if (trace_ro_row(cur, &res->row)) {
+                return true;
+            }
+            // Strip zero-offset RESHAPE/VIEW wrappers sitting on top of ADD
+            while (cur && (cur->op == GGML_OP_RESHAPE || (cur->op == GGML_OP_VIEW && cur->view_offs == 0u)) && cur->src[0]) {
+                cur = cur->src[0];
+                if (trace_ro_row(cur, &res->row)) {
+                    return true;
+                }
+            }
+            if (!cur || cur->op != GGML_OP_ADD || !cur->src[0] || !cur->src[1]) {
+                return false;
+            }
+            bool unwrapped = false;
+            for (int side = 0; side < 2 && !unwrapped; ++side) {
+                const struct ggml_tensor * a = cur->src[side];
+                const struct ggml_tensor * b = cur->src[1 - side];
+                const struct ggml_tensor * bs = w4_strip_views(b);
+
+                // Pattern A: logit_bias = SET_ROWS(FILL(0.0f), inp_logit_bias [1, n], inp_logit_idxs [n])
+                if (bs && bs->op == GGML_OP_SET_ROWS && bs->src[0] && bs->src[1] && bs->src[2] &&
+                    bs->src[0]->type == GGML_TYPE_F32 && bs->src[0]->ne[0] == 1 &&
+                    bs->src[1]->type == GGML_TYPE_I32 && bs->src[1]->ne[0] == bs->src[0]->ne[1] &&
+                    bs->src[1]->ne[0] >= 1 && bs->src[1]->ne[0] <= 64 && res->bias.n_bias == 0u) {
+                    const struct ggml_tensor * fill = w4_strip_views(bs->src[2]);
+                    float fill_val = 1.0f;
+                    if (fill && fill->op == GGML_OP_FILL) {
+                        std::memcpy(&fill_val, fill->op_params, sizeof(float));
+                    }
+                    const uint64_t bva = agx_tensor_gpu_va(bs->src[0]);
+                    const uint64_t iva = agx_tensor_gpu_va(bs->src[1]);
+                    if (fill && fill->op == GGML_OP_FILL && fill_val == 0.0f && bva != 0ull && iva != 0ull) {
+                        res->bias.vals_va = bva;
+                        res->bias.idxs_va = iva;
+                        res->bias.n_bias  = (uint32_t) bs->src[1]->ne[0];
+                        cur               = a;
+                        unwrapped         = true;
+                        continue;
+                    }
+                }
+
+                // Pattern B: min_p = LOG(STEP(SUB(a, SCALE_BIAS(GET_ROWS(a, ARGMAX(a)), 1.0f, log(p)<=0.0f))))
+                if (bs && bs->op == GGML_OP_LOG && bs->src[0] &&
+                    bs->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(bs->src[0]) == GGML_UNARY_OP_STEP &&
+                    bs->src[0]->src[0] && bs->src[0]->src[0]->op == GGML_OP_SUB &&
+                    bs->src[0]->src[0]->src[0] && bs->src[0]->src[0]->src[1]) {
+                    const struct ggml_tensor * sub = bs->src[0]->src[0];
+                    const struct ggml_tensor * th  = sub->src[1];
+                    if (w4_strip_views(sub->src[0]) == w4_strip_views(a) &&
+                        th->op == GGML_OP_SCALE && th->src[0] &&
+                        th->src[0]->op == GGML_OP_GET_ROWS && th->src[0]->src[0] && th->src[0]->src[1]) {
+                        float sc = 0.0f, bi = 1.0f;
+                        w4_read_scale_params(th, &sc, &bi);
+                        const struct ggml_tensor * gr_a = th->src[0];
+                        const struct ggml_tensor * am   = w4_strip_views(gr_a->src[1]);
+                        if (sc == 1.0f && bi <= 0.0f &&
+                            w4_strip_views(gr_a->src[0]) == w4_strip_views(a) &&
+                            am && am->op == GGML_OP_ARGMAX && am->src[0] &&
+                            w4_strip_views(am->src[0]) == w4_strip_views(a)) {
+                            cur       = a;
+                            unwrapped = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (!unwrapped) return false;
+        }
+        return false;
+    };
+
+    auto register_row_bias = [&](uint32_t row, const w15_greedy_row_bias & b) -> bool {
+        if (row >= AGX_SLC_ARENA_MAX_M) return false;
+        if (b.n_bias == 0u) return true;
+        auto & dst = out.greedy_row_bias[row];
+        if (dst.n_bias == 0u) {
+            dst = b;
+            out.has_greedy_row_bias = true;
+            return true;
+        }
+        return dst.vals_va == b.vals_va && dst.idxs_va == b.idxs_va && dst.n_bias == b.n_bias;
+    };
+
+    std::vector<std::pair<const struct ggml_tensor *, w15_traced_logits>> argmax_rows;
+    auto find_argmax_row = [&](const struct ggml_tensor * t, w15_traced_logits * out_tr) -> bool {
+        const struct ggml_tensor * st = w4_strip_views(t);
+        for (const auto & kv : argmax_rows) {
+            if (kv.first == st) {
+                *out_tr = kv.second;
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * n = cgraph->nodes[i];
+        if (!n || n->op != GGML_OP_ARGMAX || n->type != GGML_TYPE_I32 ||
+            ggml_nelements(n) != 1 || !n->src[0]) continue;
+        w15_traced_logits tr{};
+        if (ggml_nelements(n->src[0]) == (int64_t) out.hp.n_vocab_unpadded &&
+            trace_greedy_logits(n->src[0], &tr)) {
+            argmax_rows.emplace_back(n, tr);
+        }
     }
 
-    // 3. Audit EVERY GGML_TENSOR_FLAG_OUTPUT node in cgraph (handles DSpark t_layer_inp[0..48] & rejects unknown outputs!)
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const struct ggml_tensor * n = cgraph->nodes[i];
         if (!n || (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) continue;
@@ -2992,10 +3647,71 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
                 break;
             }
         }
-        if (!matched_lout) {
-            // Unknown output tensor requested by caller -> fall back cleanly to Wave 3 generic graph
-            W4_MK_FAIL("unknown OUTPUT tensor '%s' op=%d", n->name, (int) n->op);
+        if (matched_lout) continue;
+        // Skip unselected ggml_build_forward_select sampler branches (marked OUTPUT for host lifetime, COMPUTE == 0!)
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+
+        // Wave 15: Match -bs backend greedy sampling outputs (temp<=0 + greedy, optional logit_bias/min_p)
+        w15_traced_logits tr{};
+        if (find_argmax_row(n, &tr)) {
+            // temp_max_idx OR standalone greedy_argmax on result_output[row]
+            const uint64_t va = agx_tensor_gpu_va(n);
+            if (!va || !register_row_bias(tr.row, tr.bias)) {
+                W4_MK_FAIL("greedy argmax OUTPUT '%s' bad VA or conflicting row bias", n->name);
+            }
+            out.greedy_writes.push_back({ va, tr.row, 0u });
+            continue;
         }
+        if (n->op == GGML_OP_GET_ROWS && n->type == GGML_TYPE_F32 &&
+            ggml_nelements(n) == 1 && n->src[0] && n->src[1]) {
+            // max_logit = GET_ROWS(reshape(logits_seq/[biased]/[min_p]), temp_max_idx)
+            w15_traced_logits tr0{}, tr1{};
+            if (ggml_nelements(n->src[0]) == (int64_t) out.hp.n_vocab_unpadded &&
+                trace_greedy_logits(n->src[0], &tr0) && find_argmax_row(n->src[1], &tr1) &&
+                tr0.row == tr1.row && tr0.bias.n_bias == tr1.bias.n_bias &&
+                tr0.bias.vals_va == tr1.bias.vals_va && tr0.bias.idxs_va == tr1.bias.idxs_va) {
+                const uint64_t va = agx_tensor_gpu_va(n);
+                if (!va || !register_row_bias(tr0.row, tr0.bias)) {
+                    W4_MK_FAIL("greedy max_logit OUTPUT '%s' bad VA or conflicting row bias", n->name);
+                }
+                out.greedy_writes.push_back({ va, tr0.row, 1u });
+                continue;
+            }
+        }
+        if (n->op == GGML_OP_GET_ROWS && n->type == GGML_TYPE_I32 &&
+            ggml_nelements(n) == 1 && n->src[0] && n->src[1]) {
+            // greedy_sampled_token = GET_ROWS(temp_max_idx, greedy_argmax(1-elem max_logit))
+            w15_traced_logits tr0{};
+            const struct ggml_tensor * idx_node = w4_strip_views(n->src[1]);
+            if (find_argmax_row(n->src[0], &tr0) && idx_node && idx_node->op == GGML_OP_ARGMAX &&
+                idx_node->src[0] && ggml_nelements(idx_node->src[0]) == 1) {
+                const uint64_t va = agx_tensor_gpu_va(n);
+                if (!va || !register_row_bias(tr0.row, tr0.bias)) {
+                    W4_MK_FAIL("greedy_sampled_token OUTPUT '%s' bad VA or conflicting row bias", n->name);
+                }
+                out.greedy_writes.push_back({ va, tr0.row, 0u });
+                continue;
+            }
+        }
+        uint32_t row = 0u;
+        if (n->op == GGML_OP_VIEW && n->type == GGML_TYPE_F32 &&
+            ggml_nelements(n) == (int64_t) out.hp.n_vocab_unpadded && trace_ro_row(n, &row)) {
+            // Standalone greedy logits_seq OUTPUT (view of PAD(result_output))
+            const uint64_t va = agx_tensor_gpu_va(n);
+            if (!va) W4_MK_FAIL("greedy logits_seq OUTPUT '%s' missing GPU VA", n->name);
+            if (va != out.result_output_va + (uint64_t) row * out.hp.n_vocab_unpadded * sizeof(float)) {
+                out.logits_copies.push_back({ va, row });
+            }
+            continue;
+        }
+
+        // Unknown output tensor requested by caller -> fall back cleanly to Wave 3 generic graph
+        const struct ggml_tensor * s0 = n->src[0];
+        const struct ggml_tensor * s0_base = s0 ? w4_strip_views(s0) : nullptr;
+        W4_MK_FAIL("unknown OUTPUT tensor '%s' op=%d src0='%s'(op=%d,ne0=%lld) base='%s'(op=%d)",
+                       n->name, (int) n->op,
+                       s0 ? s0->name : "null", s0 ? (int) s0->op : -1, s0 ? (long long) s0->ne[0] : -1LL,
+                       s0_base ? s0_base->name : "null", s0_base ? (int) s0_base->op : -1);
     }
 
     // 4. Discover DSpark GPU layer_inp_dev SET_ROWS side-effect writes (ne[0]==2304, F32, src0 in t_layer_inp[0..48])
@@ -4506,7 +5222,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
     const size_t sz_inter    = agx_align_up((size_t) M_cap * F * sizeof(float), AGX_CACHE_LINE_BYTES);
     const size_t sz_inter_f16= agx_align_up((size_t) M_cap * F * sizeof(uint16_t), AGX_CACHE_LINE_BYTES);
     const size_t sz_ss       = agx_align_up((size_t) ((D + 7u) / 8u) * 32u * sizeof(float), AGX_CACHE_LINE_BYTES);
-    const size_t sz_counters = 65u * AGX_CACHE_LINE_BYTES; // [0]=Mode15 done_cnt, [1..64]=Mode16 done_heads
+    const size_t sz_counters = 69u * AGX_CACHE_LINE_BYTES; // [0]=Mode15 done_cnt, [1..64]=Mode16 done_heads, [65..68]=Mode13 fused merge done_cnt[0..3]
     const size_t sz_lm_pad   = G.lm_pad_aliases_out
         ? agx_align_up((size_t) M * G.n_vocab_padded * sizeof(float), AGX_CACHE_LINE_BYTES) : 0u;
 
@@ -4564,16 +5280,19 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
     const uint64_t va_inter      = sb + o_inter;
     const uint64_t va_inter_f16  = sb + o_inter_f16;
     const uint64_t va_ss         = sb + o_ss;
-    const uint64_t va_done_cnt   = sb + o_counters;
-    const uint64_t va_done_heads = sb + o_counters + AGX_CACHE_LINE_BYTES;
-    const uint64_t va_lm_pad     = G.lm_pad_aliases_out ? (sb + o_lm_pad) : G.lm_head_pad_va;
+    const uint64_t va_done_cnt    = sb + o_counters;
+    const uint64_t va_done_heads  = sb + o_counters + AGX_CACHE_LINE_BYTES;
+    const uint64_t va_w2_done_cnt = sb + o_counters + 65u * AGX_CACHE_LINE_BYTES;
+    const uint64_t va_lm_pad      = G.lm_pad_aliases_out ? (sb + o_lm_pad) : G.lm_head_pad_va;
 
     auto * kv_pool = static_cast<agx_kv_hybrid_pool *>(ctx->kv_hybrid_state);
     agx_cdm_stream * stream = ctx->stream;
 
     auto try_w9_q8_gemv = [&](uint64_t w_va, uint64_t x_f16_va,
                               uint64_t y_va, uint32_t N, uint32_t K, uint32_t y_str,
-                              bool allow_m8, agx_barrier_mode bar) -> bool {
+                              bool allow_m8, agx_barrier_mode bar,
+                              uint64_t slot0_y_va = 0ull, uint32_t slot0_y_str = 0u,
+                              uint32_t slot0_blk_drafts = 0u) -> bool {
         if (x_f16_va == 0ull || (K % 256u) != 0u || M == 0u || M > 8u) return false;
         if (M > 5u && !allow_m8) return false;
         const agx_kernel * k = (M <= 4u)
@@ -4581,14 +5300,17 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             : ((M == 5u && eng->k_w9_q8_gemv_m5_f16) ? eng->k_w9_q8_gemv_m5_f16 : eng->k_w9_q8_gemv_m8_f16);
         if (!k) return false;
         agx_w9_q8_gemv_m_push pc{};
-        pc.w_va     = w_va;
-        pc.x_va     = x_f16_va;
-        pc.y_va     = y_va;
-        pc.M        = M;
-        pc.N        = N;
-        pc.K        = K;
-        pc.x_stride = K;
-        pc.y_stride = y_str;
+        pc.w_va             = w_va;
+        pc.x_va             = x_f16_va;
+        pc.y_va             = y_va;
+        pc.M                = M;
+        pc.N                = N;
+        pc.K                = K;
+        pc.x_stride         = K;
+        pc.y_stride         = y_str;
+        pc.slot0_y_va       = slot0_y_va;
+        pc.slot0_y_stride   = slot0_y_str;
+        pc.slot0_blk_drafts = slot0_blk_drafts;
         return agx_cdm_dispatch(stream, k, (N + 7u) / 8u, 1u, 1u, &pc, sizeof(pc), bar);
     };
 
@@ -4596,6 +5318,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
                                  : ((M == 5u) ? eng->k_w14_dspark_gemv_res_norm_m5 : nullptr);
     const agx_kernel * k_qkv_rf  = (M <= 4u) ? eng->k_w14_dspark_qkv_rope_fused_m4
                                  : ((M == 5u) ? eng->k_w14_dspark_qkv_rope_fused_m5 : nullptr);
+    uint32_t n_q16_hits = 0u, n_w15_hits = 0u, n_d15_hits = 0u;
 
     const auto t_enc_beg = std::chrono::steady_clock::now();
     agx_cdm_stream_reset(stream);
@@ -4615,7 +5338,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         ipc.out_norm_va      = va_norm;
         ipc.out_norm_f16_va  = va_norm_f16;
         ipc.zero_counters_va = va_done_cnt;
-        ipc.zero_counters_n  = 65u;
+        ipc.zero_counters_n  = 69u;
         ipc.n_embd           = D;
         ipc.n_tokens         = M;
         ipc.block_drafts     = G.block_drafts;
@@ -4691,6 +5414,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
                                   &fpc, sizeof(fpc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
+            ++n_q16_hits;
         } else {
             uint64_t q_raw_va = va_qkv_raw;
             uint64_t k_raw_va = va_k_raw_fb;
@@ -4797,10 +5521,10 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             }
         }
 
-        // 1d+1e. Wave 14 Fused 32-ActSG W_o + ResAdd + FFN RMSNorm + FP16-Mirror (Mode 15: 0 va_wo_out traffic, -1 STRONG_USC!)
+        // 1d+1e. Wave 15 Fused 32-ActSG W_o + [post_attn_norm] + ResAdd + FFN RMSNorm + FP16-Mirror (Mode 15!)
         const bool use_fused_wo_rn = use_dspark_wo_f16 && (k_gemv_rn != nullptr) &&
-                                     !L.attn_post_norm && ((D % 8u) == 0u) &&
-                                     ((uint32_t) L.wo->ne[1] == D);
+                                     (!L.attn_post_norm || L.attn_post_norm->type == GGML_TYPE_F32) &&
+                                     ((D % 8u) == 0u) && ((uint32_t) L.wo->ne[1] == D);
         if (use_fused_wo_rn) {
             agx_w14_dspark_gemv_res_norm_push wpc{};
             wpc.w_va            = agx_tensor_gpu_va(L.wo);
@@ -4818,10 +5542,12 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             wpc.N               = D;
             wpc.K               = (uint32_t) L.wo->ne[0];
             wpc.rms_eps         = G.rms_eps;
+            wpc.post_nw_va      = L.attn_post_norm ? agx_tensor_gpu_va(L.attn_post_norm) : 0ull;
             if (!agx_cdm_dispatch(stream, k_gemv_rn, D / 8u, 1u, 1u,
                                   &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
+            ++n_w15_hits;
         } else {
             if (!(use_dspark_wo_f16 &&
                   try_w9_q8_gemv(agx_tensor_gpu_va(L.wo), va_attn_out, va_wo_out,
@@ -4900,13 +5626,14 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             }
         }
 
-        // 1h+1i. Wave 14 Fused 32-ActSG FFN Down + ResAdd + [out_scale] + Next Attn/Output RMSNorm + FP16 (Mode 15!)
+        // 1h+1i. Wave 15 Fused 32-ActSG FFN Down + [post_ffw_norm] + ResAdd + [out_scale] + Next Attn/Output RMSNorm + FP16 (Mode 15!)
         const bool is_last_layer = (il + 1u == G.n_layers);
         const bool use_fused_dn_rn = use_w12_gu_f16 && (M >= 1u && M <= 5u) && (k_gemv_rn != nullptr) &&
                                      (L.ffn_down->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(L.ffn_down) &&
                                      (((uint32_t) L.ffn_down->ne[0] % 256u) == 0u) &&
                                      ((uint32_t) L.ffn_down->ne[1] == D) &&
-                                     !L.ffn_post_norm && ((D % 8u) == 0u);
+                                     (!L.ffn_post_norm || L.ffn_post_norm->type == GGML_TYPE_F32) &&
+                                     ((D % 8u) == 0u);
         if (use_fused_dn_rn) {
             agx_w14_dspark_gemv_res_norm_push dpc{};
             dpc.w_va            = agx_tensor_gpu_va(L.ffn_down);
@@ -4925,10 +5652,12 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             dpc.N               = D;
             dpc.K               = (uint32_t) L.ffn_down->ne[0];
             dpc.rms_eps         = G.rms_eps;
+            dpc.post_nw_va      = L.ffn_post_norm ? agx_tensor_gpu_va(L.ffn_post_norm) : 0ull;
             if (!agx_cdm_dispatch(stream, k_gemv_rn, D / 8u, 1u, 1u,
                                   &dpc, sizeof(dpc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
+            ++n_d15_hits;
         } else {
             if (!(use_w12_gu_f16 && L.ffn_down->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_down) &&
                   try_w9_q8_gemv(agx_tensor_gpu_va(L.ffn_down), va_inter_f16,
@@ -4961,15 +5690,74 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         }
     }
 
-    // Step 2: Shared LM Head (0-SRAM 0-barrier direct-L1 FP16 Q8 GEMV -> va_lm_pad [n_vocab_padded, M]!)
+    // Step 2 + Step 3 Wave 15 Overlap:
+    //   1) Pre-dispatch step-1 joint_gru_direct (AGX_BARRIER_NONE!) to run CONCURRENTLY behind LM Head
+    //      (also initializes L.dspark_prev + zeros h_nextn[0], completely eliminating MARKOV_INIT!).
+    //   2) LM Head writes slot 0 directly into G.final_out_va (eliminating 1.6 MB slot-0 DRAM copy!).
+    bool pre_ran_step1_gru = false;
+    bool slot0_written     = false;
     {
+        agx_slc_arena * slc_mk = agx_backend_get_slc_arena(ctx);
+        const auto & mw = G.markov;
+        const bool can_pre_gru = (slc_mk != nullptr) &&
+                                 (mw.joint_proj != nullptr) && (mw.markov_w1 != nullptr) &&
+                                 !mw.sample_from_anchor && (G.block_drafts >= 2u) &&
+                                 (mw.rank > 0u && mw.rank <= 256u) &&
+                                 (eng->k_w7_dspark_joint_gru != nullptr) &&
+                                 (mw.joint_proj->type == GGML_TYPE_F32 || mw.joint_proj->type == GGML_TYPE_F16 ||
+                                  mw.joint_proj->type == GGML_TYPE_BF16 || mw.joint_proj->type == GGML_TYPE_Q8_0) &&
+                                 (mw.joint_proj->ne[0] % 8 == 0);
+        if (can_pre_gru) {
+            const agx_w4_slc_layout Lmk = agx_w4_partition_slc(slc_mk);
+            const bool has_frnn = (mw.has_f_rnn && G.rnn_state_va != 0ull);
+            uint32_t jp_rb = 0u, w1_rb = 0u;
+            const uint32_t jp_wt = agx_inkling2_tensor_wtype(mw.joint_proj, &jp_rb);
+            const uint32_t w1_wt = agx_inkling2_tensor_wtype(mw.markov_w1,  &w1_rb);
+            agx_w7_dspark_joint_gru_push jpc{};
+            jpc.joint_in_va         = Lmk.dspark_in;
+            jpc.joint_w_va          = agx_tensor_gpu_va(mw.joint_proj);
+            jpc.joint_b_va          = mw.joint_proj_b ? agx_tensor_gpu_va(mw.joint_proj_b) : 0ull;
+            jpc.state_va            = Lmk.dspark_state + 4096ull;
+            jpc.markov_out_va       = Lmk.dspark_markov;
+            jpc.n_joint             = 2u * mw.rank + (has_frnn ? 2u * mw.n_embd : mw.n_embd);
+            jpc.rank                = mw.rank;
+            jpc.n_blocks            = G.n_blocks;
+            jpc.w_wtype             = jp_wt;
+            jpc.w_row_bytes         = jp_rb;
+            jpc.zero_state          = 1u;
+            jpc.state_in_va         = Lmk.dspark_state;
+            jpc.direct_w1_va        = agx_tensor_gpu_va(mw.markov_w1);
+            jpc.direct_prev_tok_va  = G.inp_tokens_va;
+            jpc.direct_hidden_va    = va_norm;
+            jpc.direct_f_rnn_va     = has_frnn ? G.rnn_state_va : 0ull;
+            jpc.init_prev_out_va    = Lmk.dspark_prev;
+            jpc.init_zero_hnextn_va = (G.rnn_state_va != 0ull) ? G.final_h_nextn_va : 0ull;
+            jpc.n_embd              = mw.n_embd;
+            jpc.block_drafts        = G.block_drafts;
+            jpc.draft_pos           = 1u;
+            jpc.w1_wtype            = w1_wt;
+            jpc.w1_row_bytes        = w1_rb;
+            jpc.direct_flags        = 1u | (has_frnn ? 2u : 0u); // bit0=strided anchor_toks[blk*block_drafts]
+            if (!agx_cdm_dispatch(stream, eng->k_w7_dspark_joint_gru, mw.rank, G.n_blocks, 1u,
+                                  &jpc, sizeof(jpc), AGX_BARRIER_NONE)) {
+                return false;
+            }
+            pre_ran_step1_gru = true;
+        }
+
         agx_weight_layout lm_layout = AGX_WEIGHT_F32;
         if (!agx_gemm_infer_weight_layout(G.output, &lm_layout)) return false;
         const bool lm_allow_m8 = G.lm_head_prec_f32;
-        if (!(lm_layout == AGX_WEIGHT_Q8_0_REPACKED &&
-              try_w9_q8_gemv(agx_tensor_gpu_va(G.output), va_norm_f16,
-                             va_lm_pad, G.n_vocab_padded, D, G.n_vocab_padded,
-                             lm_allow_m8, AGX_BARRIER_STRONG_USC))) {
+        const bool route_slot0 = (!mw.sample_from_anchor && G.final_out_va != 0ull && G.block_drafts >= 1u);
+        if (lm_layout == AGX_WEIGHT_Q8_0_REPACKED &&
+            try_w9_q8_gemv(agx_tensor_gpu_va(G.output), va_norm_f16,
+                           va_lm_pad, G.n_vocab, D, G.n_vocab_padded,
+                           lm_allow_m8, AGX_BARRIER_STRONG_USC,
+                           route_slot0 ? G.final_out_va : 0ull,
+                           route_slot0 ? (G.block_drafts * G.n_vocab) : 0u,
+                           route_slot0 ? G.block_drafts : 0u)) {
+            slot0_written = route_slot0;
+        } else {
             agx_gemm_desc d{};
             d.w_va         = agx_tensor_gpu_va(G.output);
             d.x_va         = va_norm;
@@ -4986,7 +5774,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         }
     }
 
-    // Step 3: Fused 4-Step DSpark Markov Head (+ inline backend top_k/top_k_rows, reading padded va_lm_pad directly!)
+    // Step 3: Fused 4-Step DSpark Markov Head (+ fused last-WG merge + inline backend top_k/top_k_rows!)
     if (!agx_dspark_dispatch_markov_head_w7(eng, stream, G.markov,
                                             G.inp_tokens_va, va_lm_pad, G.n_vocab_padded,
                                             va_norm, G.rnn_state_va, G.rnn_state_va,
@@ -4994,7 +5782,8 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
                                             G.n_blocks, G.block_drafts,
                                             AGX_BARRIER_MEMORY_HOST,
                                             G.has_any_topk ? G.topk_rows.data() : nullptr,
-                                            G.has_any_topk ? (uint32_t) G.topk_rows.size() : 0u)) {
+                                            G.has_any_topk ? (uint32_t) G.topk_rows.size() : 0u,
+                                            pre_ran_step1_gru, slot0_written, va_w2_done_cnt)) {
         return false;
     }
 
@@ -5012,9 +5801,10 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         agx_cdm_stats cdm_after{};
         agx_cdm_get_stats(stream, &cdm_after);
         std::fprintf(stderr,
-                     "[ggml-agx DSPARK MK STATS] layers=%u M=%u blk=%u drafts=%u kv=%s dispatches=%llu submits=%llu "
-                     "usc_bar=%llu cpu_enc=%.2fms gpu=%.2fms\n",
+                     "[ggml-agx DSPARK MK STATS] layers=%u M=%u blk=%u drafts=%u kv=%s q16=%u w15=%u d15=%u "
+                     "dispatches=%llu submits=%llu usc_bar=%llu cpu_enc=%.2fms gpu=%.2fms\n",
                      G.n_layers, M, G.n_blocks, G.block_drafts, G.layers[0].kv_is_q8 ? "Q8_0" : "F16",
+                     n_q16_hits, n_w15_hits, n_d15_hits,
                      (unsigned long long) (cdm_after.dispatches          - cdm_before.dispatches),
                      (unsigned long long) (cdm_after.submits             - cdm_before.submits),
                      (unsigned long long) (cdm_after.strong_usc_barriers - cdm_before.strong_usc_barriers),
@@ -6045,7 +6835,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                       (post_ffn_do_mix  ? AGX_W5_PFLAG_POST_FFN_DO_MIX   : 0u) |
                       (post_ffn_do_norm ? AGX_W5_PFLAG_POST_FFN_DO_NORM  : 0u) |
                       (fuse_wo          ? AGX_W5_PFLAG_FUSE_WO           : 0u) |
-                      (emit_x_f16       ? AGX_W5_PFLAG_EMIT_X_F16        : 0u);
+                      (emit_x_f16       ? AGX_W5_PFLAG_EMIT_X_F16        : 0u) |
+                      (G.is_multi_seq   ? AGX_W15_PFLAG_MULTI_SEQ        : 0u);
             d.r_nb1_f32           = P.r_nb1_f32;
             d.n_expert            = hp.n_expert;
             d.n_ff_exp            = hp.n_ff_exp;
@@ -6149,6 +6940,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                                    (mask_need_B <= L.kq_mask_f16_bytes);
             const bool     use_banded_table      = P.has_banded_rel && !use_banded_swa_inline;
             const bool     use_slc_mask          = (!use_banded_table) && (mask_need_B <= L.kq_mask_f16_bytes);
+            if (!use_slc_mask && !use_banded_table && G.n_stream > 1u) {
+                return false;
+            }
             const uint64_t kq_mask_va            = use_slc_mask ? L.kq_mask_f16 : P.graph_mask_va;
             const uint32_t kq_mask_stride        = use_slc_mask ? mask_row_stride : (P.graph_mask_nb1 / 2u);
             const bool     need_pack_qgate       = (raw_stride[1] != 3072u);
@@ -6215,7 +7009,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                          (P.k_ids_is_i64 ? AGX_W4_QKV_FLAG_K_IDS_I64 : 0u) |
                                          (P.v_ids_is_i64 ? AGX_W4_QKV_FLAG_V_IDS_I64 : 0u) |
                                          (P.bmask_is_f16 ? AGX_W4_QKV_FLAG_BASE_MASK_F16 : 0u) |
-                                         (need_pack_qgate ? AGX_W4_QKV_FLAG_PACK_QGATE : 0u);
+                                         (need_pack_qgate ? AGX_W4_QKV_FLAG_PACK_QGATE : 0u) |
+                                         (G.is_multi_seq ? AGX_W15_QKV_FLAG_MULTI_SEQ : 0u) |
+                                         (G.n_stream > 1u ? AGX_W15_QKV_FLAG_SPLIT_STREAM : 0u);
                 qd.r_splits            = 1u;
                 qd.conv_res_scale      = 1.0f / std::sqrt((float) ((P.is_swa ? 1u : 2u) * 4u + 1u));
                 qd.qk_clip             = hp.f_qk_clip;
@@ -6259,54 +7055,108 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             const bool     use_w10_wo_f16 = (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
                                             (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
             {
-                agx_attn_stage_args attn{};
-                attn.n_tokens      = M;
-                attn.n_kv          = P.n_kv;
-                attn.n_head_q      = 24u;
-                attn.n_head_kv     = 8u;
-                attn.head_dim      = 128u;
-                attn.kq_scale      = 1.0f / std::sqrt(128.0f);
-                attn.flags         = (P.v_rot_dim == 64u ? AGX_ATTN_FLAG_FWHT64 : 0u) |
-                                     AGX_ATTN_FLAG_QGATE_F32 |
-                                     (use_w10_wo_f16 ? AGX_ATTN_FLAG_OUT_F16 : 0u);
-                attn.q_va          = L.q_out;
-                attn.q_nb1         = 24u * 128u * sizeof(float);
-                attn.q_nb2         = 128u * sizeof(float);
-                attn.out_va        = slc->attn_out;
-                attn.q_gate_va     = qgate_cont_va;
-                attn.ext_k_dtype   = P.kv_is_q8 ? AGX_KV_Q8_0_GGML : AGX_KV_F16;
-                attn.ext_v_dtype   = P.kv_is_q8 ? AGX_KV_Q8_0_GGML : AGX_KV_F16;
-                attn.ext_k_va      = P.k_va;
-                attn.ext_v_va      = P.v_va;
-                attn.ext_k_nb1     = P.k_nb1;
-                attn.ext_k_nb2     = P.k_nb2;
-                attn.ext_v_nb1     = P.v_nb1;
-                attn.ext_v_nb2     = P.v_nb2;
-                if (use_banded_table) {
-                    attn.flags          |= AGX_ATTN_FLAG_BANDED_REL_BIAS |
-                                           AGX_ATTN_FLAG_SINK_PER_TOK_HEAD |
-                                           (P.bmask_is_f16 ? AGX_ATTN_FLAG_HAS_MASK_F16 : AGX_ATTN_FLAG_HAS_MASK_F32);
-                    attn.n_rel_extent    = P.rel_extent;
-                    attn.rel_table_len   = P.rel_table_len;
-                    attn.rel_table_va    = P.rel_table_va;
-                    attn.rel_pos_pack_va = P.rel_pos_pack_va;
-                    attn.rel_cp_off      = 0u;
-                    attn.rel_qp_off      = P.n_kv;
-                    attn.rel_tm_off      = P.n_kv + M;
-                    attn.sinks_va        = need_pack_sinks ? L.sinks_compact : raw_va[3];
-                    attn.kq_mask_va      = P.base_mask_va;
-                    attn.ext_mask_nb1    = P.bmask_nb1;
-                    attn.ext_mask_nb2    = 0u;
-                    attn.ext_mask_ne2    = 1u;
+                const uint32_t n_str = G.n_stream;
+                const uint64_t sinks_base_va = need_pack_sinks ? L.sinks_compact : raw_va[3];
+                if (n_str > 1u) {
+                    // Wave 15d: 1-Dispatch, 1-STRONG_USC-Barrier Lock-Free Split-K GQA=3 Multi-Stream FA!
+                    // Replaces M*2 serial dispatches/barriers with 1 dispatch + 1 STRONG_USC barrier
+                    // (Batch 4x: -336 FA disp/-432 bar; Batch 8x: -720 FA disp/-912 bar) + 3.0x KV reuse
+                    // + back-to-back K+V+mask DRAM overlap + 160-WG Batch 2x saturation!
+                    const uint32_t kv_q8 = P.kv_is_q8 ? 1u : 0u;
+                    if (!ensure_w15d_batch_fa(eng, kv_q8)) {
+                        return false;
+                    }
+                    const uint32_t n_splits = choose_w15d_batch_fa_splits(P.n_kv, n_str);
+                    agx_w15_batch_fa_push bfa{};
+                    bfa.q_va            = L.q_out;
+                    bfa.k_va            = P.k_va;
+                    bfa.v_va            = P.v_va;
+                    bfa.q_gate_va       = qgate_cont_va;
+                    bfa.out_va          = slc->attn_out;
+                    bfa.partial_va      = eng->va_batch_fa_part;
+                    bfa.done_cnt_va     = eng->va_batch_fa_cnt;
+                    bfa.n_streams       = n_str;
+                    bfa.n_kv            = P.n_kv;
+                    bfa.n_splits        = n_splits;
+                    bfa.flags           = (P.v_rot_dim == 64u ? AGX_W15_BFA_FLAG_FWHT64 : 0u) |
+                                          (use_w10_wo_f16 ? AGX_W15_BFA_FLAG_OUT_F16 : 0u);
+                    bfa.k_nb1           = P.k_nb1;
+                    bfa.k_nb2           = P.k_nb2;
+                    bfa.k_nb3           = P.k_nb3;
+                    bfa.v_nb1           = P.v_nb1;
+                    bfa.v_nb2           = P.v_nb2;
+                    bfa.v_nb3           = P.v_nb3;
+                    bfa.kq_scale        = 1.0f / std::sqrt(128.0f);
+                    if (use_banded_table) {
+                        bfa.flags          |= AGX_W15_BFA_FLAG_BANDED_REL |
+                                              (P.bmask_is_f16 ? AGX_W15_BFA_FLAG_BMASK_F16 : 0u);
+                        bfa.mask_va         = P.base_mask_va;
+                        bfa.mask_nb3_B      = P.bmask_nb1;
+                        bfa.rel_table_va    = P.rel_table_va;
+                        bfa.rel_pos_pack_va = P.rel_pos_pack_va;
+                        bfa.sinks_va        = sinks_base_va;
+                        bfa.rel_extent      = P.rel_extent;
+                        bfa.rel_table_len   = P.rel_table_len;
+                    } else {
+                        bfa.flags          |= AGX_W15_BFA_FLAG_REL_TABLE_SINK;
+                        bfa.mask_va         = kq_mask_va;
+                        bfa.mask_nb3_B      = kq_mask_stride * sizeof(uint16_t);
+                        bfa.mask_head_nb_B  = M * kq_mask_stride * sizeof(uint16_t);
+                    }
+                    if (!agx_cdm_dispatch(stream, eng->k_w15d_batch_fa[kv_q8], 8u, n_str, n_splits,
+                                          &bfa, sizeof(bfa), AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
                 } else {
-                    attn.flags          |= AGX_ATTN_FLAG_HAS_MASK_F16 | AGX_ATTN_FLAG_REL_TABLE_SINK;
-                    attn.kq_mask_va      = kq_mask_va;
-                    attn.ext_mask_nb1    = kq_mask_stride * sizeof(uint16_t);
-                    attn.ext_mask_nb2    = M * kq_mask_stride * sizeof(uint16_t);
-                    attn.ext_mask_ne2    = 24u;
-                }
-                if (!agx_kv_hybrid_dispatch_full_attn(kv_pool, stream, attn, AGX_BARRIER_STRONG_USC)) {
-                    return false;
+                    agx_attn_stage_args attn{};
+                    attn.n_tokens      = M;
+                    attn.n_kv          = P.n_kv;
+                    attn.n_head_q      = 24u;
+                    attn.n_head_kv     = 8u;
+                    attn.head_dim      = 128u;
+                    attn.kq_scale      = 1.0f / std::sqrt(128.0f);
+                    attn.flags         = (P.v_rot_dim == 64u ? AGX_ATTN_FLAG_FWHT64 : 0u) |
+                                         AGX_ATTN_FLAG_QGATE_F32 |
+                                         (use_w10_wo_f16 ? AGX_ATTN_FLAG_OUT_F16 : 0u);
+                    attn.q_va          = L.q_out;
+                    attn.q_nb1         = 24u * 128u * sizeof(float);
+                    attn.q_nb2         = 128u * sizeof(float);
+                    attn.out_va        = slc->attn_out;
+                    attn.q_gate_va     = qgate_cont_va;
+                    attn.ext_k_dtype   = P.kv_is_q8 ? AGX_KV_Q8_0_GGML : AGX_KV_F16;
+                    attn.ext_v_dtype   = P.kv_is_q8 ? AGX_KV_Q8_0_GGML : AGX_KV_F16;
+                    attn.ext_k_va      = P.k_va;
+                    attn.ext_v_va      = P.v_va;
+                    attn.ext_k_nb1     = P.k_nb1;
+                    attn.ext_k_nb2     = P.k_nb2;
+                    attn.ext_v_nb1     = P.v_nb1;
+                    attn.ext_v_nb2     = P.v_nb2;
+                    if (use_banded_table) {
+                        attn.flags          |= AGX_ATTN_FLAG_BANDED_REL_BIAS |
+                                               AGX_ATTN_FLAG_SINK_PER_TOK_HEAD |
+                                               (P.bmask_is_f16 ? AGX_ATTN_FLAG_HAS_MASK_F16 : AGX_ATTN_FLAG_HAS_MASK_F32);
+                        attn.n_rel_extent    = P.rel_extent;
+                        attn.rel_table_len   = P.rel_table_len;
+                        attn.rel_table_va    = P.rel_table_va;
+                        attn.rel_pos_pack_va = P.rel_pos_pack_va;
+                        attn.rel_cp_off      = 0u;
+                        attn.rel_qp_off      = P.n_kv;
+                        attn.rel_tm_off      = P.n_kv + M;
+                        attn.sinks_va        = sinks_base_va;
+                        attn.kq_mask_va      = P.base_mask_va;
+                        attn.ext_mask_nb1    = P.bmask_nb1;
+                        attn.ext_mask_nb2    = 0u;
+                        attn.ext_mask_ne2    = 1u;
+                    } else {
+                        attn.flags          |= AGX_ATTN_FLAG_HAS_MASK_F16 | AGX_ATTN_FLAG_REL_TABLE_SINK;
+                        attn.kq_mask_va      = kq_mask_va;
+                        attn.ext_mask_nb1    = kq_mask_stride * sizeof(uint16_t);
+                        attn.ext_mask_nb2    = M * kq_mask_stride * sizeof(uint16_t);
+                        attn.ext_mask_ne2    = 24u;
+                    }
+                    if (!agx_kv_hybrid_dispatch_full_attn(kv_pool, stream, attn, AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
                 }
             }
 
@@ -6345,7 +7195,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     ? agx_repack_slice_stride(layer.ffn_down_exps->type, layer.ffn_down_exps->ne[0], layer.ffn_down_exps->ne[1])
                     : (uint64_t) layer.ffn_down_exps->nb[2];
 
-                const bool use_moe_x_f16 = (M >= 5u) &&
+                const bool use_moe_x_f16 = (M >= 2u) &&
                     (gu_layout == AGX_WEIGHT_NVFP4_REPACKED || gu_layout == AGX_WEIGHT_Q8_0_REPACKED) &&
                     (dn_layout == AGX_WEIGHT_NVFP4_REPACKED || dn_layout == AGX_WEIGHT_Q8_0_REPACKED);
                 agx_moe_stage_args margs{};
@@ -6433,6 +7283,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         }
     }
 
+    const bool has_greedy_epilogue = !G.greedy_writes.empty() || !G.logits_copies.empty();
+    const agx_barrier_mode lm_final_bar = has_greedy_epilogue ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_MEMORY_HOST;
+
     bool ran_fused_lm_softcap = false;
     {
         agx_weight_layout lm_layout = AGX_WEIGHT_F32;
@@ -6457,7 +7310,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             lpc.softcap     = hp.f_final_logit_softcapping;
             lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
             if (!agx_cdm_dispatch(stream, k_lm_sc, (hp.n_vocab_unpadded + 7u) / 8u, 1u, 1u,
-                                  &lpc, sizeof(lpc), AGX_BARRIER_MEMORY_HOST)) {
+                                  &lpc, sizeof(lpc), lm_final_bar)) {
                 return false;
             }
             ran_fused_lm_softcap = true;
@@ -6481,8 +7334,59 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
     if (!ran_fused_lm_softcap && !agx_inkling2_dispatch_softcap_argmax(eng, stream,
             G.lm_head_pad_va, G.result_output_va, 0ull,
             hp.n_vocab_unpadded, hp.n_vocab_padded, G.n_out,
-            hp.f_final_logit_softcapping, false, AGX_BARRIER_MEMORY_HOST)) {
+            hp.f_final_logit_softcapping, false, lm_final_bar)) {
         return false;
+    }
+
+    // Wave 15: Optional -bs backend greedy sampling epilogue (0 extra submits, 1 lock-free SLC-hot dispatch!)
+    if (!G.logits_copies.empty()) {
+        for (size_t i = 0; i < G.logits_copies.size(); ++i) {
+            const auto & lc = G.logits_copies[i];
+            const bool is_last_ep = (i + 1u == G.logits_copies.size()) && G.greedy_writes.empty();
+            copy_f32_push cp{
+                G.result_output_va + (uint64_t) lc.row * hp.n_vocab_unpadded * sizeof(float),
+                lc.dst_va, hp.n_vocab_unpadded, 0u
+            };
+            if (!agx_cdm_dispatch(stream, eng->k_copy_f32, (hp.n_vocab_unpadded + 255u) / 256u, 1u, 1u,
+                                  &cp, sizeof(cp), is_last_ep ? AGX_BARRIER_MEMORY_HOST : AGX_BARRIER_NONE)) {
+                return false;
+            }
+        }
+    }
+    if (!G.greedy_writes.empty()) {
+        if (!eng->k_w15_greedy_argmax || G.n_out == 0u || G.n_out > AGX_SLC_ARENA_MAX_M) {
+            return false;
+        }
+        void * wl_cpu = nullptr;
+        const size_t wl_B = G.greedy_writes.size() * sizeof(w15_greedy_write_entry);
+        const uint64_t wl_va = agx_cdm_alloc_args(stream, wl_B, 16u, &wl_cpu);
+        if (!wl_va || !wl_cpu) return false;
+        std::memcpy(wl_cpu, G.greedy_writes.data(), wl_B);
+
+        uint64_t rb_va = 0ull;
+        if (G.has_greedy_row_bias) {
+            void * rb_cpu = nullptr;
+            const size_t rb_B = (size_t) G.n_out * sizeof(w15_greedy_row_bias);
+            rb_va = agx_cdm_alloc_args(stream, rb_B, 16u, &rb_cpu);
+            if (!rb_va || !rb_cpu) return false;
+            std::memcpy(rb_cpu, G.greedy_row_bias, rb_B);
+        }
+
+        w15_greedy_argmax_push gpc{};
+        gpc.logits_va   = G.result_output_va;
+        gpc.part_val_va = eng->va_part_val;
+        gpc.part_idx_va = eng->va_part_idx;
+        gpc.done_cnt_va = eng->va_argmax_cnt;
+        gpc.writes_va   = wl_va;
+        gpc.row_bias_va = rb_va;
+        gpc.n_vocab     = hp.n_vocab_unpadded;
+        gpc.n_out       = G.n_out;
+        gpc.n_splits    = 40u;
+        gpc.n_writes    = (uint32_t) G.greedy_writes.size();
+        if (!agx_cdm_dispatch(stream, eng->k_w15_greedy_argmax, 40u, G.n_out, 1u,
+                              &gpc, sizeof(gpc), AGX_BARRIER_MEMORY_HOST)) {
+            return false;
+        }
     }
 
     const auto t_enc_end = std::chrono::steady_clock::now();
@@ -6499,9 +7403,10 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         agx_cdm_stats cdm_after{};
         agx_cdm_get_stats(stream, &cdm_after);
         std::fprintf(stderr,
-                     "[ggml-agx MEGAKERNEL STATS] M=%u n_out=%u kv=%s dispatches=%llu submits=%llu "
-                     "usc_bar=%llu elided=%llu cpu_enc=%.2fms gpu=%.2fms\n",
-                     M, G.n_out, G.passes[0].kv_is_q8 ? "Q8_0" : "F16",
+                     "[ggml-agx MEGAKERNEL STATS] M=%u n_out=%u n_seqs=%u n_str=%u greedy=%u kv=%s "
+                     "dispatches=%llu submits=%llu usc_bar=%llu elided=%llu cpu_enc=%.2fms gpu=%.2fms\n",
+                     M, G.n_out, G.n_seqs, G.n_stream, (unsigned) G.greedy_writes.size(),
+                     G.passes[0].kv_is_q8 ? "Q8_0" : "F16",
                      (unsigned long long) (cdm_after.dispatches          - cdm_before.dispatches),
                      (unsigned long long) (cdm_after.submits             - cdm_before.submits),
                      (unsigned long long) (cdm_after.strong_usc_barriers - cdm_before.strong_usc_barriers),

@@ -608,6 +608,17 @@ struct agx_cdm_stream {
     bool             last_submit_has_ts = false;
     bool             allow_replay     = true;
 
+    // External caller-written arg_bo slices (agx_cdm_alloc_args) to PoC-clean at submit;
+    // per-dispatch root/push and Ioto bytes are cleaned L1-hot during encoding.
+    struct ext_arg_range {
+        size_t off;
+        size_t bytes;
+    };
+    static constexpr size_t k_max_ext_arg_ranges = 32u;
+    ext_arg_range    ext_arg_ranges[k_max_ext_arg_ranges] = {};
+    size_t           ext_arg_count                        = 0;
+    bool             ext_arg_overflow                     = false;
+
     uint64_t         in_flight_point  = 0;
     uint64_t         record_gen       = 0;
     uint64_t         submits_since_reset = 0;
@@ -633,9 +644,58 @@ struct agx_cdm_stream {
     // Tiers: 0 (<1KB Inject), 1 (<8KB Draft), 2 (<48KB Verify/Decode), 3 (>=48KB Prefill)
     double              ema_wait_us[4]  = { 0.0, 0.0, 0.0, 0.0 };
     uint32_t            last_tier       = 0;
+    uint64_t            submit_cntvct   = 0;
     std::chrono::steady_clock::time_point submit_tp{};
     double              last_ioctl_ms   = 0.0;
 };
+
+static inline void agx_clean_dcache_range(const void * ptr, size_t bytes) {
+    if (!ptr || bytes == 0u) {
+        return;
+    }
+#if defined(__aarch64__)
+    static const size_t dline = []() -> size_t {
+        uint64_t ctr = 0;
+        __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+        const uint64_t dmin = (ctr >> 16) & 0xFu;
+        const size_t sz = static_cast<size_t>(4u) << dmin;
+        return (sz >= 16u && sz <= 256u) ? sz : 64u;
+    }();
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr) & ~(dline - 1u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+    for (; addr < end; addr += dline) {
+        __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+    }
+#else
+    (void) ptr;
+    (void) bytes;
+#endif
+}
+
+static inline void agx_dsb_sy() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("dsb sy" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
+#if defined(__linux__) && defined(__aarch64__)
+static inline uint64_t agx_read_cntvct() {
+    uint64_t v = 0;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t agx_cntfrq_hz() {
+    static const uint64_t freq = []() -> uint64_t {
+        uint64_t f = 0;
+        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+        return f ? f : 24000000ULL;
+    }();
+    return freq;
+}
+#endif
 
 agx_cdm_stream * agx_cdm_stream_create(agx_drm_device * dev,
                                        size_t           cmd_bytes,
@@ -740,6 +800,8 @@ void agx_cdm_stream_reset(agx_cdm_stream * s) {
     s->last_launch_elidable = false;
     s->terminated           = false;
     s->has_external_args    = false;
+    s->ext_arg_count        = 0;
+    s->ext_arg_overflow     = false;
     s->allow_replay         = true;
     s->submits_since_reset  = 0;
     s->record_gen++;
@@ -751,7 +813,7 @@ void agx_cdm_stream_reset(agx_cdm_stream * s) {
     }
 }
 
-static uint64_t alloc_args_internal(agx_cdm_stream * s, size_t bytes, size_t align, void ** out_cpu_ptr) {
+static uint64_t alloc_args_internal(agx_cdm_stream * s, size_t bytes, size_t align, void ** out_cpu_ptr, size_t * out_off = nullptr) {
     if (!s || !s->arg_bo || bytes == 0) {
         return 0;
     }
@@ -765,13 +827,22 @@ static uint64_t alloc_args_internal(agx_cdm_stream * s, size_t bytes, size_t ali
     if (out_cpu_ptr) {
         *out_cpu_ptr = static_cast<uint8_t *>(s->arg_bo->cpu_ptr) + off;
     }
+    if (out_off) {
+        *out_off = off;
+    }
     return s->arg_bo->gpu_va + off;
 }
 
 uint64_t agx_cdm_alloc_args(agx_cdm_stream * s, size_t bytes, size_t align, void ** out_cpu_ptr) {
-    const uint64_t va = alloc_args_internal(s, bytes, align, out_cpu_ptr);
+    size_t off = 0;
+    const uint64_t va = alloc_args_internal(s, bytes, align, out_cpu_ptr, &off);
     if (va != 0) {
         s->has_external_args = true;
+        if (s->ext_arg_count < agx_cdm_stream::k_max_ext_arg_ranges) {
+            s->ext_arg_ranges[s->ext_arg_count++] = { off, bytes };
+        } else {
+            s->ext_arg_overflow = true;
+        }
     }
     return va;
 }
@@ -961,6 +1032,7 @@ static inline bool prepare_launch_ioto_with_tmpl(agx_cdm_stream *          s,
             if (push_args && push_bytes > 0) {
                 std::memcpy(rbytes + tmpl->push_offset_bytes, push_args, push_bytes);
             }
+            agx_clean_dcache_range(rbytes, alloc_root);
         } else {
             // Field 0 of hk_root_descriptor_table is always its own GPU VA (reflection)
             store_le64(rbytes, root_va);
@@ -979,6 +1051,20 @@ static inline bool prepare_launch_ioto_with_tmpl(agx_cdm_stream *          s,
             if (AGX_UNLIKELY(tmpl->max_push_dma_bytes > push_bytes)) {
                 std::memset(rbytes + tmpl->push_offset_bytes + push_bytes, 0,
                             tmpl->max_push_dma_bytes - push_bytes);
+            }
+            // Clean ONLY the actually written head/const/push cache lines while hot in L1D
+            // (matches Mesa hk_cmd_upload.c:135-140; skips ~784 B untouched hole per dispatch!).
+            agx_clean_dcache_range(rbytes, 8u);
+            if (AGX_LIKELY(alloc_root >= 0xa8u)) {
+                agx_clean_dcache_range(rbytes + 0x88u, 0x20u);
+            } else if (alloc_root >= 144u) {
+                agx_clean_dcache_range(rbytes + 136u, 8u);
+            }
+            const size_t push_clean = std::max<size_t>(
+                (push_args && push_bytes > 0) ? push_bytes : 0u,
+                tmpl->max_push_dma_bytes);
+            if (AGX_LIKELY(push_clean > 0u)) {
+                agx_clean_dcache_range(rbytes + tmpl->push_offset_bytes, push_clean);
             }
         }
     }
@@ -1019,6 +1105,8 @@ static inline bool prepare_launch_ioto_with_tmpl(agx_cdm_stream *          s,
             }
         }
     }
+    // Clean Ioto slot while hot in L1D (single dsb sy at submit completes all cleans).
+    agx_clean_dcache_range(dst, written);
 
     s->ioto_offset = ioto_off + written;
     *out_program_va = s->ioto_bo->gpu_va + ioto_off;
@@ -1370,10 +1458,11 @@ static int agx_cdm_wait_timeline_adaptive(agx_cdm_stream * s, uint64_t pt) {
 
     const uint32_t tier   = s->last_tier;
     const double   est_us = s->ema_wait_us[tier];
+    const uint64_t freq   = agx_cntfrq_hz();
 
     auto elapsed_since_submit_us = [&]() -> int64_t {
-        const auto now = std::chrono::steady_clock::now();
-        return std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(now - s->submit_tp).count());
+        const uint64_t dt = agx_read_cntvct() - s->submit_cntvct;
+        return static_cast<int64_t>((dt * 1000000ULL) / freq);
     };
 
     // Cold huge prefill (tier 3, no EMA yet): block cleanly instead of burning 102 ms in WFE.
@@ -1405,6 +1494,14 @@ static int agx_cdm_wait_timeline_adaptive(agx_cdm_stream * s, uint64_t pt) {
         }
     }
 
+    // Precompute tight-tail threshold in raw CNTVCT_EL0 ticks (1-cycle mrs+cmp inside WFE loop).
+    const bool has_tight_tail = (est_us > 0.0);
+    const uint64_t tight_tail_ticks = has_tight_tail
+        ? static_cast<uint64_t>(
+              std::max<double>(0.0, est_us - static_cast<double>(tight_tail_us)) *
+              (static_cast<double>(freq) * 1e-6))
+        : 0ULL;
+
     // Clock-gated ARM64 double-WFE (~100 us arch-timer event stream, <1% sys, keeps P-core pinned at 4.1+ GHz!)
     // ERET from ioctl sets evReg=1; SEVL+WFE clears it so the 2nd WFE genuinely clock-gates the core!
     for (uint32_t wfe_poll = 0u; wfe_poll < 1024u; ++wfe_poll) {
@@ -1412,7 +1509,7 @@ static int agx_cdm_wait_timeline_adaptive(agx_cdm_stream * s, uint64_t pt) {
         if (!is_not_ready(r)) {
             return r;
         }
-        if (est_us > 0.0 && elapsed_since_submit_us() + tight_tail_us >= static_cast<int64_t>(est_us)) {
+        if (has_tight_tail && (agx_read_cntvct() - s->submit_cntvct) >= tight_tail_ticks) {
             for (uint32_t tp = 0u; tp < 4096u; ++tp) {
                 const int rt = agx_drm_wait_timeline(s->dev, pt, 0u);
                 if (!is_not_ready(rt)) {
@@ -1433,44 +1530,14 @@ static int agx_cdm_wait_timeline_adaptive(agx_cdm_stream * s, uint64_t pt) {
 #endif
 }
 
-static inline void agx_clean_dcache_range(const void * ptr, size_t bytes) {
-    if (!ptr || bytes == 0u) {
-        return;
-    }
-#if defined(__aarch64__)
-    static const size_t dline = []() -> size_t {
-        uint64_t ctr = 0;
-        __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
-        const uint64_t dmin = (ctr >> 16) & 0xFu;
-        const size_t sz = static_cast<size_t>(4u) << dmin;
-        return (sz >= 16u && sz <= 256u) ? sz : 64u;
-    }();
-    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr) & ~(dline - 1u);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
-    for (; addr < end; addr += dline) {
-        __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
-    }
-#else
-    (void) ptr;
-    (void) bytes;
-#endif
-}
-
-static inline void agx_dsb_sy() {
-#if defined(__aarch64__)
-    __asm__ __volatile__("dsb sy" ::: "memory");
-#else
-    __sync_synchronize();
-#endif
-}
-
 int agx_cdm_submit_recorded(agx_cdm_stream * s, bool wait, uint64_t * out_gpu_ns) {
     if (!s || !s->terminated || s->cmd_offset == 0) {
         return -EINVAL;
     }
 
     // Only attach kernel/firmware timestamp object when timestamps are requested or stats enabled.
-    const bool want_ts = ((out_gpu_ns != nullptr) || g_agx_stats_enabled()) && (s->ts_bo != nullptr);
+    const bool emit_stats = g_agx_stats_enabled();
+    const bool want_ts = ((out_gpu_ns != nullptr) || emit_stats) && (s->ts_bo != nullptr);
     if (want_ts) {
         auto * ts = static_cast<uint64_t *>(s->ts_bo->cpu_ptr);
         ts[0] = 0;
@@ -1479,19 +1546,32 @@ int agx_cdm_submit_recorded(agx_cdm_stream * s, bool wait, uint64_t * out_gpu_ns
     }
     s->last_submit_has_ts = want_ts;
     s->last_tier          = agx_cmd_offset_tier(s->cmd_offset);
+#if defined(__linux__) && defined(__aarch64__)
+    s->submit_cntvct      = agx_read_cntvct();
+    if (emit_stats) {
+        s->submit_tp      = std::chrono::steady_clock::now();
+    }
+#else
     s->submit_tp          = std::chrono::steady_clock::now();
+#endif
 
-    // Clean dirty ASAHI_GEM_WRITEBACK command/ioto/arg BO lines to PoC before ringing the GPU doorbell
-    // (matches Mesa hk_queue.c / cache_ops_aarch64.c for G17P AGX_CAP_CACHED_CMD_MEMORY).
+    // Clean dirty ASAHI_GEM_WRITEBACK command stream + external caller-populated arg_bo ranges
+    // to PoC before ringing the GPU doorbell. Per-dispatch Ioto slots and live root/push slices
+    // were already cleaned L1-hot in prepare_launch_ioto_with_tmpl (skipping untouched holes!).
     if (s->rings_dirty) {
         if (s->cmd_bo && s->cmd_bo->cpu_ptr && s->cmd_offset > 0u) {
             agx_clean_dcache_range(s->cmd_bo->cpu_ptr, s->cmd_offset);
         }
-        if (s->ioto_bo && s->ioto_bo->cpu_ptr && s->ioto_offset > 0u) {
-            agx_clean_dcache_range(s->ioto_bo->cpu_ptr, s->ioto_offset);
-        }
         if (s->arg_bo && s->arg_bo->cpu_ptr && s->arg_offset > 0u) {
-            agx_clean_dcache_range(s->arg_bo->cpu_ptr, s->arg_offset);
+            if (s->ext_arg_overflow) {
+                agx_clean_dcache_range(s->arg_bo->cpu_ptr, s->arg_offset);
+            } else if (s->ext_arg_count > 0u) {
+                const auto * base = static_cast<const uint8_t *>(s->arg_bo->cpu_ptr);
+                for (size_t i = 0; i < s->ext_arg_count; ++i) {
+                    agx_clean_dcache_range(base + s->ext_arg_ranges[i].off,
+                                           s->ext_arg_ranges[i].bytes);
+                }
+            }
         }
         s->rings_dirty = false;
     }
@@ -1507,7 +1587,7 @@ int agx_cdm_submit_recorded(agx_cdm_stream * s, bool wait, uint64_t * out_gpu_ns
         sizeof(uint64_t),
         &pt,
         0u);
-    if (g_agx_stats_enabled()) {
+    if (emit_stats) {
         const auto t_after_ioctl = std::chrono::steady_clock::now();
         s->last_ioctl_ms = std::chrono::duration<double, std::milli>(t_after_ioctl - s->submit_tp).count();
     }
@@ -1605,8 +1685,14 @@ int agx_cdm_wait(agx_cdm_stream * s, uint64_t * out_gpu_ns) {
         return ret;
     }
 
+#if defined(__linux__) && defined(__aarch64__)
+    const double wall_us =
+        static_cast<double>(agx_read_cntvct() - s->submit_cntvct) *
+        (1e6 / static_cast<double>(agx_cntfrq_hz()));
+#else
     const auto done_tp = std::chrono::steady_clock::now();
     const double wall_us = std::chrono::duration<double, std::micro>(done_tp - s->submit_tp).count();
+#endif
     agx_update_asymmetric_ema(s->ema_wait_us[s->last_tier], wall_us);
 
     uint64_t gpu_ns = 0;
