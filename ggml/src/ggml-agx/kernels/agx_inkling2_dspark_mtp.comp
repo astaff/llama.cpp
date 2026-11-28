@@ -55,6 +55,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer Co
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4  { vec4      v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer BufI32          { int       v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufI32   { int       v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufIvec4 { ivec4     v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer ConstBufI64   { int64_t   v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer ConstBufU64   { uint64_t  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufU32   { uint      v[]; };
@@ -62,6 +63,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Co
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4     v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  buffer BufF16          { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ConstBufF16   { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer BufF16Vec4      { f16vec4   v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer ConstBufF16Vec4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  buffer BufU16          { uint16_t  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ConstBufU16   { uint16_t  v[]; };
@@ -770,10 +772,11 @@ void main() {
 
 #elif DSPARK_FUSED_MODE == 2
 // ============================================================================
-// Mode 2: 1-WG Exact Top-64 Merge + Softmax CDF + Optional Inline Next JOINT_PACK
-// Grid: (n_blocks, 1, 1), Local: (256, 1, 1)
+// Mode 2 (Wave 12): 512T (16 SGs) Vectorized vec4/ivec4 Exact Top-64 Merge +
+// Softmax CDF + Optional Inline Next JOINT_PACK
+// Grid: (n_blocks, 1, 1), Local: (512, 1, 1)
 // ============================================================================
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
 #define DSPARK_F_HAS_FRNN    (1u << 0)
 
@@ -832,36 +835,43 @@ void bitonic_sort_desc(uint n, uint tid) {
 void main() {
     const uint blk = gl_WorkGroupID.x;
     if (blk >= pc.n_blocks) return;
-    const uint tid = gl_LocalInvocationID.x;
-    const uint sg  = tid >> 5u;
-    const uint ln  = tid & 31u;
-    const uint N   = pc.n_splits * 64u;
-    const uint base = blk * N;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = tid >> 5u;
+    const uint ln   = tid & 31u;
+    const uint N    = pc.n_splits * 64u;
+    const uint N4   = N >> 2u;
+    const uint base4 = blk * N4;
     const float neg_inf = uintBitsToFloat(0xFF800000u);
 
+    ConstBufVec4  cv4 = ConstBufVec4(pc.cand_val_va);
+    ConstBufIvec4 ci4 = ConstBufIvec4(pc.cand_idx_va);
+
     float lb = neg_inf; int li = 0x7FFFFFFF;
-    for (uint i = tid; i < N; i += 256u) {
-        float v = ConstBufF32(pc.cand_val_va).v[base + i];
-        int   idx = ConstBufI32(pc.cand_idx_va).v[base + i];
-        if (comes_before_desc(v, idx, lb, li)) { lb = v; li = idx; }
+    for (uint i4 = tid; i4 < N4; i4 += 512u) {
+        vec4  vv = cv4.v[base4 + i4];
+        ivec4 iv = ci4.v[base4 + i4];
+        if (comes_before_desc(vv.x, iv.x, lb, li)) { lb = vv.x; li = iv.x; }
+        if (comes_before_desc(vv.y, iv.y, lb, li)) { lb = vv.y; li = iv.y; }
+        if (comes_before_desc(vv.z, iv.z, lb, li)) { lb = vv.z; li = iv.z; }
+        if (comes_before_desc(vv.w, iv.w, lb, li)) { lb = vv.w; li = iv.w; }
     }
     s_val[tid] = lb;
     s_idx[tid] = li;
     if (tid == 0u) s_cnt = 0u;
     barrier();
 
-    bitonic_sort_desc(256u, tid);
-    float thresh = s_val[min(pc.n_cand - 1u, 255u)];
+    bitonic_sort_desc(512u, tid);
+    float thresh = s_val[min(pc.n_cand - 1u, 511u)];
     barrier();
 
-    for (uint i = tid; i < N; i += 256u) {
-        float v = ConstBufF32(pc.cand_val_va).v[base + i];
-        if (v >= thresh) {
-            uint pos = atomicAdd(s_cnt, 1u);
-            if (pos < 512u) {
-                s_val[pos] = v;
-                s_idx[pos] = ConstBufI32(pc.cand_idx_va).v[base + i];
-            }
+    for (uint i4 = tid; i4 < N4; i4 += 512u) {
+        vec4 vv = cv4.v[base4 + i4];
+        if (vv.x >= thresh || vv.y >= thresh || vv.z >= thresh || vv.w >= thresh) {
+            ivec4 iv = ci4.v[base4 + i4];
+            if (vv.x >= thresh) { uint pos = atomicAdd(s_cnt, 1u); if (pos < 512u) { s_val[pos] = vv.x; s_idx[pos] = iv.x; } }
+            if (vv.y >= thresh) { uint pos = atomicAdd(s_cnt, 1u); if (pos < 512u) { s_val[pos] = vv.y; s_idx[pos] = iv.y; } }
+            if (vv.z >= thresh) { uint pos = atomicAdd(s_cnt, 1u); if (pos < 512u) { s_val[pos] = vv.z; s_idx[pos] = iv.z; } }
+            if (vv.w >= thresh) { uint pos = atomicAdd(s_cnt, 1u); if (pos < 512u) { s_val[pos] = vv.w; s_idx[pos] = iv.w; } }
         }
     }
     barrier();
@@ -869,8 +879,7 @@ void main() {
     uint tot = s_cnt;
     if (tot <= 512u) {
         uint n_sort = (tot <= 64u) ? 64u : ((tot <= 128u) ? 128u : ((tot <= 256u) ? 256u : 512u));
-        if (tid < n_sort && tid >= tot)        { s_val[tid]        = neg_inf; s_idx[tid]        = 0x7FFFFFFF; }
-        if (tid + 256u < n_sort && tid + 256u >= tot) { s_val[tid + 256u] = neg_inf; s_idx[tid + 256u] = 0x7FFFFFFF; }
+        if (tid < n_sort && tid >= tot) { s_val[tid] = neg_inf; s_idx[tid] = 0x7FFFFFFF; }
         barrier();
         bitonic_sort_desc(n_sort, tid);
     } else {
@@ -878,11 +887,13 @@ void main() {
         int   last_i = -1;
         for (uint k = 0u; k < pc.n_cand; ++k) {
             float bv = neg_inf; int bi = 0x7FFFFFFF;
-            for (uint i = tid; i < N; i += 256u) {
-                float v = ConstBufF32(pc.cand_val_va).v[base + i];
-                int idx = ConstBufI32(pc.cand_idx_va).v[base + i];
-                if (k > 0u && (v > last_v || (v == last_v && idx <= last_i))) continue;
-                if (comes_before_desc(v, idx, bv, bi)) { bv = v; bi = idx; }
+            for (uint i4 = tid; i4 < N4; i4 += 512u) {
+                vec4  vv = cv4.v[base4 + i4];
+                ivec4 iv = ci4.v[base4 + i4];
+                if (!(k > 0u && (vv.x > last_v || (vv.x == last_v && iv.x <= last_i))) && comes_before_desc(vv.x, iv.x, bv, bi)) { bv = vv.x; bi = iv.x; }
+                if (!(k > 0u && (vv.y > last_v || (vv.y == last_v && iv.y <= last_i))) && comes_before_desc(vv.y, iv.y, bv, bi)) { bv = vv.y; bi = iv.y; }
+                if (!(k > 0u && (vv.z > last_v || (vv.z == last_v && iv.z <= last_i))) && comes_before_desc(vv.z, iv.z, bv, bi)) { bv = vv.z; bi = iv.z; }
+                if (!(k > 0u && (vv.w > last_v || (vv.w == last_v && iv.w <= last_i))) && comes_before_desc(vv.w, iv.w, bv, bi)) { bv = vv.w; bi = iv.w; }
             }
             for (uint off = 16u; off > 0u; off >>= 1u) {
                 float ov = subgroupShuffleXor(bv, off); int oi = subgroupShuffleXor(bi, off);
@@ -891,8 +902,8 @@ void main() {
             if (ln == 0u) { s_val[sg] = bv; s_idx[sg] = bi; }
             barrier();
             if (sg == 0u) {
-                float rv = (ln < 8u) ? s_val[ln] : neg_inf;
-                int   ri = (ln < 8u) ? s_idx[ln] : 0x7FFFFFFF;
+                float rv = (ln < 16u) ? s_val[ln] : neg_inf;
+                int   ri = (ln < 16u) ? s_idx[ln] : 0x7FFFFFFF;
                 for (uint off = 16u; off > 0u; off >>= 1u) {
                     float ov = subgroupShuffleXor(rv, off); int oi = subgroupShuffleXor(ri, off);
                     if (comes_before_desc(ov, oi, rv, ri)) { rv = ov; ri = oi; }
@@ -968,7 +979,7 @@ void main() {
 
         if (pc.out_pack_va != 0ul) {
             const uint p_off = (blk * pc.block_drafts + pc.draft_pos) * pc.n_embd;
-            for (uint i = tid; i < pc.n_embd; i += 256u) {
+            for (uint i = tid; i < pc.n_embd; i += 512u) {
                 float v = 0.0;
                 if (i == 0u)            v = float(chosen_tok);
                 else if (i == 1u)       v = float(K);
@@ -992,20 +1003,20 @@ void main() {
         const uint64_t frnn_va   = pc.next_f_rnn_va + uint64_t(blk * pc.block_drafts) * uint64_t(D) * 4ul;
         const uint64_t dst_va    = pc.next_joint_in_va + uint64_t(blk * n_joint) * 4ul;
 
-        for (uint r = tid; r < R; r += 256u) {
+        for (uint r = tid; r < R; r += 512u) {
             BufF32(dst_va).v[r]     = ConstBufF32(st_va).v[r];
             BufF32(dst_va).v[R + r] = load_w_scalar(w1_row_va, pc.next_w1_wtype, r);
         }
         const uint D4 = D >> 2u;
         BufVec4      dh = BufVec4(dst_va + uint64_t(2u * R) * 4ul);
         ConstBufVec4 hb = ConstBufVec4(hid_va);
-        for (uint i4 = tid; i4 < D4; i4 += 256u) {
+        for (uint i4 = tid; i4 < D4; i4 += 512u) {
             dh.v[i4] = hb.v[i4];
         }
         if (has_frnn) {
             BufVec4      df = BufVec4(dst_va + uint64_t(2u * R + D) * 4ul);
             ConstBufVec4 fb = ConstBufVec4(frnn_va);
-            for (uint i4 = tid; i4 < D4; i4 += 256u) {
+            for (uint i4 = tid; i4 < D4; i4 += 512u) {
                 df.v[i4] = fb.v[i4];
             }
         }
@@ -1534,15 +1545,168 @@ void main() {
 
 #elif DSPARK_FUSED_MODE == 8
 // ============================================================================
-// Mode 8: Fused Q8_0_8BLK M=1..8 FFN Gate + Up + GLU (1x sh_x read, 0 gu_out!)
-//   - Compiled with -DBATCH_CAP=4 (4 KB SRAM) or -DBATCH_CAP=8 (8 KB SRAM -> still 4 WGs/core!)
-//   - Grid: ((N + 15) / 16, 1, 1), Local: (256, 1, 1) [8 SGs = 16 rows/WG]
+// Mode 8: Fused Q8_0_8BLK M=1..8 FFN Gate + Up + GLU (0 gu_out traffic!)
+//   - X_IS_F16 == 1 (Wave 12 default!): Zero-SRAM, zero-barrier 128T (32 SGs/core!)
+//     Direct-L1 FP16 X via 16B uvec4 loads! Grid: ((N + 7) / 8, 1, 1), Local: (128, 1, 1)
+//   - X_IS_F16 == 0 (Legacy fallback): 256T SRAM-buffered F32->F16 X.
+//     Grid: ((N + 15) / 16, 1, 1), Local: (256, 1, 1)
 //   - Optional y_f16_va mirror feeds direct-L1 FP16 ffn_down Q8 GEMV!
 // ============================================================================
 #ifndef BATCH_CAP
 #define BATCH_CAP 4
 #endif
+#ifndef X_IS_F16
+#define X_IS_F16 0
+#endif
 
+#if X_IS_F16 == 1
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushArgs {
+    uint64_t wg_va;
+    uint64_t wu_va;
+    uint64_t x_va;
+    uint64_t y_va;
+    uint     M;
+    uint     N;
+    uint     K;
+    uint     glu_op;
+    float    glu_alpha;
+    float    glu_limit;
+    uint64_t y_f16_va;
+} pc;
+
+// Private per-(half-SG) spill slot (128B @ M=4, 256B @ M=8): same lane16==0 thread writes after Pass 1
+// and reads after Pass 2 -> 0 barriers, 0 acc_g GPRs live during Pass 2 -> <=52 GPR32 (32 ActSGs)!
+shared float sh_g[8][BATCH_CAP];
+
+void main() {
+    const uint lane      = gl_SubgroupInvocationID; // 0..31
+    const uint sg_id     = gl_SubgroupID;           // 0..3
+    const uint row_in_wg = sg_id * 2u + (lane >> 4u); // 0..7
+    const uint row       = gl_WorkGroupID.x * 8u + row_in_wg;
+    if (row >= pc.N) return;
+
+    const uint lane16   = lane & 15u;
+    const uint d_slot   = lane16 >> 1u;
+    const uint n_chunks = pc.K >> 8u;
+    if (n_chunks == 0u) return;
+
+    const uint n_tok  = max(pc.M, 1u);
+    const uint K4     = pc.K >> 2u;
+    const uint rchk0  = row * n_chunks;
+
+    ConstBufF16Vec4 x_buf4 = ConstBufF16Vec4(pc.x_va);
+
+    // Unified 2-pass loop (pass=0: Gate -> sh_g; pass=1: Up + fused GLU epilogue).
+    // [[dont_unroll]] prevents NIR/Borealis from overlapping Pass 1 & Pass 2 live ranges,
+    // locking register pressure to the exact 1-pass Mode-12 floor (<=52 GPR32 / 32 ActSGs @ M=4,
+    // <=64 GPR32 / 24 ActSGs @ M=8, 0:0 spills) with 100% L1 hit on 18 KB FP16 X!
+    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+        float acc[BATCH_CAP];
+        [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) acc[m] = 0.0;
+
+        AgxBufQ8_8Blk w_buf = AgxBufQ8_8Blk((pass == 0u) ? pc.wg_va : pc.wu_va);
+        uvec4 qv = w_buf.blk[rchk0].qs[lane16];
+        float d  = float(unpackFloat2x16(uint(w_buf.blk[rchk0].d[d_slot])).x) * 128.0;
+
+        for (uint c = 0u; c + 1u < n_chunks; ++c) {
+            const uvec4 qv_n = w_buf.blk[rchk0 + c + 1u].qs[lane16];
+            const float d_n  = float(unpackFloat2x16(uint(w_buf.blk[rchk0 + c + 1u].d[d_slot])).x) * 128.0;
+            const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+            const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+            const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+            const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+            const uint c4 = c * 64u + lane16 * 4u;
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+                const uint    xo = min(m, n_tok - 1u) * K4 + c4;
+                const f16vec4 x0 = x_buf4.v[xo + 0u];
+                const f16vec4 x1 = x_buf4.v[xo + 1u];
+                const f16vec4 x2 = x_buf4.v[xo + 2u];
+                const f16vec4 x3 = x_buf4.v[xo + 3u];
+                f16vec2 dp2 = w0.xy * x0.xy;
+                dp2 = fma(w0.zw, x0.zw, dp2);
+                dp2 = fma(w1.xy, x1.xy, dp2);
+                dp2 = fma(w1.zw, x1.zw, dp2);
+                dp2 = fma(w2.xy, x2.xy, dp2);
+                dp2 = fma(w2.zw, x2.zw, dp2);
+                dp2 = fma(w3.xy, x3.xy, dp2);
+                dp2 = fma(w3.zw, x3.zw, dp2);
+                acc[m] = fma(float(dp2.x + dp2.y), d, acc[m]);
+            }
+            qv = qv_n;
+            d  = d_n;
+        }
+        {
+            const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+            const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+            const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+            const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+            const uint c4 = (n_chunks - 1u) * 64u + lane16 * 4u;
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+                const uint    xo = min(m, n_tok - 1u) * K4 + c4;
+                const f16vec4 x0 = x_buf4.v[xo + 0u];
+                const f16vec4 x1 = x_buf4.v[xo + 1u];
+                const f16vec4 x2 = x_buf4.v[xo + 2u];
+                const f16vec4 x3 = x_buf4.v[xo + 3u];
+                f16vec2 dp2 = w0.xy * x0.xy;
+                dp2 = fma(w0.zw, x0.zw, dp2);
+                dp2 = fma(w1.xy, x1.xy, dp2);
+                dp2 = fma(w1.zw, x1.zw, dp2);
+                dp2 = fma(w2.xy, x2.xy, dp2);
+                dp2 = fma(w2.zw, x2.zw, dp2);
+                dp2 = fma(w3.xy, x3.xy, dp2);
+                dp2 = fma(w3.zw, x3.zw, dp2);
+                acc[m] = fma(float(dp2.x + dp2.y), d, acc[m]);
+            }
+        }
+        if (pass == 0u) {
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+                acc[m] += subgroupShuffleXor(acc[m], 1u);
+                acc[m] += subgroupShuffleXor(acc[m], 2u);
+                acc[m] += subgroupShuffleXor(acc[m], 4u);
+                acc[m] += subgroupShuffleXor(acc[m], 8u);
+                if (lane16 == 0u) {
+                    sh_g[row_in_wg][m] = acc[m];
+                }
+            }
+        } else {
+            BufF32 yb = BufF32(pc.y_va);
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+                acc[m] += subgroupShuffleXor(acc[m], 1u);
+                acc[m] += subgroupShuffleXor(acc[m], 2u);
+                acc[m] += subgroupShuffleXor(acc[m], 4u);
+                acc[m] += subgroupShuffleXor(acc[m], 8u);
+                if (lane16 == 0u && m < pc.M) {
+                    float g = sh_g[row_in_wg][m];
+                    float u = acc[m];
+                    float y = 0.0;
+                    if (pc.glu_op == 2u) {
+                        y = (g / (1.0 + exp(-g))) * u;
+                    } else if (pc.glu_op == 1u) {
+                        const float cc = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+                        y = (0.5 * g * (1.0 + tanh(cc))) * u;
+                    } else if (pc.glu_op == 3u) {
+                        float gc = min(g, pc.glu_limit);
+                        float uc = clamp(u, -pc.glu_limit, pc.glu_limit);
+                        y = (gc / (1.0 + exp(-pc.glu_alpha * gc))) * (uc + 1.0);
+                    } else if (pc.glu_op == 5u) {
+                        y = (g / (1.0 + exp(-1.702 * g))) * u;
+                    } else {
+                        y = max(g, 0.0) * u;
+                    }
+                    const uint idx = m * pc.N + row;
+                    yb.v[idx] = y;
+                    if (pc.y_f16_va != 0ul) {
+                        BufF16(pc.y_f16_va).v[idx] = float16_t(y);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#else // X_IS_F16 == 0 (Legacy SRAM-buffered fallback)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PushArgs {
@@ -1722,6 +1886,7 @@ void main() {
         }
     }
 }
+#endif // X_IS_F16 == 1
 
 #elif DSPARK_FUSED_MODE == 9
 // ============================================================================
@@ -1837,6 +2002,7 @@ layout(push_constant) uniform PushArgs {
     uint     mix_wtypes;
     float    rms_eps;
     uint     pad0;
+    uint64_t out_f16_va[4];
 } pc;
 
 shared float s_buf[3072];
@@ -1891,10 +2057,13 @@ void main() {
 
     ConstBufVec4 nw = ConstBufVec4(pc.norm_w_va[slot]);
     BufVec4      ob = BufVec4(pc.out_va[slot] + uint64_t(tok) * uint64_t(D) * 4ul);
+    const uint64_t f16_base = pc.out_f16_va[slot];
+    BufF16Vec4   fb16 = BufF16Vec4(f16_base + uint64_t(tok) * uint64_t(D) * 2ul);
     for (uint i4 = tid; i4 < D4; i4 += 256u) {
         const uint b = i4 << 2u;
-        vec4 v = vec4(s_buf[b], s_buf[b + 1u], s_buf[b + 2u], s_buf[b + 3u]) * ir;
-        ob.v[i4] = v * nw.v[i4];
+        vec4 ov = (vec4(s_buf[b], s_buf[b + 1u], s_buf[b + 2u], s_buf[b + 3u]) * ir) * nw.v[i4];
+        ob.v[i4] = ov;
+        if (f16_base != 0ul) fb16.v[i4] = f16vec4(ov);
     }
 }
 
@@ -2084,17 +2253,20 @@ void main() {
 
 #elif DSPARK_FUSED_MODE == 12
 // ============================================================================
-// Mode 12: Wave 9 Zero-SRAM, Zero-Barrier 128T (32 SGs/core!) M=1..8 Q8_0_8BLK GEMV
-//   - Compiled with -DBATCH_CAP=4|8 -DX_IS_F16=1|0
+// Mode 12: Wave 9/12 Zero-SRAM, Zero-Barrier 128T (32 SGs/core!) M=1..8 Q8_0_8BLK GEMV
+//   - Compiled with -DBATCH_CAP=4|5|8 -DX_IS_F16=1|0 -DSOFTCAP_EPILOGUE=0|1
 //   - Grid: ((N + 7) / 8, 1, 1), Local: (128, 1, 1) [4 SGs = 8 rows/WG, 0 B SRAM, 0 barriers!]
-//   - Direct-L1 FP16 X (18 KB @ M=4,K=2304 < 32 KB L1!), 1-chunk weight prefetch, f16vec2 FMA!
-//   - Pushes DSpark body (167 -> 450+ GB/s) & LM head (398 -> 500 GB/s) to wire ceiling!
+//   - Wave 12: 16B ConstBufUvec4 FP16 X loads (2x fewer L1 loads!), hoisted xbase[m],
+//     optional SOFTCAP_EPILOGUE=1 fusing final logit softcapping + vocab truncation (-6.44 MB)!
 // ============================================================================
 #ifndef BATCH_CAP
 #define BATCH_CAP 4
 #endif
 #ifndef X_IS_F16
 #define X_IS_F16 1
+#endif
+#ifndef SOFTCAP_EPILOGUE
+#define SOFTCAP_EPILOGUE 0
 #endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -2108,6 +2280,8 @@ layout(push_constant) uniform PushArgs {
     uint     K;
     uint     x_stride;
     uint     y_stride;
+    float    softcap;
+    float    inv_softcap;
     uint     pad0;
 } pc;
 
@@ -2152,8 +2326,8 @@ void main() {
         const uint c4 = c * 64u + lane16 * 4u;
 
         [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
-            const uint mi  = min(m, n_tok - 1u);
-            const uint xo  = mi * x_str4 + c4;
+            const uint mi = min(m, n_tok - 1u);
+            const uint xo = mi * x_str4 + c4;
 #if X_IS_F16
             const f16vec4 x0 = xb.v[xo + 0u];
             const f16vec4 x1 = xb.v[xo + 1u];
@@ -2188,8 +2362,8 @@ void main() {
         const uint c4 = (n_chunks - 1u) * 64u + lane16 * 4u;
 
         [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
-            const uint mi  = min(m, n_tok - 1u);
-            const uint xo  = mi * x_str4 + c4;
+            const uint mi = min(m, n_tok - 1u);
+            const uint xo = mi * x_str4 + c4;
 #if X_IS_F16
             const f16vec4 x0 = xb.v[xo + 0u];
             const f16vec4 x1 = xb.v[xo + 1u];
@@ -2220,20 +2394,27 @@ void main() {
         acc[m] += subgroupShuffleXor(acc[m], 4u);
         acc[m] += subgroupShuffleXor(acc[m], 8u);
         if (lane16 == 0u && m < pc.M) {
-            yb.v[m * pc.y_stride + row] = acc[m];
+            float v = acc[m];
+#if SOFTCAP_EPILOGUE == 1
+            if (pc.softcap > 0.0) {
+                v = pc.softcap * tanh(v * pc.inv_softcap);
+            }
+#endif
+            yb.v[m * pc.y_stride + row] = v;
         }
     }
 }
 
 #elif DSPARK_FUSED_MODE == 13
 // ============================================================================
-// Mode 13: Wave 9 160-WG x 256T (32 SGs/core!) SLC-Pinned Q4_32 Markov W2 + SRAM Top-64!
-//   - Grid: (160, n_blocks, 1), Local: (256, 1, 1) [4 WGs/core x 8 SGs = 32 SGs/core!]
+// Mode 13 (Wave 12): 1-Wave 160-WG x 256T (<= 52 GPR32 = 4 WGs/core = 32 SGs/core!)
+// SLC-Pinned Q4_32 Markov W2 + SRAM Top-64!
+//   - Grid: (160, n_blocks, 1), Local: (256, 1, 1) [4 WGs/core x 8 SGs = 32 SGs/core -> 1 SINGLE WAVE!]
 //   - 7,716 B TG-SRAM <= 8,192 B (guaranteed 4 WGs/core!):
 //       s_mk_pair[128] (512B, pre-packed f16vec2 -> 0 F32->F16 casts in loop!)
 //       s_logits[1280] (5,120B, chunk <= 1280 -> 0 memoryBarrierBuffer, 0 global re-reads!)
 //       s_val[256] + s_idx[256] + s_t2[8] + s_cnt (2,084B)
-//   - 1-row software prefetch + Exact Top-2 Pigeonhole across 32 disjoint streams!
+//   - Trimmed live set (no d_n/qp_n prefetch regs -> drops 65 -> <=52 GPR32 = 1 wave vs 2 waves!)
 // ============================================================================
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -2319,44 +2500,21 @@ void main() {
     const uint chunk    = (V + pc.n_splits - 1u) / pc.n_splits;
     const uint beg      = split * chunk;
     const uint end      = min(beg + chunk, V);
-    const uint n_local  = (end > beg) ? (end - beg) : 0u;
     const uint slot_idx = blk * pc.block_drafts + pc.draft_pos;
-    const uint out_off  = slot_idx * V;
-    const uint base_off = slot_idx * base_str;
 
-    const bool has_bias  = (pc.flags & DSPARK_F_HAS_W2_BIAS) != 0u && pc.w2_bias_va != 0ul;
-    const bool do_cap    = (pc.softcap > 0.0);
-    const bool emit_top  = (pc.flags & DSPARK_F_EMIT_TOP64) != 0u;
-    const float neg_inf  = uintBitsToFloat(0xFF800000u);
-    const float pos_inf  = uintBitsToFloat(0x7F800000u);
-    const f16vec2 kBias  = f16vec2(float16_t(1032.0));
-    const uint p_base    = l8 * 16u;
+    ConstBufF32 bb = ConstBufF32(pc.base_va + uint64_t(slot_idx * base_str) * 4ul);
+    BufF32      ob = BufF32(pc.out_logits_va + uint64_t(slot_idx * V) * 4ul);
 
-    ConstBufF32 bb = ConstBufF32(pc.base_va);
-    BufF32      ob = BufF32(pc.out_logits_va);
+    float b0 = uintBitsToFloat(0xFF800000u);
+    float b1 = b0;
+    const uint p_base = l8 * 16u;
 
-    float b0 = neg_inf;
-    float b1 = neg_inf;
-
-    uint  v  = beg + row_in8;
-    float d  = 0.0;
-    uvec4 qp = uvec4(0u);
-    if (v < end) {
+    for (uint v = beg + row_in8; v < end; v += 32u) {
         const uint64_t rva = pc.w2_va + uint64_t(v) * 144ul;
-        d  = float(ConstBufF16(rva).v[l8]);
-        qp = ConstBufUvec4(rva + 16ul).v[l8];
-    }
+        const float d  = float(ConstBufF16(rva).v[l8]);
+        const uvec4 qp = ConstBufUvec4(rva + 16ul).v[l8];
 
-    while (v < end) {
-        const uint v_next = v + 32u;
-        float d_n  = 0.0;
-        uvec4 qp_n = uvec4(0u);
-        if (v_next < end) {
-            const uint64_t rva_n = pc.w2_va + uint64_t(v_next) * 144ul;
-            d_n  = float(ConstBufF16(rva_n).v[l8]);
-            qp_n = ConstBufUvec4(rva_n + 16ul).v[l8];
-        }
-
+        const f16vec2 kBias = f16vec2(float16_t(1032.0));
         f16vec2 dp2 = f16vec2(float16_t(0.0));
         [[unroll]] for (uint w_i = 0u; w_i < 4u; ++w_i) {
             const uint pw = (w_i == 0u) ? qp.x : ((w_i == 1u) ? qp.y : ((w_i == 2u) ? qp.z : qp.w));
@@ -2372,11 +2530,13 @@ void main() {
         acc += subgroupShuffleXor(acc, 4u);
         if (l8 == 0u) {
             float bias = acc * pc.w2_scale;
-            if (has_bias) bias += ConstBufF32(pc.w2_bias_va).v[v];
-            float logit = bb.v[base_off + v] + bias;
-            if (do_cap) logit = pc.softcap * tanh(logit * pc.inv_softcap);
-            ob.v[out_off + v] = logit;
-            if (emit_top) {
+            if ((pc.flags & DSPARK_F_HAS_W2_BIAS) != 0u && pc.w2_bias_va != 0ul) {
+                bias += ConstBufF32(pc.w2_bias_va).v[v];
+            }
+            float logit = bb.v[v] + bias;
+            if (pc.softcap > 0.0) logit = pc.softcap * tanh(logit * pc.inv_softcap);
+            ob.v[v] = logit;
+            if ((pc.flags & DSPARK_F_EMIT_TOP64) != 0u) {
                 s_logits[v - beg] = logit;
                 if (logit >= b0) {
                     b1 = b0;
@@ -2386,12 +2546,13 @@ void main() {
                 }
             }
         }
-        v  = v_next;
-        d  = d_n;
-        qp = qp_n;
     }
 
-    if (!emit_top) return;
+    if ((pc.flags & DSPARK_F_EMIT_TOP64) == 0u) return;
+
+    const float neg_inf = uintBitsToFloat(0xFF800000u);
+    const float pos_inf = uintBitsToFloat(0x7F800000u);
+    const uint  n_local = (end > beg) ? (end - beg) : 0u;
 
     // Exact Top-2 Pigeonhole across 32 disjoint streams: 32 * 2 = 64 distinct elements >= thresh!
     float sg_min = subgroupMin((l8 == 0u) ? b1 : pos_inf);
@@ -2494,6 +2655,7 @@ layout(push_constant) uniform PushArgs {
     uint     mix_wtypes;
     float    rms_eps;
     uint     pad0;
+    uint64_t out_f16_va[4];
 } pc;
 
 shared vec4  s_tail[4][256];

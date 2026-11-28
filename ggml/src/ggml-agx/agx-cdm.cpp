@@ -580,6 +580,19 @@ struct agx_cdm_stream {
     agx_bo *         ts_bo            = nullptr;
     agx_bo *         sense_barrier_bo = nullptr;
 
+    // Wave 12: Lazy double-buffered CDM rings (ring 1 allocated on first async reset -> 0 overhead on B=1,
+    // 0-wait pipelined Inject -> Draft when GGML_AGX_ASYNC_INJECT=1!)
+    agx_bo *         ring_cmd[2]             = { nullptr, nullptr };
+    agx_bo *         ring_ioto[2]            = { nullptr, nullptr };
+    agx_bo *         ring_arg[2]             = { nullptr, nullptr };
+    bool             ring_arg_single_hi32[2] = { false, false };
+    uint64_t         ring_in_flight[2]       = { 0, 0 };
+    uint32_t         cur_ring                = 0;
+    uint32_t         arg_hi32_baked          = 0;
+    size_t           ring_cmd_bytes          = 0;
+    size_t           ring_ioto_bytes         = 0;
+    size_t           ring_arg_bytes          = 0;
+
     size_t           cmd_offset       = 0;
     size_t           ioto_offset      = 0;
     size_t           arg_offset       = 0;
@@ -635,12 +648,16 @@ agx_cdm_stream * agx_cdm_stream_create(agx_drm_device * dev,
     auto * s = new agx_cdm_stream{};
     s->dev = dev;
 
-    s->cmd_bo = agx_bo_alloc(dev, std::max<size_t>(cmd_bytes, 65536u),
-                             AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-cmdstream");
-    s->ioto_bo = agx_bo_alloc(dev, std::max<size_t>(ioto_bytes, 256u * 1024u),
-                              AGX_BO_EXEC | AGX_BO_ZERO, "cdm-ioto-arena");
-    s->arg_bo = agx_bo_alloc(dev, std::max<size_t>(arg_bytes, 512u * 1024u),
-                             AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-arg-ring");
+    s->ring_cmd_bytes  = std::max<size_t>(cmd_bytes, 65536u);
+    s->ring_ioto_bytes = std::max<size_t>(ioto_bytes, 256u * 1024u);
+    s->ring_arg_bytes  = std::max<size_t>(arg_bytes, 512u * 1024u);
+
+    s->ring_cmd[0]  = agx_bo_alloc(dev, s->ring_cmd_bytes,  AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-cmdstream");
+    s->ring_ioto[0] = agx_bo_alloc(dev, s->ring_ioto_bytes, AGX_BO_EXEC | AGX_BO_ZERO,      "cdm-ioto-arena");
+    s->ring_arg[0]  = agx_bo_alloc(dev, s->ring_arg_bytes,  AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-arg-ring");
+    s->cmd_bo       = s->ring_cmd[0];
+    s->ioto_bo      = s->ring_ioto[0];
+    s->arg_bo       = s->ring_arg[0];
     s->ts_bo = agx_bo_alloc(dev, AGX_PAGE_SIZE, AGX_BO_TIMESTAMPS | AGX_BO_ZERO, "cdm-timestamps");
     s->sense_barrier_bo = agx_bo_alloc(dev, AGX_PAGE_SIZE,
                                        AGX_BO_SLC_PIN | AGX_BO_ZERO, "cdm-sense-barrier");
@@ -652,7 +669,9 @@ agx_cdm_stream * agx_cdm_stream_create(agx_drm_device * dev,
     }
     const uint64_t arg_beg_hi = s->arg_bo->gpu_va >> 32;
     const uint64_t arg_end_hi = (s->arg_bo->gpu_va + s->arg_bo->alloc_size - 1u) >> 32;
-    s->arg_bo_single_hi32 = (arg_beg_hi == arg_end_hi);
+    s->ring_arg_single_hi32[0] = (arg_beg_hi == arg_end_hi);
+    s->arg_bo_single_hi32      = s->ring_arg_single_hi32[0];
+    s->arg_hi32_baked          = static_cast<uint32_t>(arg_beg_hi);
     return s;
 }
 
@@ -665,19 +684,59 @@ void agx_cdm_stream_destroy(agx_cdm_stream * s) {
     }
     agx_bo_free(s->dev, s->sense_barrier_bo);
     agx_bo_free(s->dev, s->ts_bo);
-    agx_bo_free(s->dev, s->arg_bo);
-    agx_bo_free(s->dev, s->ioto_bo);
-    agx_bo_free(s->dev, s->cmd_bo);
+    for (int r = 0; r < 2; ++r) {
+        agx_bo_free(s->dev, s->ring_arg[r]);
+        agx_bo_free(s->dev, s->ring_ioto[r]);
+        agx_bo_free(s->dev, s->ring_cmd[r]);
+    }
     delete s;
 }
+
+static int agx_cdm_wait_timeline_adaptive(agx_cdm_stream * s, uint64_t pt);
 
 void agx_cdm_stream_reset(agx_cdm_stream * s) {
     if (!s) {
         return;
     }
     if (s->in_flight_point != 0) {
-        agx_drm_wait_timeline(s->dev, s->in_flight_point, UINT64_MAX);
-        s->in_flight_point = 0;
+        static const bool no_double_ring = []() {
+            const char * v = std::getenv("GGML_AGX_NO_DOUBLE_RING");
+            return v && v[0] && v[0] != '0';
+        }();
+        bool switched = false;
+        if (!no_double_ring) {
+            const uint32_t next_ring = s->cur_ring ^ 1u;
+            if (!s->ring_cmd[next_ring]) {
+                s->ring_cmd[next_ring]  = agx_bo_alloc(s->dev, s->ring_cmd_bytes,  AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-cmdstream-1");
+                s->ring_ioto[next_ring] = agx_bo_alloc(s->dev, s->ring_ioto_bytes, AGX_BO_EXEC | AGX_BO_ZERO,      "cdm-ioto-arena-1");
+                s->ring_arg[next_ring]  = agx_bo_alloc(s->dev, s->ring_arg_bytes,  AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-arg-ring-1");
+                if (s->ring_cmd[next_ring] && s->ring_ioto[next_ring] && s->ring_arg[next_ring]) {
+                    const uint64_t beg_hi = s->ring_arg[next_ring]->gpu_va >> 32;
+                    const uint64_t end_hi = (s->ring_arg[next_ring]->gpu_va + s->ring_arg[next_ring]->alloc_size - 1u) >> 32;
+                    s->ring_arg_single_hi32[next_ring] =
+                        s->ring_arg_single_hi32[0] && (beg_hi == end_hi) && (static_cast<uint32_t>(beg_hi) == s->arg_hi32_baked);
+                } else {
+                    agx_bo_free(s->dev, s->ring_arg[next_ring]);  s->ring_arg[next_ring]  = nullptr;
+                    agx_bo_free(s->dev, s->ring_ioto[next_ring]); s->ring_ioto[next_ring] = nullptr;
+                    agx_bo_free(s->dev, s->ring_cmd[next_ring]);  s->ring_cmd[next_ring]  = nullptr;
+                }
+            }
+            if (s->ring_cmd[next_ring]) {
+                if (s->ring_in_flight[next_ring] != 0) {
+                    agx_cdm_wait_timeline_adaptive(s, s->ring_in_flight[next_ring]);
+                    s->ring_in_flight[next_ring] = 0;
+                }
+                s->cur_ring           = next_ring;
+                s->cmd_bo             = s->ring_cmd[next_ring];
+                s->ioto_bo            = s->ring_ioto[next_ring];
+                s->arg_bo             = s->ring_arg[next_ring];
+                s->arg_bo_single_hi32 = s->ring_arg_single_hi32[next_ring];
+                switched              = true;
+            }
+        }
+        if (!switched) {
+            agx_cdm_wait(s, nullptr);
+        }
     }
     s->cmd_offset           = 0;
     s->ioto_offset          = 0;
@@ -776,9 +835,9 @@ static const agx_ioto_template * get_or_build_ioto_template(agx_cdm_stream *   s
     //   1. `uses_root` (root_va + 0)
     //   2. `uniform_dma` spans sorted by `offset_B` ascending (all reuse root_va base -> 1 LDIMM pair!)
     //   3. `rodata` (static code_bo VA baked into template -> 0 runtime relocations!)
-    // Bake `arg_bo`'s upper 32 bits into the template so hot-path patching only writes lo32!
-    const uint64_t kDummyRootVa = (s->arg_bo_single_hi32 && s->arg_bo)
-                                      ? (s->arg_bo->gpu_va & ~0xffffffffULL)
+    // Bake `ring_arg[0]`'s upper 32 bits into the template so hot-path patching only writes lo32!
+    const uint64_t kDummyRootVa = (s->ring_arg_single_hi32[0] && s->ring_arg[0])
+                                      ? (s->ring_arg[0]->gpu_va & ~0xffffffffULL)
                                       : 0x4000000000ULL;
     uniform_range ranges[32];
     size_t range_count = 0;
@@ -1520,7 +1579,8 @@ int agx_cdm_submit_recorded(agx_cdm_stream * s, bool wait, uint64_t * out_gpu_ns
         return ret;
     }
 
-    s->in_flight_point = pt;
+    s->in_flight_point              = pt;
+    s->ring_in_flight[s->cur_ring]  = pt;
     s->submits_since_reset++;
     s->stats.submits++;
 
@@ -1602,7 +1662,9 @@ int agx_cdm_wait(agx_cdm_stream * s, uint64_t * out_gpu_ns) {
     }
 
     const int ret = agx_cdm_wait_timeline_adaptive(s, s->in_flight_point);
-    s->in_flight_point = 0;
+    s->in_flight_point   = 0;
+    s->ring_in_flight[0] = 0;
+    s->ring_in_flight[1] = 0;
     if (ret != 0) {
         return ret;
     }

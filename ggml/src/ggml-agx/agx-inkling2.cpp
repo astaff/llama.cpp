@@ -1035,6 +1035,832 @@ void main() {
 #undef Q_FLD
 )GLSL";
 
+// Wave 12: Split Concurrent M=2..8 QKV-Prep (40 WGs x 128T -> 100% SG utilization, 4x parallel K/V conv,
+// intra-WG barrier WAR-free rollback, <= 48 GPR32, dispatched with AGX_BARRIER_NONE concurrently with RelBias!)
+static const char * k_glsl_w12_qkv_prep = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer ConstBufI64 { int64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer BufF16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer BufU16 { uint16_t v[]; };
+
+#define QKV_FLAG_IS_FULL_ATTN   (1u << 0)
+#define QKV_FLAG_FWHT_K         (1u << 1)
+#define QKV_FLAG_FWHT_V         (1u << 2)
+#define QKV_FLAG_KV_Q8_0        (1u << 3)
+#define QKV_FLAG_K_IDS_I64      (1u << 4)
+#define QKV_FLAG_V_IDS_I64      (1u << 5)
+#define QKV_FLAG_PACK_QGATE     (1u << 8)
+#define QKV_FLAG_FWHT64_K       (1u << 9)
+#define QKV_FLAG_FWHT64_V       (1u << 10)
+
+struct QkvPrepDesc {
+    uint64_t q_raw_va;
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t r_raw_va;
+    uint64_t sinks_va;
+    uint64_t qgate_raw_va;
+    uint64_t qgate_compact_va;
+    uint64_t k_dyn_va;
+    uint64_t v_dyn_va;
+
+    uint64_t q_clip_va;
+    uint64_t r_clip_va;
+    uint64_t k_conv_w_va;
+    uint64_t v_conv_w_va;
+    uint64_t rel_bias_va;
+    uint64_t inp_pos_va;
+
+    uint64_t r_l_va;
+    uint64_t s_copy_va;
+    uint64_t k_cell_va;
+    uint64_t v_cell_va;
+
+    uint64_t k_store_va;
+    uint64_t v_store_va;
+    uint64_t k_idxs_va;
+    uint64_t v_idxs_va;
+
+    uint64_t q_out_va;
+    uint64_t r_out_va;
+    uint64_t rel_pos_va;
+    uint64_t base_mask_va;
+    uint64_t kq_mask_out_va;
+
+    uint     q_raw_stride_f32;
+    uint     k_raw_stride_f32;
+    uint     v_raw_stride_f32;
+    uint     r_raw_stride_f32;
+    uint     sinks_stride_f32;
+    uint     r_nb1_f32;
+    uint     rollback_slots;
+    uint     rollback_stride_f32;
+    uint     k_store_nb1_B;
+    uint     v_store_nb1_B;
+    uint     k_ids_nb0_B;
+    uint     v_ids_nb0_B;
+    uint     n_tokens;
+    uint     n_conv;
+    uint     n_rel;
+    uint     n_extent;
+    uint     n_kv;
+    uint     n_kv_mask_stride;
+    uint     rpos_nb1_B;
+    uint     bmask_nb1_B;
+    uint     bias_wtype;
+    uint     bias_nb1_B;
+    uint     flags;
+    uint     r_splits;
+    float    conv_res_scale;
+    float    qk_clip;
+    float    rel_clip;
+    float    rms_eps;
+    float    log_scale_alpha;
+    float    inv_log_floor;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer DescBuf {
+    QkvPrepDesc d;
+};
+
+layout(push_constant) uniform PushArgs {
+    uint64_t desc_va;
+} pc;
+
+#define Q_FLD(f) (DescBuf(pc.desc_va).d.f)
+
+void fwht128_in_reg(inout float reg[4], uint lane) {
+    const float sc = 0.08838834764831845;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
+    [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            float a = reg[k];
+            float b = subgroupShuffleXor(a, h);
+            reg[k] = ((lane & h) == 0u) ? (a + b) : (b - a);
+        }
+    }
+    float a0 = reg[0], a1 = reg[1], a2 = reg[2], a3 = reg[3];
+    float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+    reg[0] = b0 + b2; reg[1] = b1 + b3;
+    reg[2] = b0 - b2; reg[3] = b1 - b3;
+}
+
+void fwht64_in_reg(inout float reg[4], uint lane) {
+    const float sc = 0.125;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
+    [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            float a = reg[k];
+            float b = subgroupShuffleXor(a, h);
+            reg[k] = ((lane & h) == 0u) ? (a + b) : (b - a);
+        }
+    }
+    float a0 = reg[0], a1 = reg[1], a2 = reg[2], a3 = reg[3];
+    reg[0] = a0 + a1; reg[1] = a0 - a1;
+    reg[2] = a2 + a3; reg[3] = a2 - a3;
+}
+
+void store_kv_head(uint64_t row_va, uint head, float reg[4], uint lane, bool is_q8) {
+    if (!is_q8) {
+        uint64_t h_va = row_va + uint64_t(head * 128u) * 2ul;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            BufF16(h_va).v[k * 32u + lane] = float16_t(reg[k]);
+        }
+    } else {
+        uint64_t h_va = row_va + uint64_t(head * 4u) * 34ul;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            float val  = reg[k];
+            float amax = subgroupMax(abs(val));
+            float d    = amax * (1.0 / 127.0);
+            float id   = (d != 0.0) ? (1.0 / d) : 0.0;
+            int   q    = clamp(int(round(val * id)), -127, 127);
+            uint64_t bva = h_va + uint64_t(k) * 34ul;
+            if (lane == 0u) BufF16(bva).v[0] = float16_t(d);
+            int q_hi = subgroupShuffleXor(q, 1u);
+            if ((lane & 1u) == 0u) {
+                BufU16(bva + 2ul).v[lane >> 1u] =
+                    uint16_t((uint(q) & 0xFFu) | ((uint(q_hi) & 0xFFu) << 8u));
+            }
+        }
+    }
+}
+
+float eval_conv4_tap(uint64_t raw_va, uint raw_stride_f32, uint ch, uint t,
+                     float p0, float p1, float p2, uint lag) {
+    if (t >= lag) return ConstBufF32(raw_va).v[(t - lag) * raw_stride_f32 + ch];
+    uint idx = 3u - (lag - t);
+    return (idx == 0u) ? p0 : ((idx == 1u) ? p1 : p2);
+}
+
+void main() {
+    const uint wg    = gl_WorkGroupID.x;
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint sg    = tid >> 5u; // 0..3 (4 parallel token-streams per head!)
+    const uint ln    = tid & 31u;
+    const uint n_tok = Q_FLD(n_tokens);
+    const uint flags = Q_FLD(flags);
+    const bool is_full = (flags & QKV_FLAG_IS_FULL_ATTN) != 0u;
+
+    if (wg < 24u) {
+        const uint     head      = wg;
+        const uint64_t q_raw_va  = Q_FLD(q_raw_va);
+        const uint64_t q_clip_va = Q_FLD(q_clip_va);
+        const uint64_t q_out_va  = Q_FLD(q_out_va);
+        const uint     q_stride  = Q_FLD(q_raw_stride_f32);
+        const float    qk_clip   = Q_FLD(qk_clip);
+        const bool     fwht_k    = (flags & QKV_FLAG_FWHT_K) != 0u;
+        const bool     fwht64_k  = (flags & QKV_FLAG_FWHT64_K) != 0u;
+        const bool     pack_qg   = (flags & QKV_FLAG_PACK_QGATE) != 0u && Q_FLD(qgate_compact_va) != 0ul;
+        const uint64_t qg_raw    = Q_FLD(qgate_raw_va);
+        const uint64_t qg_dst    = Q_FLD(qgate_compact_va);
+
+        float qc[4];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            qc[k] = ConstBufF32(q_clip_va).v[head * 128u + k * 32u + ln];
+        }
+        for (uint tok = sg; tok < n_tok; tok += 4u) {
+            float reg[4];
+            float ss = 0.0;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                const uint ch = head * 128u + k * 32u + ln;
+                float x = ConstBufF32(q_raw_va).v[tok * q_stride + ch] * qc[k];
+                reg[k] = x;
+                ss += x * x;
+            }
+            float sc = qk_clip / max(sqrt(subgroupAdd(ss)), qk_clip);
+            if (is_full) {
+                float pos_p1 = float(ConstBufI32(Q_FLD(inp_pos_va)).v[tok]) + 1.0;
+                sc *= 1.0 + Q_FLD(log_scale_alpha) * log(max(1.0, pos_p1 * Q_FLD(inv_log_floor)));
+            }
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
+            if (fwht64_k)    fwht64_in_reg(reg, ln);
+            else if (fwht_k) fwht128_in_reg(reg, ln);
+            const uint q_base = (tok * 24u + head) * 128u;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                BufF32(q_out_va).v[q_base + k * 32u + ln] = reg[k];
+            }
+            if (pack_qg) {
+                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                    const uint ch = head * 128u + k * 32u + ln;
+                    BufF32(qg_dst).v[q_base + k * 32u + ln] = ConstBufF32(qg_raw).v[tok * q_stride + ch];
+                }
+            }
+        }
+        return;
+    }
+
+    if (wg < 40u) {
+        const bool is_v         = (wg >= 32u);
+        const uint head         = is_v ? (wg - 32u) : (wg - 24u);
+        const uint64_t raw_va   = is_v ? Q_FLD(v_raw_va)         : Q_FLD(k_raw_va);
+        const uint raw_stride   = is_v ? Q_FLD(v_raw_stride_f32) : Q_FLD(k_raw_stride_f32);
+        const uint64_t conv_w_va= is_v ? Q_FLD(v_conv_w_va)      : Q_FLD(k_conv_w_va);
+        const uint64_t dyn_va   = is_v ? Q_FLD(v_dyn_va)         : Q_FLD(k_dyn_va);
+        const uint64_t cell_va  = is_v ? Q_FLD(v_cell_va)        : Q_FLD(k_cell_va);
+        const uint64_t store_va = is_v ? Q_FLD(v_store_va)       : Q_FLD(k_store_va);
+        const uint64_t idxs_va  = is_v ? Q_FLD(v_idxs_va)        : Q_FLD(k_idxs_va);
+        const uint store_nb1_B  = is_v ? Q_FLD(v_store_nb1_B)    : Q_FLD(k_store_nb1_B);
+        const uint ids_nb0_B    = is_v ? Q_FLD(v_ids_nb0_B)      : Q_FLD(k_ids_nb0_B);
+        const bool ids_i64      = is_v ? ((flags & QKV_FLAG_V_IDS_I64) != 0u) : ((flags & QKV_FLAG_K_IDS_I64) != 0u);
+        const bool do_fwht128   = is_v ? ((flags & QKV_FLAG_FWHT_V) != 0u)    : ((flags & QKV_FLAG_FWHT_K) != 0u);
+        const bool do_fwht64    = is_v ? ((flags & QKV_FLAG_FWHT64_V) != 0u)  : ((flags & QKV_FLAG_FWHT64_K) != 0u);
+        const bool kv_q8        = (flags & QKV_FLAG_KV_Q8_0) != 0u;
+        const uint conv_ch_off  = is_v ? 1024u : 0u;
+        const float conv_res_sc = Q_FLD(conv_res_scale);
+        const float qk_clip     = Q_FLD(qk_clip);
+        const float rms_eps     = Q_FLD(rms_eps);
+
+        const int src_cell = max(ConstBufI32(Q_FLD(s_copy_va)).v[0], 0);
+        const uint64_t hist_cell_va = Q_FLD(r_l_va) + uint64_t(src_cell) * uint64_t(Q_FLD(r_nb1_f32)) * 4ul;
+
+        // 4 SGs process all M tokens of this K/V head IN PARALLEL (shared L1 hist_cell + conv_w)!
+        for (uint t = sg; t < n_tok; t += 4u) {
+            float reg[4];
+            float ss = 0.0;
+            vec4 dw = (is_full && dyn_va != 0ul) ? ConstBufVec4(dyn_va).v[t * 8u + head] : vec4(0.0);
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint ch = head * 128u + k * 32u + ln;
+                const uint64_t past_va = hist_cell_va + uint64_t((conv_ch_off + ch) * 3u) * 4ul;
+                float p0 = ConstBufF32(past_va).v[0];
+                float p1 = ConstBufF32(past_va).v[1];
+                float p2 = ConstBufF32(past_va).v[2];
+                float x3 = eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 3u);
+                float x2 = eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 2u);
+                float x1 = eval_conv4_tap(raw_va, raw_stride, ch, t, p0, p1, p2, 1u);
+                float x0 = ConstBufF32(raw_va).v[t * raw_stride + ch];
+                vec4  cw = ConstBufVec4(conv_w_va).v[ch];
+                float csum = x3 * cw.x + x2 * cw.y + x1 * cw.z + x0 * cw.w;
+                if (is_full && dyn_va != 0ul) {
+                    csum += x0 * dw.x + x1 * dw.y + x2 * dw.z + x3 * dw.w;
+                }
+                float v = (x0 + csum) * conv_res_sc;
+                reg[k] = v;
+                ss += v * v;
+            }
+            float sum_sq = subgroupAdd(ss);
+            float sc = (!is_v)
+                ? (qk_clip / max(sqrt(sum_sq), qk_clip))
+                : inversesqrt(sum_sq * (1.0 / 128.0) + rms_eps);
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
+            if (do_fwht64)       fwht64_in_reg(reg, ln);
+            else if (do_fwht128) fwht128_in_reg(reg, ln);
+
+            const uint64_t id_va = idxs_va + uint64_t(t) * uint64_t(ids_nb0_B);
+            int64_t dst_row = ids_i64 ? ConstBufI64(id_va).v[0] : int64_t(ConstBufI32(id_va).v[0]);
+            if (dst_row >= 0l) {
+                store_kv_head(store_va + uint64_t(dst_row) * uint64_t(store_nb1_B), head, reg, ln, kv_q8);
+            }
+        }
+
+        // Intra-WG barrier guarantees ALL M tokens finished reading hist_cell_va before WAR-free rollback write!
+        barrier();
+
+        if (sg == 0u && cell_va != 0ul) {
+            const uint Kw        = min(Q_FLD(rollback_slots), n_tok);
+            const uint rb_stride = Q_FLD(rollback_stride_f32);
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint ch = head * 128u + k * 32u + ln;
+                const uint64_t past_va = hist_cell_va + uint64_t((conv_ch_off + ch) * 3u) * 4ul;
+                float p0 = ConstBufF32(past_va).v[0];
+                float p1 = ConstBufF32(past_va).v[1];
+                float p2 = ConstBufF32(past_va).v[2];
+                for (uint w = 0u; w < Kw; ++w) {
+                    const uint slot  = (Kw - 1u) - w;
+                    const uint t_end = (n_tok - Kw) + w;
+                    const uint64_t dst_slot_va = cell_va +
+                        uint64_t(slot) * uint64_t(rb_stride) * 4ul +
+                        uint64_t(ch * 3u) * 4ul;
+                    BufF32(dst_slot_va).v[0] = eval_conv4_tap(raw_va, raw_stride, ch, t_end, p0, p1, p2, 2u);
+                    BufF32(dst_slot_va).v[1] = eval_conv4_tap(raw_va, raw_stride, ch, t_end, p0, p1, p2, 1u);
+                    BufF32(dst_slot_va).v[2] = ConstBufF32(raw_va).v[t_end * raw_stride + ch];
+                }
+            }
+        }
+    }
+}
+#undef Q_FLD
+)GLSL";
+
+// Wave 12: 24-Head-Fused 16B uvec4 SWA RelBias + Mask Shader (24x fewer rel_bias reads, 48x fewer load instrs!)
+// Grid: ((n_kv + 127) / 128, M, 1), Local: (128, 1, 1) [3,168 B SRAM, 24 ActSGs, runs CONCURRENTLY with k_w12_qkv_prep!]
+static const char * k_glsl_w12_swa_rel_mask = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufF32   { float     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4  { vec4      v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufI32   { int       v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufU32   { uint      v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer BufF16                 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ConstBufF16   { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ConstBufU16   { uint16_t  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer ConstBufI8    { int8_t    v[]; };
+
+#define QKV_FLAG_IS_FULL_ATTN    (1u << 0)
+#define QKV_FLAG_BASE_MASK_F16   (1u << 6)
+#define QKV_FLAG_BANDED_REL_PACK (1u << 11)
+
+struct QkvPrepDesc {
+    uint64_t q_raw_va;
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t r_raw_va;
+    uint64_t sinks_va;
+    uint64_t qgate_raw_va;
+    uint64_t qgate_compact_va;
+    uint64_t k_dyn_va;
+    uint64_t v_dyn_va;
+
+    uint64_t q_clip_va;
+    uint64_t r_clip_va;
+    uint64_t k_conv_w_va;
+    uint64_t v_conv_w_va;
+    uint64_t rel_bias_va;
+    uint64_t inp_pos_va;
+
+    uint64_t r_l_va;
+    uint64_t s_copy_va;
+    uint64_t k_cell_va;
+    uint64_t v_cell_va;
+
+    uint64_t k_store_va;
+    uint64_t v_store_va;
+    uint64_t k_idxs_va;
+    uint64_t v_idxs_va;
+
+    uint64_t q_out_va;
+    uint64_t r_out_va;
+    uint64_t rel_pos_va;
+    uint64_t base_mask_va;
+    uint64_t kq_mask_out_va;
+
+    uint     q_raw_stride_f32;
+    uint     k_raw_stride_f32;
+    uint     v_raw_stride_f32;
+    uint     r_raw_stride_f32;
+    uint     sinks_stride_f32;
+    uint     r_nb1_f32;
+    uint     rollback_slots;
+    uint     rollback_stride_f32;
+    uint     k_store_nb1_B;
+    uint     v_store_nb1_B;
+    uint     k_ids_nb0_B;
+    uint     v_ids_nb0_B;
+    uint     n_tokens;
+    uint     n_conv;
+    uint     n_rel;
+    uint     n_extent;
+    uint     n_kv;
+    uint     n_kv_mask_stride;
+    uint     rpos_nb1_B;
+    uint     bmask_nb1_B;
+    uint     bias_wtype;
+    uint     bias_nb1_B;
+    uint     flags;
+    uint     r_splits;
+    float    conv_res_scale;
+    float    qk_clip;
+    float    rel_clip;
+    float    rms_eps;
+    float    log_scale_alpha;
+    float    inv_log_floor;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer DescBuf {
+    QkvPrepDesc d;
+};
+
+layout(push_constant) uniform PushArgs {
+    uint64_t desc_va;
+} pc;
+
+#define Q_FLD(f) (DescBuf(pc.desc_va).d.f)
+
+shared float sh_r[24][32];  // 3,072 B
+shared float sh_sink[24];   //    96 B -> 3,168 B total
+
+void load_rel_bias_vec(uint64_t b_va, uint wt, uint n_rel, out vec4 w[8]) {
+    [[unroll]] for (uint g = 0u; g < 8u; ++g) w[g] = vec4(0.0);
+    if (wt == 2u) {
+        const uint n8 = n_rel >> 3u;
+        ConstBufUvec4 bb = ConstBufUvec4(b_va);
+        for (uint p_i = 0u; p_i < n8; ++p_i) {
+            uvec4 p = bb.v[p_i];
+            w[p_i * 2u + 0u] = vec4(
+                uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.x & 0xFFFF0000u),
+                uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.y & 0xFFFF0000u));
+            w[p_i * 2u + 1u] = vec4(
+                uintBitsToFloat((p.z & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.z & 0xFFFF0000u),
+                uintBitsToFloat((p.w & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.w & 0xFFFF0000u));
+        }
+        if ((n_rel & 7u) != 0u) {
+            for (uint k = n8 * 8u; k < n_rel; ++k) {
+                w[k >> 2u][k & 3u] = uintBitsToFloat(uint(ConstBufU16(b_va).v[k]) << 16u);
+            }
+        }
+    } else if (wt == 1u) {
+        const uint n8 = n_rel >> 3u;
+        ConstBufUvec4 bb = ConstBufUvec4(b_va);
+        for (uint p_i = 0u; p_i < n8; ++p_i) {
+            uvec4 p = bb.v[p_i];
+            w[p_i * 2u + 0u] = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+            w[p_i * 2u + 1u] = vec4(unpackHalf2x16(p.z), unpackHalf2x16(p.w));
+        }
+        if ((n_rel & 7u) != 0u) {
+            for (uint k = n8 * 8u; k < n_rel; ++k) {
+                w[k >> 2u][k & 3u] = unpackHalf2x16(uint(ConstBufU16(b_va).v[k])).x;
+            }
+        }
+    } else if (wt == 0u) {
+        const uint n4 = n_rel >> 2u;
+        ConstBufVec4 bb = ConstBufVec4(b_va);
+        for (uint g = 0u; g < n4; ++g) w[g] = bb.v[g];
+        if ((n_rel & 3u) != 0u) {
+            for (uint k = n4 * 4u; k < n_rel; ++k) w[k >> 2u][k & 3u] = ConstBufF32(b_va).v[k];
+        }
+    } else if (wt == 4u) {
+        float ds = unpackHalf2x16(uint(ConstBufU16(b_va).v[0])).x;
+        for (uint g = 0u; g < 8u; ++g) {
+            if (g * 4u < n_rel) {
+                uint pk = ConstBufU32(b_va + 16ul).v[g];
+                w[g] = vec4(
+                    float(bitfieldExtract(int(pk),  0, 8)),
+                    float(bitfieldExtract(int(pk),  8, 8)),
+                    float(bitfieldExtract(int(pk), 16, 8)),
+                    float(bitfieldExtract(int(pk), 24, 8))) * ds;
+            }
+        }
+    } else {
+        float ds = unpackHalf2x16(uint(ConstBufU16(b_va).v[0])).x;
+        for (uint k = 0u; k < n_rel; ++k) {
+            w[k >> 2u][k & 3u] = float(ConstBufI8(b_va + 2ul).v[k]) * ds;
+        }
+    }
+}
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x; // 0..63
+    const uint sg    = tid >> 5u;              // 0..1
+    const uint ln    = tid & 31u;              // 0..31
+    const uint tok   = gl_WorkGroupID.y;
+    const uint n_tok = Q_FLD(n_tokens);
+    if (tok >= n_tok) return;
+
+    const uint  flags    = Q_FLD(flags);
+    const bool  is_full  = (flags & QKV_FLAG_IS_FULL_ATTN) != 0u;
+    const uint  n_rel    = min(Q_FLD(n_rel), 32u);
+    const float rel_clip = Q_FLD(rel_clip);
+    const float log_mult = is_full
+        ? (1.0 + Q_FLD(log_scale_alpha) * log(max(1.0, (float(ConstBufI32(Q_FLD(inp_pos_va)).v[tok]) + 1.0) * Q_FLD(inv_log_floor))))
+        : 1.0;
+
+    const uint64_t r_raw_va = Q_FLD(r_raw_va);
+    const uint64_t r_clip_va= Q_FLD(r_clip_va);
+    const uint     r_str    = Q_FLD(r_raw_stride_f32);
+    for (uint h = sg; h < 24u; h += 4u) {
+        float rv = 0.0;
+        if (ln < n_rel) {
+            const uint ch = h * n_rel + ln;
+            rv = ConstBufF32(r_raw_va).v[tok * r_str + ch] * ConstBufF32(r_clip_va).v[ch];
+        }
+        float sc = (rel_clip / max(sqrt(subgroupAdd(rv * rv)), rel_clip)) * log_mult;
+        sh_r[h][ln] = rv * sc;
+    }
+    if (tid < 24u) {
+        sh_sink[tid] = ConstBufF32(Q_FLD(sinks_va)).v[tok * Q_FLD(sinks_stride_f32) + tid];
+    }
+    barrier();
+
+    const uint j    = gl_WorkGroupID.x * 128u + tid;
+    const uint n_kv = Q_FLD(n_kv);
+    if (j >= n_kv) return;
+
+    const bool     bmask_f16    = (flags & QKV_FLAG_BASE_MASK_F16) != 0u;
+    const uint64_t bmask_row_va = Q_FLD(base_mask_va) + uint64_t(tok) * uint64_t(Q_FLD(bmask_nb1_B));
+    const float    bm           = bmask_f16 ? float(ConstBufF16(bmask_row_va).v[j]) : ConstBufF32(bmask_row_va).v[j];
+
+    const uint     mask_stride  = Q_FLD(n_kv_mask_stride);
+    const uint64_t dst_tok0_va  = Q_FLD(kq_mask_out_va) + uint64_t(tok * mask_stride) * 2ul;
+    const uint64_t head_step_B  = uint64_t(n_tok * mask_stride) * 2ul;
+
+    if (!(bm > -1.0e20)) {
+        const float16_t bmh = float16_t(bm);
+        for (uint h = 0u; h < 24u; ++h) {
+            BufF16(dst_tok0_va + uint64_t(h) * head_step_B).v[j] = bmh;
+        }
+        return;
+    }
+
+    const bool     banded_pack  = (flags & QKV_FLAG_BANDED_REL_PACK) != 0u;
+    const uint64_t rpos_base_va = Q_FLD(rel_pos_va);
+    int d_idx = banded_pack
+        ? (ConstBufI32(rpos_base_va).v[Q_FLD(rpos_nb1_B) + tok] - ConstBufI32(rpos_base_va).v[j])
+        : ConstBufI32(rpos_base_va + uint64_t(tok) * uint64_t(Q_FLD(rpos_nb1_B))).v[j];
+
+    if (d_idx >= 0 && uint(d_idx) < Q_FLD(n_extent)) {
+        vec4 w[8];
+        const uint64_t b_va = Q_FLD(rel_bias_va) + uint64_t(d_idx) * uint64_t(Q_FLD(bias_nb1_B));
+        load_rel_bias_vec(b_va, Q_FLD(bias_wtype), n_rel, w);
+        const uint n4_eff = (n_rel + 3u) >> 2u;
+        for (uint h = 0u; h < 24u; ++h) {
+            float acc = 0.0;
+            for (uint g = 0u; g < n4_eff; ++g) {
+                const uint k = g << 2u;
+                acc += dot(w[g], vec4(sh_r[h][k], sh_r[h][k + 1u], sh_r[h][k + 2u], sh_r[h][k + 3u]));
+            }
+            BufF16(dst_tok0_va + uint64_t(h) * head_step_B).v[j] = float16_t((acc - sh_sink[h]) + bm);
+        }
+    } else {
+        for (uint h = 0u; h < 24u; ++h) {
+            BufF16(dst_tok0_va + uint64_t(h) * head_step_B).v[j] = float16_t((-sh_sink[h]) + bm);
+        }
+    }
+}
+#undef Q_FLD
+)GLSL";
+
+// Wave 12: Concurrent 2-Token-Fused Full-Attn Banded RelBias Table (computes R-norm inline from r_raw ->
+// runs CONCURRENTLY with k_w12_qkv_prep, eliminates 8 STRONG_USC barriers + 2x fewer rel_bias DRAM reads!)
+static const char * k_glsl_w12_rel_bias_table_m = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer BufF32                 { float    v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufF32   { float    v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4  { vec4     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufI32   { int      v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufU32   { uint     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4    v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ConstBufU16   { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer ConstBufI8    { int8_t   v[]; };
+
+#define QKV_FLAG_IS_FULL_ATTN (1u << 0)
+
+struct QkvPrepDesc {
+    uint64_t q_raw_va;
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t r_raw_va;
+    uint64_t sinks_va;
+    uint64_t qgate_raw_va;
+    uint64_t qgate_compact_va;
+    uint64_t k_dyn_va;
+    uint64_t v_dyn_va;
+
+    uint64_t q_clip_va;
+    uint64_t r_clip_va;
+    uint64_t k_conv_w_va;
+    uint64_t v_conv_w_va;
+    uint64_t rel_bias_va;
+    uint64_t inp_pos_va;
+
+    uint64_t r_l_va;
+    uint64_t s_copy_va;
+    uint64_t k_cell_va;
+    uint64_t v_cell_va;
+
+    uint64_t k_store_va;
+    uint64_t v_store_va;
+    uint64_t k_idxs_va;
+    uint64_t v_idxs_va;
+
+    uint64_t q_out_va;
+    uint64_t r_out_va;
+    uint64_t rel_pos_va;
+    uint64_t base_mask_va;
+    uint64_t kq_mask_out_va;
+
+    uint     q_raw_stride_f32;
+    uint     k_raw_stride_f32;
+    uint     v_raw_stride_f32;
+    uint     r_raw_stride_f32;
+    uint     sinks_stride_f32;
+    uint     r_nb1_f32;
+    uint     rollback_slots;
+    uint     rollback_stride_f32;
+    uint     k_store_nb1_B;
+    uint     v_store_nb1_B;
+    uint     k_ids_nb0_B;
+    uint     v_ids_nb0_B;
+    uint     n_tokens;
+    uint     n_conv;
+    uint     n_rel;
+    uint     n_extent;
+    uint     n_kv;
+    uint     n_kv_mask_stride;
+    uint     rpos_nb1_B;
+    uint     bmask_nb1_B;
+    uint     bias_wtype;
+    uint     bias_nb1_B;
+    uint     flags;
+    uint     r_splits;
+    float    conv_res_scale;
+    float    qk_clip;
+    float    rel_clip;
+    float    rms_eps;
+    float    log_scale_alpha;
+    float    inv_log_floor;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer DescBuf {
+    QkvPrepDesc d;
+};
+
+layout(push_constant) uniform PushArgs {
+    uint64_t desc_va;
+    uint64_t dst_va;
+    uint64_t sinks_dst_va;
+    uint     eff_rows;
+    uint     pad0;
+} pc;
+
+#define Q_FLD(f) (DescBuf(pc.desc_va).d.f)
+
+shared float sh_r[2][24][32]; // 6,144 B (<= 8 KB: 4 WGs/core!)
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint sg    = tid >> 5u;
+    const uint ln    = tid & 31u;
+    const uint n_tok = Q_FLD(n_tokens);
+    const uint tok0  = gl_WorkGroupID.y * 2u;
+    if (tok0 >= n_tok) return;
+    const bool has_t1 = (tok0 + 1u < n_tok);
+
+    const uint     n_rel     = min(Q_FLD(n_rel), 32u);
+    const bool     is_full   = (Q_FLD(flags) & QKV_FLAG_IS_FULL_ATTN) != 0u;
+    const float    rel_clip  = Q_FLD(rel_clip);
+    const uint64_t r_raw_va  = Q_FLD(r_raw_va);
+    const uint64_t r_clip_va = Q_FLD(r_clip_va);
+    const uint     r_str     = Q_FLD(r_raw_stride_f32);
+
+    const float lm0 = is_full
+        ? (1.0 + Q_FLD(log_scale_alpha) * log(max(1.0, (float(ConstBufI32(Q_FLD(inp_pos_va)).v[tok0]) + 1.0) * Q_FLD(inv_log_floor))))
+        : 1.0;
+    const float lm1 = (is_full && has_t1)
+        ? (1.0 + Q_FLD(log_scale_alpha) * log(max(1.0, (float(ConstBufI32(Q_FLD(inp_pos_va)).v[tok0 + 1u]) + 1.0) * Q_FLD(inv_log_floor))))
+        : 1.0;
+
+    for (uint h = sg; h < 24u; h += 4u) {
+        float rc = (ln < n_rel) ? ConstBufF32(r_clip_va).v[h * n_rel + ln] : 0.0;
+        float rv0 = (ln < n_rel) ? (ConstBufF32(r_raw_va).v[tok0 * r_str + h * n_rel + ln] * rc) : 0.0;
+        float sc0 = (rel_clip / max(sqrt(subgroupAdd(rv0 * rv0)), rel_clip)) * lm0;
+        sh_r[0][h][ln] = rv0 * sc0;
+        if (has_t1) {
+            float rv1 = (ln < n_rel) ? (ConstBufF32(r_raw_va).v[(tok0 + 1u) * r_str + h * n_rel + ln] * rc) : 0.0;
+            float sc1 = (rel_clip / max(sqrt(subgroupAdd(rv1 * rv1)), rel_clip)) * lm1;
+            sh_r[1][h][ln] = rv1 * sc1;
+        }
+    }
+    if (gl_WorkGroupID.x == 0u && tid < 24u && pc.sinks_dst_va != 0ul) {
+        const uint64_t sk_va = Q_FLD(sinks_va);
+        const uint     sk_st = Q_FLD(sinks_stride_f32);
+        BufF32(pc.sinks_dst_va).v[tok0 * 24u + tid] = ConstBufF32(sk_va).v[tok0 * sk_st + tid];
+        if (has_t1) {
+            BufF32(pc.sinks_dst_va).v[(tok0 + 1u) * 24u + tid] = ConstBufF32(sk_va).v[(tok0 + 1u) * sk_st + tid];
+        }
+    }
+    barrier();
+
+    const uint e = gl_WorkGroupID.x * 128u + tid;
+    if (e >= pc.eff_rows) return;
+
+    vec4 w[8];
+    [[unroll]] for (uint g = 0u; g < 8u; ++g) w[g] = vec4(0.0);
+    const uint64_t b_va = Q_FLD(rel_bias_va) + uint64_t(e) * uint64_t(Q_FLD(bias_nb1_B));
+    const uint     wt   = Q_FLD(bias_wtype);
+    if (wt == 2u) {
+        const uint n8 = n_rel >> 3u;
+        ConstBufUvec4 bb = ConstBufUvec4(b_va);
+        for (uint p_i = 0u; p_i < n8; ++p_i) {
+            uvec4 p = bb.v[p_i];
+            w[p_i * 2u + 0u] = vec4(
+                uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.x & 0xFFFF0000u),
+                uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.y & 0xFFFF0000u));
+            w[p_i * 2u + 1u] = vec4(
+                uintBitsToFloat((p.z & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.z & 0xFFFF0000u),
+                uintBitsToFloat((p.w & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.w & 0xFFFF0000u));
+        }
+        if ((n_rel & 7u) != 0u) {
+            for (uint k = n8 * 8u; k < n_rel; ++k) {
+                w[k >> 2u][k & 3u] = uintBitsToFloat(uint(ConstBufU16(b_va).v[k]) << 16u);
+            }
+        }
+    } else if (wt == 1u) {
+        const uint n8 = n_rel >> 3u;
+        ConstBufUvec4 bb = ConstBufUvec4(b_va);
+        for (uint p_i = 0u; p_i < n8; ++p_i) {
+            uvec4 p = bb.v[p_i];
+            w[p_i * 2u + 0u] = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+            w[p_i * 2u + 1u] = vec4(unpackHalf2x16(p.z), unpackHalf2x16(p.w));
+        }
+        if ((n_rel & 7u) != 0u) {
+            for (uint k = n8 * 8u; k < n_rel; ++k) {
+                w[k >> 2u][k & 3u] = unpackHalf2x16(uint(ConstBufU16(b_va).v[k])).x;
+            }
+        }
+    } else if (wt == 0u) {
+        const uint n4 = n_rel >> 2u;
+        ConstBufVec4 bb = ConstBufVec4(b_va);
+        for (uint g = 0u; g < n4; ++g) w[g] = bb.v[g];
+        if ((n_rel & 3u) != 0u) {
+            for (uint k = n4 * 4u; k < n_rel; ++k) w[k >> 2u][k & 3u] = ConstBufF32(b_va).v[k];
+        }
+    } else if (wt == 4u) {
+        float ds = unpackHalf2x16(uint(ConstBufU16(b_va).v[0])).x;
+        for (uint g = 0u; g < 8u; ++g) {
+            if (g * 4u < n_rel) {
+                uint pk = ConstBufU32(b_va + 16ul).v[g];
+                w[g] = vec4(
+                    float(bitfieldExtract(int(pk),  0, 8)),
+                    float(bitfieldExtract(int(pk),  8, 8)),
+                    float(bitfieldExtract(int(pk), 16, 8)),
+                    float(bitfieldExtract(int(pk), 24, 8))) * ds;
+            }
+        }
+    } else {
+        float ds = unpackHalf2x16(uint(ConstBufU16(b_va).v[0])).x;
+        for (uint k = 0u; k < n_rel; ++k) {
+            w[k >> 2u][k & 3u] = float(ConstBufI8(b_va + 2ul).v[k]) * ds;
+        }
+    }
+
+    BufF32 ob = BufF32(pc.dst_va);
+    const uint n4_eff  = (n_rel + 3u) >> 2u;
+    const uint base_t0 = tok0 * 24u * pc.eff_rows + e;
+    const uint base_t1 = (tok0 + 1u) * 24u * pc.eff_rows + e;
+    for (uint h = 0u; h < 24u; ++h) {
+        float a0 = 0.0;
+        float a1 = 0.0;
+        for (uint g = 0u; g < n4_eff; ++g) {
+            const uint k = g << 2u;
+            a0 += dot(w[g], vec4(sh_r[0][h][k], sh_r[0][h][k + 1u], sh_r[0][h][k + 2u], sh_r[0][h][k + 3u]));
+            if (has_t1) {
+                a1 += dot(w[g], vec4(sh_r[1][h][k], sh_r[1][h][k + 1u], sh_r[1][h][k + 2u], sh_r[1][h][k + 3u]));
+            }
+        }
+        ob.v[base_t0 + h * pc.eff_rows] = a0;
+        if (has_t1) {
+            ob.v[base_t1 + h * pc.eff_rows] = a1;
+        }
+    }
+}
+#undef Q_FLD
+)GLSL";
+
+struct w12_rel_table_m_push {
+    uint64_t desc_va;
+    uint64_t dst_va;
+    uint64_t sinks_dst_va;
+    uint32_t eff_rows;
+    uint32_t pad0;
+};
+static_assert(sizeof(w12_rel_table_m_push) == 32, "w12_rel_table_m_push must be 32B");
+
 static const char * k_glsl_w4_fill_f32 = R"GLSL(
 #version 450
 #extension GL_EXT_buffer_reference : require
@@ -1069,10 +1895,12 @@ static const char * k_glsl_w4_scatter_rows_f32 = R"GLSL(
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufI64 { int64_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer BufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer ConstBufI64 { int64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufI32 { int v[]; };
 
 layout(push_constant) uniform PushArgs {
     uint64_t src_va;
@@ -1081,17 +1909,24 @@ layout(push_constant) uniform PushArgs {
     uint     n_embd;
     uint     n_tokens;
     uint     dst_nb1_B;
-    uint     ids_is_i64;
+    uint     ids_is_i64; // bit0=ids_is_i64, bit1=vec4_mode
 } pc;
 
 void main() {
     uint i   = gl_GlobalInvocationID.x;
     uint tok = gl_WorkGroupID.y;
-    if (i >= pc.n_embd || tok >= pc.n_tokens) return;
-    int64_t dst_row = (pc.ids_is_i64 != 0u) ? ConstBufI64(pc.ids_va).v[tok] : int64_t(ConstBufI32(pc.ids_va).v[tok]);
+    if (tok >= pc.n_tokens) return;
+    int64_t dst_row = ((pc.ids_is_i64 & 1u) != 0u) ? ConstBufI64(pc.ids_va).v[tok] : int64_t(ConstBufI32(pc.ids_va).v[tok]);
     if (dst_row < 0l) return;
-    BufF32(pc.dst_va + uint64_t(dst_row) * uint64_t(pc.dst_nb1_B)).v[i] =
-        ConstBufF32(pc.src_va).v[tok * pc.n_embd + i];
+    uint64_t dst_row_va = pc.dst_va + uint64_t(dst_row) * uint64_t(pc.dst_nb1_B);
+    if ((pc.ids_is_i64 & 2u) != 0u) {
+        uint n4 = pc.n_embd >> 2u;
+        if (i < n4) {
+            BufVec4(dst_row_va).v[i] = ConstBufVec4(pc.src_va).v[tok * n4 + i];
+        }
+    } else if (i < pc.n_embd) {
+        BufF32(dst_row_va).v[i] = ConstBufF32(pc.src_va).v[tok * pc.n_embd + i];
+    }
 }
 )GLSL";
 
@@ -1176,14 +2011,20 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w7_dspark_post_op   = nullptr;
     const agx_kernel * k_w7_dspark_gate_up_glu    = nullptr;
     const agx_kernel * k_w7_dspark_gate_up_glu_m8 = nullptr;
+    const agx_kernel * k_w12_dspark_gate_up_f16   = nullptr;
+    const agx_kernel * k_w12_dspark_gate_up_m8_f16= nullptr;
     const agx_kernel * k_w8_dspark_prep           = nullptr;
     const agx_kernel * k_w8_dspark_inject_mix     = nullptr;
     const agx_kernel * k_w11_dspark_inject_mix_fused = nullptr;
     const agx_kernel * k_w8_dspark_inject_kv      = nullptr;
     const agx_kernel * k_w9_q8_gemv_m4_f16        = nullptr;
     const agx_kernel * k_w9_q8_gemv_m4_f32        = nullptr;
+    const agx_kernel * k_w9_q8_gemv_m5_f16        = nullptr;
     const agx_kernel * k_w9_q8_gemv_m8_f16        = nullptr;
     const agx_kernel * k_w9_q8_gemv_m8_f32        = nullptr;
+    const agx_kernel * k_w12_q8_lm_softcap_m4_f16 = nullptr;
+    const agx_kernel * k_w12_q8_lm_softcap_m5_f16 = nullptr;
+    const agx_kernel * k_w12_q8_lm_softcap_m8_f16 = nullptr;
     const agx_kernel * k_w9_dspark_w2_q4          = nullptr;
     const agx_kernel * k_w4_router_topk     = nullptr;
     const agx_kernel * k_w4_gather_f32      = nullptr;
@@ -1191,6 +2032,9 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w4_scatter_rows_f32 = nullptr;
     const agx_kernel * k_w10_rel_bias_table  = nullptr;
     const agx_kernel * k_w10_qkv_prep_store_rot64 = nullptr;
+    const agx_kernel * k_w12_qkv_prep        = nullptr;
+    const agx_kernel * k_w12_swa_rel_mask    = nullptr;
+    const agx_kernel * k_w12_rel_bias_table_m= nullptr;
     bool               w10_qkv_rot64_tried   = false;
     bool               w4_compiled           = false;
 
@@ -1205,6 +2049,7 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w9_attn_in_m4             = nullptr;
     const agx_kernel * k_w9_attn_in_m8             = nullptr;
     const agx_kernel * k_w9_attn_in_m4_f16         = nullptr;
+    const agx_kernel * k_w9_attn_in_m5_f16         = nullptr;
     const agx_kernel * k_w9_attn_in_m8_f16         = nullptr;
     const agx_kernel * k_w5_hybrid_qkv_flash[2]      = {};
     const agx_kernel * k_w5_hybrid_post_attn_rtr[2]  = {};
@@ -2732,6 +3577,10 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
     eng->k_w7_dspark_gate_up_glu    = compile_file("agx_w7_dspark_gate_up_glu", "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=8");
     eng->k_w7_dspark_gate_up_glu_m8 = compile_file_defs("agx_w7_dspark_gate_up_glu_m8", "agx_inkling2_dspark_mtp.comp",
                                                         { "DSPARK_FUSED_MODE=8", "BATCH_CAP=8" });
+    eng->k_w12_dspark_gate_up_f16   = compile_file_defs("agx_w12_dspark_gate_up_f16", "agx_inkling2_dspark_mtp.comp",
+                                                        { "DSPARK_FUSED_MODE=8", "BATCH_CAP=4", "X_IS_F16=1" });
+    eng->k_w12_dspark_gate_up_m8_f16= compile_file_defs("agx_w12_dspark_gate_up_m8_f16", "agx_inkling2_dspark_mtp.comp",
+                                                        { "DSPARK_FUSED_MODE=8", "BATCH_CAP=8", "X_IS_F16=1" });
     eng->k_w8_dspark_prep      = compile_file("agx_w8_dspark_prep",      "agx_inkling2_dspark_mtp.comp",     "DSPARK_FUSED_MODE=9");
     eng->k_w8_dspark_inject_mix= compile_file("agx_w8_dspark_inject_mix","agx_inkling2_dspark_mtp.comp",     "DSPARK_FUSED_MODE=10");
     eng->k_w11_dspark_inject_mix_fused = compile_file("agx_w11_dspark_inject_mix_fused", "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=14");
@@ -2740,10 +3589,18 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
                                                    { "DSPARK_FUSED_MODE=12", "BATCH_CAP=4", "X_IS_F16=1" });
     eng->k_w9_q8_gemv_m4_f32   = compile_file_defs("agx_w9_q8_gemv_m4_f32", "agx_inkling2_dspark_mtp.comp",
                                                    { "DSPARK_FUSED_MODE=12", "BATCH_CAP=4", "X_IS_F16=0" });
+    eng->k_w9_q8_gemv_m5_f16   = compile_file_defs("agx_w9_q8_gemv_m5_f16", "agx_inkling2_dspark_mtp.comp",
+                                                   { "DSPARK_FUSED_MODE=12", "BATCH_CAP=5", "X_IS_F16=1" });
     eng->k_w9_q8_gemv_m8_f16   = compile_file_defs("agx_w9_q8_gemv_m8_f16", "agx_inkling2_dspark_mtp.comp",
                                                    { "DSPARK_FUSED_MODE=12", "BATCH_CAP=8", "X_IS_F16=1" });
     eng->k_w9_q8_gemv_m8_f32   = compile_file_defs("agx_w9_q8_gemv_m8_f32", "agx_inkling2_dspark_mtp.comp",
                                                    { "DSPARK_FUSED_MODE=12", "BATCH_CAP=8", "X_IS_F16=0" });
+    eng->k_w12_q8_lm_softcap_m4_f16 = compile_file_defs("agx_w12_q8_lm_softcap_m4_f16", "agx_inkling2_dspark_mtp.comp",
+                                                        { "DSPARK_FUSED_MODE=12", "BATCH_CAP=4", "X_IS_F16=1", "SOFTCAP_EPILOGUE=1" });
+    eng->k_w12_q8_lm_softcap_m5_f16 = compile_file_defs("agx_w12_q8_lm_softcap_m5_f16", "agx_inkling2_dspark_mtp.comp",
+                                                        { "DSPARK_FUSED_MODE=12", "BATCH_CAP=5", "X_IS_F16=1", "SOFTCAP_EPILOGUE=1" });
+    eng->k_w12_q8_lm_softcap_m8_f16 = compile_file_defs("agx_w12_q8_lm_softcap_m8_f16", "agx_inkling2_dspark_mtp.comp",
+                                                        { "DSPARK_FUSED_MODE=12", "BATCH_CAP=8", "X_IS_F16=1", "SOFTCAP_EPILOGUE=1" });
     eng->k_w9_dspark_w2_q4     = compile_file("agx_w9_dspark_w2_q4",     "agx_inkling2_dspark_mtp.comp",     "DSPARK_FUSED_MODE=13");
     eng->k_w4_router_topk      = compile_inline("agx_w4_router_topk",   k_glsl_w4_router_topk_norm);
     eng->k_w4_gather_f32       = compile_inline("agx_w4_gather_f32",    k_glsl_w4_gather_f32);
@@ -2751,6 +3608,9 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
     eng->k_w4_scatter_rows_f32 = compile_inline("agx_w4_scatter_rows_f32", k_glsl_w4_scatter_rows_f32);
     eng->k_w10_rel_bias_table       = compile_inline("agx_w10_rel_bias_table", k_glsl_w10_rel_bias_table);
     eng->k_w10_qkv_prep_store_rot64 = compile_inline("agx_w10_qkv_prep_store_rot64", k_glsl_w10_qkv_prep_store_rot64);
+    eng->k_w12_qkv_prep             = compile_inline("agx_w12_qkv_prep", k_glsl_w12_qkv_prep);
+    eng->k_w12_swa_rel_mask         = compile_inline("agx_w12_swa_rel_mask", k_glsl_w12_swa_rel_mask);
+    eng->k_w12_rel_bias_table_m     = compile_inline("agx_w12_rel_bias_table_m", k_glsl_w12_rel_bias_table_m);
     eng->w10_qkv_rot64_tried        = true;
 
     eng->w4_compiled = eng->k_w4_qkv_prep_store && eng->k_w4_stage_post_attn &&
@@ -2844,13 +3704,16 @@ static bool ensure_w5_split_kernels(agx_inkling2_engine * eng, uint32_t kv_q8) {
 
 static const agx_kernel * compile_w5_hybrid_kernel(
         agx_compiler * comp, const char * name,
-        int hybrid_mode, int has_loop, int kv_q8) {
+        int hybrid_mode, int has_loop, int kv_q8, int m_local_x = 256) {
     agx_compile_opts opts;
     opts.is_hot_kernel     = true;
     opts.strict_zero_spill = true;
     opts.defines.emplace_back("HYBRID_MODE=" + std::to_string(hybrid_mode));
     opts.defines.emplace_back("HAS_LOOP="    + std::to_string(has_loop));
     opts.defines.emplace_back("KV_Q8="       + std::to_string(kv_q8));
+    if (hybrid_mode >= 3) {
+        opts.defines.emplace_back("HYBRID_M_LOCAL_X=" + std::to_string(m_local_x));
+    }
     return agx_compiler_compile_file(comp, name, "agx_inkling2_hybrid_b1.comp", opts);
 }
 
@@ -2886,10 +3749,12 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
     if (eng->w5_hybrid_m_tried) return eng->w5_hybrid_m_ok;
     eng->w5_hybrid_m_tried = true;
     agx_compiler * comp = eng->ctx->compiler;
-    eng->k_w5_hybrid_post_attn_rtr_m[0] = compile_w5_hybrid_kernel(comp, "agx_w5_hybrid_post_attn_rtr_m_nl", 3, 0, 0);
-    eng->k_w5_hybrid_post_attn_rtr_m[1] = compile_w5_hybrid_kernel(comp, "agx_w5_hybrid_post_attn_rtr_m_lp", 3, 1, 0);
-    eng->k_w5_hybrid_post_ffn_ctrl_m    = compile_w5_hybrid_kernel(comp, "agx_w5_hybrid_post_ffn_ctrl_m",    4, 1, 0);
-    eng->k_w5_hybrid_post_ffn_nl_m      = compile_w5_hybrid_kernel(comp, "agx_w5_hybrid_post_ffn_nl_m",      4, 0, 0);
+    const char * hyb_512_env = std::getenv("GGML_AGX_HYBRID_M_512");
+    const int    m_local_x   = (hyb_512_env && hyb_512_env[0] && hyb_512_env[0] != '0') ? 512 : 256;
+    eng->k_w5_hybrid_post_attn_rtr_m[0] = compile_w5_hybrid_kernel(comp, "agx_w5_hybrid_post_attn_rtr_m_nl", 3, 0, 0, m_local_x);
+    eng->k_w5_hybrid_post_attn_rtr_m[1] = compile_w5_hybrid_kernel(comp, "agx_w5_hybrid_post_attn_rtr_m_lp", 3, 1, 0, m_local_x);
+    eng->k_w5_hybrid_post_ffn_ctrl_m    = compile_w5_hybrid_kernel(comp, "agx_w5_hybrid_post_ffn_ctrl_m",    4, 1, 0, m_local_x);
+    eng->k_w5_hybrid_post_ffn_nl_m      = compile_w5_hybrid_kernel(comp, "agx_w5_hybrid_post_ffn_nl_m",      4, 0, 0, m_local_x);
     {
         agx_compile_opts a4;
         a4.is_hot_kernel     = true;
@@ -2900,6 +3765,13 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
         agx_compile_opts a4_f16 = a4;
         a4_f16.defines.emplace_back("X_IS_F16=1");
         eng->k_w9_attn_in_m4_f16 = agx_compiler_compile_file(comp, "agx_w9_attn_in_m4_f16", "agx_inkling2_attn_in_b1.comp", a4_f16);
+
+        agx_compile_opts a5_f16;
+        a5_f16.is_hot_kernel     = true;
+        a5_f16.strict_zero_spill = true;
+        a5_f16.defines.emplace_back("BATCH_M=5");
+        a5_f16.defines.emplace_back("X_IS_F16=1");
+        eng->k_w9_attn_in_m5_f16 = agx_compiler_compile_file(comp, "agx_w9_attn_in_m5_f16", "agx_inkling2_attn_in_b1.comp", a5_f16);
 
         agx_compile_opts a8;
         a8.is_hot_kernel     = true;
@@ -5503,14 +6375,18 @@ static bool execute_dspark_inject_cgraph(agx_backend_context *          ctx,
 
     const char * no_mix14_env = std::getenv("GGML_AGX_DSPARK_NO_INJECT_MIX14");
     const bool   no_mix14     = (no_mix14_env && no_mix14_env[0] && no_mix14_env[0] != '0');
+    const char * leg_inj_env  = std::getenv("GGML_AGX_DSPARK_LEGACY_INJ_Q8");
+    const bool   leg_inj_q8   = (leg_inj_env && leg_inj_env[0] && leg_inj_env[0] != '0');
 
-    const size_t sz_cur_l  = agx_align_up((size_t) M_cap * D * sizeof(float), AGX_CACHE_LINE_BYTES);
-    const size_t sz_kv_one = agx_align_up((size_t) M_cap * kv_d * sizeof(float), AGX_CACHE_LINE_BYTES);
-    const size_t sz_kv_l   = 2u * sz_kv_one;
-    const size_t need_sz   = std::max<size_t>(G.n_layers * (sz_cur_l + sz_kv_l), 8u * 1024u * 1024u);
+    const size_t sz_cur_l     = agx_align_up((size_t) M_cap * D * sizeof(float), AGX_CACHE_LINE_BYTES);
+    const size_t sz_cur_f16_l = agx_align_up((size_t) M_cap * D * sizeof(uint16_t), AGX_CACHE_LINE_BYTES);
+    const size_t sz_kv_one    = agx_align_up((size_t) M_cap * kv_d * sizeof(float), AGX_CACHE_LINE_BYTES);
+    const size_t sz_kv_l      = 2u * sz_kv_one;
+    const size_t need_sz      = std::max<size_t>(G.n_layers * (sz_cur_l + sz_kv_l + sz_cur_f16_l), 8u * 1024u * 1024u);
 
     if (!eng->dspark_scratch_bo || eng->dspark_scratch_bo->size < need_sz) {
         if (eng->dspark_scratch_bo) {
+            agx_cdm_wait(ctx->stream, nullptr);
             agx_bo_free(ctx->drm, eng->dspark_scratch_bo);
             eng->dspark_scratch_bo = nullptr;
         }
@@ -5528,9 +6404,10 @@ static bool execute_dspark_inject_cgraph(agx_backend_context *          ctx,
         if (!eng->dspark_bound.w_kv_ctx_bo[il]) use_coal_kv = false;
     }
 
-    const uint64_t sb        = eng->dspark_scratch_bo->gpu_va;
-    const uint64_t va_cur_l0 = sb;
-    const uint64_t va_kv_l0  = sb + (uint64_t) G.n_layers * sz_cur_l;
+    const uint64_t sb            = eng->dspark_scratch_bo->gpu_va;
+    const uint64_t va_cur_l0     = sb;
+    const uint64_t va_kv_l0      = sb + (uint64_t) G.n_layers * sz_cur_l;
+    const uint64_t va_cur_f16_l0 = va_kv_l0 + (uint64_t) G.n_layers * sz_kv_l;
 
     agx_cdm_stream * stream = ctx->stream;
     agx_cdm_stream_reset(stream);
@@ -5545,8 +6422,12 @@ static bool execute_dspark_inject_cgraph(agx_backend_context *          ctx,
     for (uint32_t m0 = 0u; m0 < M; m0 += M_chunk) {
         const uint32_t mc      = std::min<uint32_t>(M_chunk, M - m0);
         const bool     is_last = (m0 + mc >= M);
+        const agx_kernel * k_inj_q8 = (mc <= 4u) ? eng->k_w9_q8_gemv_m4_f16
+                                    : ((mc == 5u && eng->k_w9_q8_gemv_m5_f16) ? eng->k_w9_q8_gemv_m5_f16
+                                                                              : eng->k_w9_q8_gemv_m8_f16);
+        const bool use_w12_inj_f16 = (!leg_inj_q8 && use_coal_kv && mc >= 1u && mc <= 8u && k_inj_q8 != nullptr);
 
-        // Stage 1 (1 dispatch): Gather target features + all [f_rnn, cur_0..L-1] ctx_mix + RMSNorm*w!
+        // Stage 1 (1 dispatch): Gather target features + all [f_rnn, cur_0..L-1] ctx_mix + RMSNorm*w (+ FP16 mirror for M<=8!)
         {
             agx_w8_dspark_inject_mix_push mpc{};
             if (G.embd_rows_va != 0ull) {
@@ -5573,9 +6454,10 @@ static bool execute_dspark_inject_cgraph(agx_backend_context *          ctx,
                 ++slot;
             }
             for (uint32_t il = 0u; il < G.n_layers; ++il) {
-                mpc.mix_w_va[slot]  = agx_tensor_gpu_va(G.layers[il].ctx_mix);
-                mpc.norm_w_va[slot] = agx_tensor_gpu_va(G.layers[il].ctx_norm);
-                mpc.out_va[slot]    = va_cur_l0 + (uint64_t) il * sz_cur_l;
+                mpc.mix_w_va[slot]   = agx_tensor_gpu_va(G.layers[il].ctx_mix);
+                mpc.norm_w_va[slot]  = agx_tensor_gpu_va(G.layers[il].ctx_norm);
+                mpc.out_va[slot]     = va_cur_l0 + (uint64_t) il * sz_cur_l;
+                mpc.out_f16_va[slot] = use_w12_inj_f16 ? (va_cur_f16_l0 + (uint64_t) il * sz_cur_f16_l) : 0ull;
                 wtypes |= (agx_inkling2_tensor_wtype(G.layers[il].ctx_mix, &rb_tmp) & 3u) << (slot * 2u);
                 ++slot;
             }
@@ -5597,13 +6479,28 @@ static bool execute_dspark_inject_cgraph(agx_backend_context *          ctx,
             }
         }
 
-        // Stage 2 (3 concurrent Pillar-2 Q8_0 dispatches, 0 inter-layer barriers): [wk_ctx; wv_ctx] @ cur_il!
+        // Stage 2 (3 concurrent 0-barrier dispatches): [wk_ctx; wv_ctx] @ cur_il!
         for (uint32_t il = 0u; il < G.n_layers; ++il) {
             const auto & L          = G.layers[il];
             const uint64_t cur_va   = va_cur_l0 + (uint64_t) il * sz_cur_l;
             const uint64_t kv_il_va = va_kv_l0  + (uint64_t) il * sz_kv_l;
             const agx_barrier_mode last_bar = (il + 1u == G.n_layers) ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_NONE;
-            if (use_coal_kv) {
+            if (use_w12_inj_f16) {
+                const uint32_t tot_rows = eng->dspark_bound.w_kv_ctx_rows[il];
+                agx_w9_q8_gemv_m_push ipc{};
+                ipc.w_va     = eng->dspark_bound.w_kv_ctx_bo[il]->gpu_va;
+                ipc.x_va     = va_cur_f16_l0 + (uint64_t) il * sz_cur_f16_l;
+                ipc.y_va     = kv_il_va;
+                ipc.M        = mc;
+                ipc.N        = tot_rows;
+                ipc.K        = D;
+                ipc.x_stride = D;
+                ipc.y_stride = tot_rows;
+                if (!agx_cdm_dispatch(stream, k_inj_q8, (tot_rows + 7u) / 8u, 1u, 1u,
+                                      &ipc, sizeof(ipc), last_bar)) {
+                    return false;
+                }
+            } else if (use_coal_kv) {
                 const uint32_t tot_rows = eng->dspark_bound.w_kv_ctx_rows[il];
                 if (!agx_gemm_dispatch_raw_q8_0(ctx, stream, eng->dspark_bound.w_kv_ctx_bo[il]->gpu_va,
                                                 cur_va, kv_il_va, mc, tot_rows, D, last_bar, D, tot_rows)) {
@@ -5676,8 +6573,13 @@ static bool execute_dspark_inject_cgraph(agx_backend_context *          ctx,
     const auto t_enc_end = std::chrono::steady_clock::now();
     const uint64_t cpu_enc_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_enc_end - t_enc_beg).count();
 
+    // Wave 12: Default async inject ON when G.has_f_rnn && G.embd_rows_va (silicon-verified +0.2-0.3 t/s
+    // exact sha in #341; llama-context.cpp synchronizes via get_tensor_async before decode returns so
+    // dspark_draft set_inputs can never race!). Set GGML_AGX_ASYNC_INJECT=0 to force synchronous wait.
     const char * async_inj_env = std::getenv("GGML_AGX_ASYNC_INJECT");
-    const bool   async_inject  = (async_inj_env && async_inj_env[0] && async_inj_env[0] != '0');
+    const bool   async_inject  = async_inj_env
+        ? (async_inj_env[0] != '\0' && async_inj_env[0] != '0')
+        : (G.has_f_rnn && G.embd_rows_va != 0ull);
     uint64_t gpu_ns = 0;
     if (agx_cdm_submit(stream, !async_inject, (!async_inject && emit_stats) ? &gpu_ns : nullptr) != 0) {
         AGX_LOG_ERROR("execute_dspark_inject_cgraph: CDM submit failed");
@@ -5756,6 +6658,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
 
     if (!eng->dspark_scratch_bo || eng->dspark_scratch_bo->size < alloc_sz) {
         if (eng->dspark_scratch_bo) {
+            agx_cdm_wait(ctx->stream, nullptr);
             agx_bo_free(ctx->drm, eng->dspark_scratch_bo);
             eng->dspark_scratch_bo = nullptr;
         }
@@ -5790,6 +6693,10 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
     const bool   force_q8_m8   = (q8_m8_env && q8_m8_env[0] && q8_m8_env[0] != '0');
     const char * no_cqkv_env   = std::getenv("GGML_AGX_DSPARK_NO_COAL_QKV");
     const bool   no_coal_qkv   = (no_cqkv_env && no_cqkv_env[0] && no_cqkv_env[0] != '0');
+    const char * f32_wo_env    = std::getenv("GGML_AGX_DSPARK_F32_WO");
+    const bool   dspark_f32_wo = (f32_wo_env && f32_wo_env[0] && f32_wo_env[0] != '0');
+    const char * leg_gu_env    = std::getenv("GGML_AGX_DSPARK_LEGACY_GU");
+    const bool   dspark_leg_gu = (leg_gu_env && leg_gu_env[0] && leg_gu_env[0] != '0');
 
     auto * kv_pool = static_cast<agx_kv_hybrid_pool *>(ctx->kv_hybrid_state);
     agx_cdm_stream * stream = ctx->stream;
@@ -5802,7 +6709,9 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         const bool use_f16 = (x_f16_va != 0ull);
         const agx_kernel * k = (M <= 4u)
             ? (use_f16 ? eng->k_w9_q8_gemv_m4_f16 : eng->k_w9_q8_gemv_m4_f32)
-            : (use_f16 ? eng->k_w9_q8_gemv_m8_f16 : eng->k_w9_q8_gemv_m8_f32);
+            : ((M == 5u && use_f16 && eng->k_w9_q8_gemv_m5_f16)
+                ? eng->k_w9_q8_gemv_m5_f16
+                : (use_f16 ? eng->k_w9_q8_gemv_m8_f16 : eng->k_w9_q8_gemv_m8_f32));
         if (!k) return false;
         agx_w9_q8_gemv_m_push pc{};
         pc.w_va     = w_va;
@@ -5933,7 +6842,12 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             }
         }
 
-        // 1c. FlashAttention
+        // 1c. FlashAttention (+ Wave 12 AGX_ATTN_FLAG_OUT_F16 feeding direct-L1 FP16 Wo Q8 GEMV!)
+        const bool use_dspark_wo_f16 = !dspark_f32_wo && !legacy_q8 &&
+                                       (M >= 1u && (M <= 4u || force_q8_m8) && M <= 8u) &&
+                                       (L.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(L.wo) &&
+                                       (((uint32_t) L.wo->ne[0] % 256u) == 0u) &&
+                                       (eng->k_w9_q8_gemv_m4_f16 != nullptr);
         {
             agx_attn_stage_args attn{};
             attn.n_tokens      = M;
@@ -5948,7 +6862,8 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
                                  (L.sinks_va ? AGX_ATTN_FLAG_SINK_PER_HEAD : 0u) |
                                  (L.v_rot_dim == 64u ? AGX_ATTN_FLAG_FWHT64 : 0u) |
                                  (L.max_bias > 0.0f ? AGX_ATTN_FLAG_ALIBI : 0u) |
-                                 (L.logit_softcap > 0.0f ? AGX_ATTN_FLAG_SOFTCAP : 0u);
+                                 (L.logit_softcap > 0.0f ? AGX_ATTN_FLAG_SOFTCAP : 0u) |
+                                 (use_dspark_wo_f16 ? AGX_ATTN_FLAG_OUT_F16 : 0u);
             attn.q_va          = va_q_out;
             attn.q_nb1         = Hq * hd * sizeof(float);
             attn.q_nb2         = hd * sizeof(float);
@@ -5971,9 +6886,9 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             }
         }
 
-        // 1d. W_o GEMM -> va_wo_out (0-SRAM 0-barrier Q8 GEMV for M<=4!)
+        // 1d. W_o GEMM -> va_wo_out (Wave 12: direct-L1 FP16 0-SRAM 0-barrier Q8 GEMV @ 32 SGs/core!)
         if (!(L.wo->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.wo) &&
-              try_w9_q8_gemv(agx_tensor_gpu_va(L.wo), va_attn_out, 0ull, va_wo_out,
+              try_w9_q8_gemv(agx_tensor_gpu_va(L.wo), va_attn_out, use_dspark_wo_f16 ? va_attn_out : 0ull, va_wo_out,
                              (uint32_t) L.wo->ne[1], (uint32_t) L.wo->ne[0],
                              (uint32_t) L.wo->ne[1], false, AGX_BARRIER_STRONG_USC))) {
             if (!dispatch_dense_mm(ctx, stream, L.wo, va_attn_out, va_wo_out, M, AGX_BARRIER_STRONG_USC)) {
@@ -6001,15 +6916,20 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             }
         }
 
-        // 1f+1g. Fused Q8_0_8BLK M=1..8 Gate + Up + GLU (1x sh_x read, 0 gu_out traffic, FP16 mirror!) OR fallback
-        const agx_kernel * k_gu = (M <= 4u) ? eng->k_w7_dspark_gate_up_glu : eng->k_w7_dspark_gate_up_glu_m8;
+        // 1f+1g. Wave 12 Zero-SRAM Zero-Barrier Direct-L1 FP16 Gate+Up+GLU (or legacy SRAM fallback!)
+        const agx_kernel * k_gu_f16 = (M <= 4u) ? eng->k_w12_dspark_gate_up_f16 : eng->k_w12_dspark_gate_up_m8_f16;
+        const agx_kernel * k_gu_leg = (M <= 4u) ? eng->k_w7_dspark_gate_up_glu  : eng->k_w7_dspark_gate_up_glu_m8;
+        const bool use_w12_gu_f16 = !dspark_leg_gu && (M <= 8u) && ((D % 256u) == 0u) && (k_gu_f16 != nullptr) &&
+                                    L.ffn_gate->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_gate) &&
+                                    L.ffn_up->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_up);
+        const agx_kernel * k_gu = use_w12_gu_f16 ? k_gu_f16 : k_gu_leg;
         if (M <= 8u && (D & 3u) == 0u && k_gu != nullptr &&
             L.ffn_gate->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_gate) &&
             L.ffn_up->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_up)) {
             agx_w7_dspark_gate_up_glu_push gupc{};
             gupc.wg_va     = agx_tensor_gpu_va(L.ffn_gate);
             gupc.wu_va     = agx_tensor_gpu_va(L.ffn_up);
-            gupc.x_va      = va_norm;
+            gupc.x_va      = use_w12_gu_f16 ? va_norm_f16 : va_norm;
             gupc.y_va      = va_inter;
             gupc.y_f16_va  = va_inter_f16;
             gupc.M         = M;
@@ -6018,7 +6938,8 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             gupc.glu_op    = L.glu_op;
             gupc.glu_alpha = L.glu_alpha;
             gupc.glu_limit = L.glu_limit;
-            if (!agx_cdm_dispatch(stream, k_gu, (F + 15u) / 16u, 1u, 1u,
+            const uint32_t gu_gx = use_w12_gu_f16 ? ((F + 7u) / 8u) : ((F + 15u) / 16u);
+            if (!agx_cdm_dispatch(stream, k_gu, gu_gx, 1u, 1u,
                                   &gupc, sizeof(gupc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
@@ -6379,8 +7300,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
 
     auto emit_layer_inp_stores = [&](const std::vector<w4_layer_inp_store> & stores, uint64_t src_va) -> bool {
         for (const auto & st : stores) {
-            w4_scatter_rows_f32_push sp{ src_va, st.ids_va, st.dst_va, D, M, st.dst_nb1_B, st.ids_is_i64 ? 1u : 0u };
-            if (!agx_cdm_dispatch(stream, eng->k_w4_scatter_rows_f32, (D + 255u) / 256u, M, 1u,
+            const bool vec4_ok = ((D & 3u) == 0u) && ((st.dst_nb1_B & 15u) == 0u);
+            w4_scatter_rows_f32_push sp{
+                src_va, st.ids_va, st.dst_va, D, M, st.dst_nb1_B,
+                (st.ids_is_i64 ? 1u : 0u) | (vec4_ok ? 2u : 0u)
+            };
+            const uint32_t gx = vec4_ok ? (((D >> 2u) + 255u) / 256u) : ((D + 255u) / 256u);
+            if (!agx_cdm_dispatch(stream, eng->k_w4_scatter_rows_f32, gx, M, 1u,
                                   &sp, sizeof(sp), AGX_BARRIER_NONE)) {
                 return false;
             }
@@ -7222,6 +8148,10 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
     const bool   verify_legacy_wo   = (v_leg_wo_env && v_leg_wo_env[0] && v_leg_wo_env[0] != '0');
     const char * v_leg_lm_env  = std::getenv("GGML_AGX_VERIFY_LEGACY_LM");
     const bool   verify_legacy_lm   = (v_leg_lm_env && v_leg_lm_env[0] && v_leg_lm_env[0] != '0');
+    const char * no_w12_qkv_env = std::getenv("GGML_AGX_NO_W12_QKV_SPLIT");
+    const bool   no_w12_qkv_split   = (no_w12_qkv_env && no_w12_qkv_env[0] && no_w12_qkv_env[0] != '0');
+    const char * no_flm_env     = std::getenv("GGML_AGX_NO_FUSED_LM_SOFTCAP");
+    const bool   no_fused_lm_softcap = (no_flm_env && no_flm_env[0] && no_flm_env[0] != '0');
 
     uint64_t w5m_descs_gpu_va = 0ull;
     bool     use_w5_m_hybrid  = false;
@@ -7590,7 +8520,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         bool ran_attn_in_m = false;
         if (!no_attn_in_m && M >= 2u && M <= 8u && use_coal &&
             C.in_coal[0] && C.in_coal[1] && C.in_coal[2] && C.in_coal[4] && C.in_coal[5]) {
-            const agx_kernel * k_attn_f16 = (M <= 4u) ? eng->k_w9_attn_in_m4_f16 : eng->k_w9_attn_in_m8_f16;
+            const agx_kernel * k_attn_f16 = (M <= 4u) ? eng->k_w9_attn_in_m4_f16
+                                          : ((M == 5u && eng->k_w9_attn_in_m5_f16) ? eng->k_w9_attn_in_m5_f16
+                                                                                   : eng->k_w9_attn_in_m8_f16);
             const agx_kernel * k_attn_f32 = (M <= 4u) ? eng->k_w9_attn_in_m4     : eng->k_w9_attn_in_m8;
             const bool use_f16_ain = x_f16_ready && !verify_f32_attn_in && (k_attn_f16 != nullptr);
             const agx_kernel * k_attn_m = use_f16_ain ? k_attn_f16 : k_attn_f32;
@@ -7843,9 +8775,42 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             if (!d_va || !d_cpu) return false;
             std::memcpy(d_cpu, &qd, sizeof(qd));
             agx_w4_desc_va_push pc{ d_va };
-            if (!agx_cdm_dispatch(stream, k_qkv_prep, 40u + 24u * qd.r_splits, M, 1u,
-                                  &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
-                return false;
+
+            const bool use_w12_split = !no_w12_qkv_split && (M >= 2u) &&
+                                       (use_banded_table || fuse_rel_inline) &&
+                                       (eng->k_w12_qkv_prep != nullptr) &&
+                                       (use_banded_table ? (eng->k_w12_rel_bias_table_m != nullptr)
+                                                         : (eng->k_w12_swa_rel_mask != nullptr));
+            if (use_w12_split) {
+                // Wave 12: Concurrent 40-WG 100%-SG QKV-Prep (AGX_BARRIER_NONE) + 24-head/2-tok uvec4 RelBias!
+                // Eliminates 8 STRONG_USC barriers on Full-Attn + 24x SWA rel_bias traffic + 4x serial K/V conv!
+                if (!agx_cdm_dispatch(stream, eng->k_w12_qkv_prep, 40u, 1u, 1u,
+                                      &pc, sizeof(pc), AGX_BARRIER_NONE)) {
+                    return false;
+                }
+                if (use_banded_table) {
+                    w12_rel_table_m_push rtpc{};
+                    rtpc.desc_va      = d_va;
+                    rtpc.dst_va       = P.rel_table_va;
+                    rtpc.sinks_dst_va = need_pack_sinks ? L.sinks_compact : 0ull;
+                    rtpc.eff_rows     = P.rel_table_len;
+                    if (!agx_cdm_dispatch(stream, eng->k_w12_rel_bias_table_m,
+                                          (P.rel_table_len + 127u) / 128u, (M + 1u) / 2u, 1u,
+                                          &rtpc, sizeof(rtpc), AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
+                } else {
+                    if (!agx_cdm_dispatch(stream, eng->k_w12_swa_rel_mask,
+                                          (P.n_kv + 127u) / 128u, M, 1u,
+                                          &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
+                }
+            } else {
+                if (!agx_cdm_dispatch(stream, k_qkv_prep, 40u + 24u * qd.r_splits, M, 1u,
+                                      &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+                    return false;
+                }
             }
             if (mk_dump && v == 0u) {
                 slc_dump_f32("v0.h_0",   va_h_0,   D);
@@ -7854,9 +8819,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 slc_dump_f32("v0.qgate", raw_va[1], 3072u);
                 slc_dump_f32("v0.sinks", raw_va[3], 24u);
             }
-        }
 
-        if (use_banded_table) {
+        if (!use_w12_split && use_banded_table) {
             uint32_t rb_tmp = 0;
             const uint32_t rb_wt = agx_inkling2_tensor_wtype(layer.attn_rel_bias, &rb_tmp);
             agx_w10_rel_table_push rtc{};
@@ -7876,7 +8840,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                   &rtc, sizeof(rtc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
-        } else if (!fuse_rel_inline) {
+        } else if (!use_w12_split && !fuse_rel_inline) {
             agx_w4_rel_mask_push rmc{};
             rmc.r_va             = L.r_out;
             rmc.rel_bias_va      = agx_tensor_gpu_va(layer.attn_rel_bias);
@@ -7902,10 +8866,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 return false;
             }
         }
+        }
 
         // ---- Stage 1b: FlashAttention (+ fused FWHT64 + sigmoid(qgate) + optional OUT_F16!) -> slc->attn_out ----
         const uint64_t qgate_cont_va  = need_pack_qgate ? L.qgate_compact : raw_va[1];
-        const agx_kernel * k_wo_m_f16 = (M <= 4u) ? eng->k_w9_q8_gemv_m4_f16 : eng->k_w9_q8_gemv_m8_f16;
+        const agx_kernel * k_wo_m_f16 = (M <= 4u) ? eng->k_w9_q8_gemv_m4_f16
+                                      : ((M == 5u && eng->k_w9_q8_gemv_m5_f16) ? eng->k_w9_q8_gemv_m5_f16
+                                                                               : eng->k_w9_q8_gemv_m8_f16);
         const bool use_w10_wo_f16 = !verify_legacy_wo && (M >= 2u && M <= 8u) && !mk_dump &&
                                     (P.v_rot_dim != 128u) && (k_wo_m_f16 != nullptr) &&
                                     (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
@@ -8388,11 +9355,39 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         }
     }
 
+    bool ran_fused_lm_softcap = false;
     {
         agx_weight_layout lm_layout = AGX_WEIGHT_F32;
         if (!agx_gemm_infer_weight_layout(W.output, &lm_layout)) return false;
-        const agx_kernel * k_lm_f16 = (G.n_out <= 4u) ? eng->k_w9_q8_gemv_m4_f16 : eng->k_w9_q8_gemv_m8_f16;
-        if (!verify_legacy_lm && G.n_out >= 2u && G.n_out <= 8u &&
+        const agx_kernel * k_lm_sc  = (G.n_out <= 4u) ? eng->k_w12_q8_lm_softcap_m4_f16
+                                    : ((G.n_out == 5u && eng->k_w12_q8_lm_softcap_m5_f16)
+                                        ? eng->k_w12_q8_lm_softcap_m5_f16
+                                        : eng->k_w12_q8_lm_softcap_m8_f16);
+        const agx_kernel * k_lm_f16 = (G.n_out <= 4u) ? eng->k_w9_q8_gemv_m4_f16
+                                    : ((G.n_out == 5u && eng->k_w9_q8_gemv_m5_f16)
+                                        ? eng->k_w9_q8_gemv_m5_f16
+                                        : eng->k_w9_q8_gemv_m8_f16);
+        if (!no_fused_lm_softcap && !verify_legacy_lm && G.n_out >= 2u && G.n_out <= 8u &&
+            lm_layout == AGX_WEIGHT_Q8_0_REPACKED && lm_f16_ready &&
+            (D % 256u) == 0u && k_lm_sc != nullptr && G.result_output_va != 0ull) {
+            // Wave 12: Fused LM Head + Softcap + Vocab Truncation (-1 dispatch, -1 STRONG_USC, -6.44 MB DRAM!)
+            agx_w9_q8_gemv_m_push lpc{};
+            lpc.w_va        = agx_tensor_gpu_va(W.output);
+            lpc.x_va        = lm_in_f16_va;
+            lpc.y_va        = G.result_output_va;
+            lpc.M           = G.n_out;
+            lpc.N           = hp.n_vocab_unpadded;
+            lpc.K           = D;
+            lpc.x_stride    = D;
+            lpc.y_stride    = hp.n_vocab_unpadded;
+            lpc.softcap     = hp.f_final_logit_softcapping;
+            lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
+            if (!agx_cdm_dispatch(stream, k_lm_sc, (hp.n_vocab_unpadded + 7u) / 8u, 1u, 1u,
+                                  &lpc, sizeof(lpc), AGX_BARRIER_MEMORY_HOST)) {
+                return false;
+            }
+            ran_fused_lm_softcap = true;
+        } else if (!verify_legacy_lm && G.n_out >= 2u && G.n_out <= 8u &&
             lm_layout == AGX_WEIGHT_Q8_0_REPACKED && lm_f16_ready &&
             (D % 256u) == 0u && k_lm_f16 != nullptr) {
             agx_w9_q8_gemv_m_push lpc{};
@@ -8425,7 +9420,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         }
     }
 
-    if (!agx_inkling2_dispatch_softcap_argmax(eng, stream,
+    if (!ran_fused_lm_softcap && !agx_inkling2_dispatch_softcap_argmax(eng, stream,
             G.lm_head_pad_va, G.result_output_va, 0ull,
             hp.n_vocab_unpadded, hp.n_vocab_padded, G.n_out,
             hp.f_final_logit_softcapping, false, AGX_BARRIER_MEMORY_HOST)) {

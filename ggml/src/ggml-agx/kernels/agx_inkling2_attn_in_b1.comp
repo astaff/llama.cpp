@@ -303,25 +303,25 @@ void main() {
         const uint d_slot    = lane16 >> 1u;
 
         float acc[BATCH_M];
-        [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) acc[m] = 0.0;
+        [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
+            acc[m] = 0.0;
+        }
 
         uvec4 qv = w_buf.blk[row_chk0].qs[lane16];
         float d  = float(unpackFloat2x16(uint(w_buf.blk[row_chk0].d[d_slot])).x) * 128.0;
-        for (uint c = 0u; c < 9u; ++c) {
+        for (uint c = 0u; c < 8u; ++c) {
+            const uint  chk_n = row_chk0 + c + 1u;
+            const uvec4 qv_n  = w_buf.blk[chk_n].qs[lane16];
+            const float d_n   = float(unpackFloat2x16(uint(w_buf.blk[chk_n].d[d_slot])).x) * 128.0;
+
             const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
             const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
             const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
             const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
-            const float   dc = d;
-            if (c < 8u) {
-                const uint chk_n = row_chk0 + c + 1u;
-                qv = w_buf.blk[chk_n].qs[lane16];
-                d  = float(unpackFloat2x16(uint(w_buf.blk[chk_n].d[d_slot])).x) * 128.0;
-            }
             const uint c4 = c * 64u + lane16 * 4u;
             [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
-                const uint    mi = min(m, n_tok - 1u);
-                const uint    xb = mi * K4 + c4;
+                const uint mi = min(m, n_tok - 1u);
+                const uint xb = mi * K4 + c4;
 #if X_IS_F16 == 1
                 const f16vec4 x0 = x_buf4.v[xb + 0u];
                 const f16vec4 x1 = x_buf4.v[xb + 1u];
@@ -341,7 +341,41 @@ void main() {
                 dp2 = fma(w2.zw, x2.zw, dp2);
                 dp2 = fma(w3.xy, x3.xy, dp2);
                 dp2 = fma(w3.zw, x3.zw, dp2);
-                acc[m] = fma(float(dp2.x + dp2.y), dc, acc[m]);
+                acc[m] = fma(float(dp2.x + dp2.y), d, acc[m]);
+            }
+            qv = qv_n;
+            d  = d_n;
+        }
+        // Final chunk (c = 8, peeled: zero branch in inner loop!)
+        {
+            const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+            const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+            const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+            const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+            const uint c4 = 8u * 64u + lane16 * 4u;
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
+                const uint mi = min(m, n_tok - 1u);
+                const uint xb = mi * K4 + c4;
+#if X_IS_F16 == 1
+                const f16vec4 x0 = x_buf4.v[xb + 0u];
+                const f16vec4 x1 = x_buf4.v[xb + 1u];
+                const f16vec4 x2 = x_buf4.v[xb + 2u];
+                const f16vec4 x3 = x_buf4.v[xb + 3u];
+#else
+                const f16vec4 x0 = f16vec4(x_buf4.v[xb + 0u]);
+                const f16vec4 x1 = f16vec4(x_buf4.v[xb + 1u]);
+                const f16vec4 x2 = f16vec4(x_buf4.v[xb + 2u]);
+                const f16vec4 x3 = f16vec4(x_buf4.v[xb + 3u]);
+#endif
+                f16vec2 dp2 = w0.xy * x0.xy;
+                dp2 = fma(w0.zw, x0.zw, dp2);
+                dp2 = fma(w1.xy, x1.xy, dp2);
+                dp2 = fma(w1.zw, x1.zw, dp2);
+                dp2 = fma(w2.xy, x2.xy, dp2);
+                dp2 = fma(w2.zw, x2.zw, dp2);
+                dp2 = fma(w3.xy, x3.xy, dp2);
+                dp2 = fma(w3.zw, x3.zw, dp2);
+                acc[m] = fma(float(dp2.x + dp2.y), d, acc[m]);
             }
         }
 

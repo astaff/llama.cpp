@@ -464,7 +464,8 @@ struct agx_w7_dspark_gate_up_glu_push {
 };
 static_assert(sizeof(agx_w7_dspark_gate_up_glu_push) <= 256, "agx_w7_dspark_gate_up_glu_push > 256B");
 
-// Wave 9: Zero-SRAM, zero-barrier 128T (32 SGs/core) M=1..8 Q8_0_8BLK GEMV (DSPARK_FUSED_MODE=12)
+// Wave 9/12: Zero-SRAM, zero-barrier 128T (32 SGs/core) M=1..8 Q8_0_8BLK GEMV (DSPARK_FUSED_MODE=12)
+// Optional SOFTCAP_EPILOGUE=1 fuses final logit softcapping (softcap * tanh(x * inv_softcap)) + vocab trunc!
 struct agx_w9_q8_gemv_m_push {
     uint64_t w_va;
     uint64_t x_va;      // F16 [M, x_stride] when X_IS_F16=1, else F32 [M, x_stride]
@@ -474,9 +475,11 @@ struct agx_w9_q8_gemv_m_push {
     uint32_t K;         // multiple of 256 (or 16)
     uint32_t x_stride;  // elements
     uint32_t y_stride;  // elements
+    float    softcap;   // > 0.0 -> softcap * tanh(acc * inv_softcap) when SOFTCAP_EPILOGUE=1
+    float    inv_softcap;
     uint32_t pad0;
 };
-static_assert(sizeof(agx_w9_q8_gemv_m_push) == 48, "agx_w9_q8_gemv_m_push must be 48B");
+static_assert(sizeof(agx_w9_q8_gemv_m_push) == 56, "agx_w9_q8_gemv_m_push must be 56B");
 
 // Wave 8 DSpark MTP Silicon-Ceiling Accelerators (agx_inkling2_dspark_mtp.comp DSPARK_FUSED_MODE=9..11)
 #define AGX_W8_WTYPE_Q4_32          5u
@@ -497,7 +500,7 @@ struct agx_w8_dspark_prep_push {
 };
 static_assert(sizeof(agx_w8_dspark_prep_push) <= 256, "agx_w8_dspark_prep_push > 256B");
 
-// DSPARK_FUSED_MODE == 10: 1-Dispatch Fused Target-Feature Gather + All-[f_rnn, cur_0..2] ctx_mix + RMSNorm*w
+// DSPARK_FUSED_MODE == 10/14: 1-Dispatch Fused Target-Feature Gather + All-[f_rnn, cur_0..2] ctx_mix + RMSNorm*w
 struct agx_w8_dspark_inject_mix_push {
     uint64_t feat_src_va;   // layer_inp_src (when embd_rows_va != 0) or inp_embd
     uint64_t embd_rows_va;  // I32 [n_tokens] or 0
@@ -512,6 +515,7 @@ struct agx_w8_dspark_inject_mix_push {
     uint32_t mix_wtypes;    // 2 bits per slot (0=F32, 1=F16, 2=BF16)
     float    rms_eps;
     uint32_t pad0;
+    uint64_t out_f16_va[4]; // Wave 12: optional FP16 mirrors of out_va[0..3] for direct-L1 Q8 GEMV
 };
 static_assert(sizeof(agx_w8_dspark_inject_mix_push) <= 256, "agx_w8_dspark_inject_mix_push > 256B");
 
