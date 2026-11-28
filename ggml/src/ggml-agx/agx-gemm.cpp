@@ -154,17 +154,25 @@ static const agx_kernel * get_or_compile_q8_mxfp8_vecmat(agx_backend_context * c
                                                          uint32_t              batch_m,
                                                          bool                  k_split_row,
                                                          uint32_t              wg_sgs = 0u,
-                                                         bool                  x_aligned4 = false) {
+                                                         bool                  x_aligned4 = false,
+                                                         bool                  batch_z1 = false) {
     auto * st = get_gemm_state(ctx);
     if (!st || !ctx->compiler) {
         return nullptr;
     }
+    const bool     w18_m24  = (quant_mode == 0u && !k_split_row && batch_m >= 2u && batch_m <= 4u);
     const bool     shx_path = (quant_mode == 0u && !k_split_row && batch_m > 1u);
     const uint32_t eff_sgs  = wg_sgs ? wg_sgs : (shx_path ? 8u : 4u);
     const bool     eff_a4   = x_aligned4 && shx_path;
+    const bool     eff_bz1  = batch_z1 && w18_m24;
     char name[96];
-    std::snprintf(name, sizeof(name), "mxfp8_q8_vecmat_q%u_m%u_s%u_g%u_a%u",
-                  quant_mode, batch_m, k_split_row ? 1u : 0u, eff_sgs, eff_a4 ? 1u : 0u);
+    if (w18_m24) {
+        std::snprintf(name, sizeof(name), "agx_w18_q8_vm_m%u_g%u_a%u_z%u",
+                      batch_m, eff_sgs, eff_a4 ? 1u : 0u, eff_bz1 ? 1u : 0u);
+    } else {
+        std::snprintf(name, sizeof(name), "mxfp8_q8_vecmat_q%u_m%u_s%u_g%u_a%u",
+                      quant_mode, batch_m, k_split_row ? 1u : 0u, eff_sgs, eff_a4 ? 1u : 0u);
+    }
     auto it = st->cache.find(name);
     if (it != st->cache.end()) {
         return it->second;
@@ -176,6 +184,9 @@ static const agx_kernel * get_or_compile_q8_mxfp8_vecmat(agx_backend_context * c
     opts.defines.push_back(std::string("K_SPLIT_ROW=") + (k_split_row ? "1" : "0"));
     opts.defines.push_back(std::string("WG_SGS=") + std::to_string(eff_sgs));
     opts.defines.push_back(std::string("X_ALIGNED4=") + (eff_a4 ? "1" : "0"));
+    if (w18_m24) {
+        opts.defines.push_back(std::string("BATCH_Z1=") + (eff_bz1 ? "1" : "0"));
+    }
     opts.push_constant_bytes = sizeof(agx_gemm_push_args);
     opts.is_hot_kernel       = true;
     opts.strict_zero_spill   = true;
@@ -265,9 +276,11 @@ bool agx_gemm_precompile_all(agx_backend_context * ctx) {
     for (uint32_t qm : {0u, 4u, 6u}) {
         ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, qm, 1u, true) != nullptr);
     }
-    // Q8_0 repacked B=4 (DSpark M=4 verify)
-    ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, 0u, 4u, false, 4u, true) != nullptr);
-    ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, 0u, 4u, false, 8u, true) != nullptr);
+    // Wave 18 Q8_0 repacked B=2..4 (DSpark M=2..4 verify, Batch 2x/4x, LM head)
+    ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, 0u, 2u, false, 4u, true, true) != nullptr);
+    ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, 0u, 2u, false, 8u, true, true) != nullptr);
+    ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, 0u, 4u, false, 4u, true, true) != nullptr);
+    ok &= (get_or_compile_q8_mxfp8_vecmat(ctx, 0u, 4u, false, 8u, true, true) != nullptr);
 
     // Wave 12 hot repacked MMA tiles:
     //   - t3/t4 (M=5..8 direct-register 32/30 ActSGs!)
@@ -515,18 +528,24 @@ bool agx_gemm_dispatch(agx_backend_context * ctx,
 
     // Use K_SPLIT_ROW (all 4 sgs split K over 1 row -> 4x-8x core occupancy!) on narrow-N, large-K
     const bool k_split_row = can_ksplit && (desc.N * batch_z <= 256u) && (desc.K >= ksplit_min_k);
-    // For Q8_0 M=2..8 sh_x staged path:
-    //   - N*batch_z <= 4096 (Wk/Wv 1024, Wo 2304, QKV 3072): WG_SGS=4 (128T, 8 rows/WG -> 128-384 WGs!)
-    //   - N*batch_z >  4096 (W_attn_in 8984, LM head 201024): WG_SGS=8 (256T, 16 rows/WG -> 2x less X load!)
-    const uint32_t wg_sgs = (quant_mode == 0u && !k_split_row && m_spec > 1u)
-                                ? ((desc.N * batch_z > 4096u) ? 8u : 4u)
-                                : 4u;
+    // For Q8_0 M=2..4 (Wave 18 32-ActSG 2x-prefetch path):
+    //   - N*batch_z >= 2048 (Wo 2304 -> 144 WGs single wave, QKV 3072, W_attn_in 8984, LM head 201024):
+    //     WG_SGS=8 (256T, 16 rows/WG, DB_2CHK=1 8KB double-buf -> 32 ActSGs, HALF barriers, 2x less X traffic!)
+    //   - N*batch_z <  2048 (Wk/Wv 1024 -> 128 WGs): WG_SGS=4 (128T, 8 rows/WG -> 32 ActSGs, even core spread!)
+    // For Q8_0 M=5..8 (unchanged): WG_SGS=8 when N*batch_z > 4096, else 4.
+    const bool w18_m24 = (quant_mode == 0u && !k_split_row && m_spec >= 2u && m_spec <= 4u);
+    const uint32_t wg_sgs = w18_m24
+                                ? ((desc.N * batch_z >= 2048u) ? 8u : 4u)
+                                : ((quant_mode == 0u && !k_split_row && m_spec > 1u)
+                                       ? ((desc.N * batch_z > 4096u) ? 8u : 4u)
+                                       : 4u);
     const bool x_aligned4 = (quant_mode == 0u && !k_split_row && m_spec > 1u) &&
                             ((desc.K & 3u) == 0u) && ((x_stride & 3u) == 0u);
     if (quant_mode == 0u && !k_split_row) {
         rows_per_wg = wg_sgs * 2u;
     }
-    const agx_kernel * k = get_or_compile_q8_mxfp8_vecmat(ctx, quant_mode, m_spec, k_split_row, wg_sgs, x_aligned4);
+    const agx_kernel * k = get_or_compile_q8_mxfp8_vecmat(
+        ctx, quant_mode, m_spec, k_split_row, wg_sgs, x_aligned4, batch_z == 1u);
     if (!k) {
         return false;
     }

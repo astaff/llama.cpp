@@ -1388,6 +1388,23 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
 
+    // per-sequence adaptive draft length state (active when params.n_max >= 3):
+    // exponentially decayed (accepted, trials) sums estimate per-token acceptance probability p
+    // without denominator-shrinkage bias when cur_n_max steps down from 3 to 2; mapped back to
+    // the equivalent n_max=3 acceptance rate (p + p^2 + p^3)/3 for hysteresis gating.
+    static constexpr float   k_adapt_decay     = 0.96f;
+    static constexpr float   k_adapt_init_acc  = 0.80f; // prior: 1.0 trial at p=0.80 => r3 ~= 0.65
+    static constexpr float   k_adapt_init_tr   = 1.00f;
+    static constexpr float   k_adapt_lo        = 0.45f; // step down >=3 -> 2 below this equivalent r3
+    static constexpr float   k_adapt_hi        = 0.52f; // step up     2 -> 3 above this equivalent r3
+    static constexpr int32_t k_adapt_min_round = 4;     // warmup rounds before allowing step-down
+
+    std::vector<float>   adapt_ema_acc;
+    std::vector<float>   adapt_ema_trials;
+    std::vector<int32_t> adapt_n_rounds;
+    std::vector<int32_t> adapt_cur_n_max;
+    std::vector<int32_t> adapt_n_draft_last;
+
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -1433,9 +1450,22 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
+
+        adapt_ema_acc     .assign(n_seq, k_adapt_init_acc);
+        adapt_ema_trials  .assign(n_seq, k_adapt_init_tr);
+        adapt_n_rounds    .assign(n_seq, 0);
+        adapt_cur_n_max   .assign(n_seq, this->params.n_max);
+        adapt_n_draft_last.assign(n_seq, 0);
     }
 
 protected:
+    void reset_adaptive(llama_seq_id seq_id) {
+        adapt_ema_acc     [seq_id] = k_adapt_init_acc;
+        adapt_ema_trials  [seq_id] = k_adapt_init_tr;
+        adapt_n_rounds    [seq_id] = 0;
+        adapt_cur_n_max   [seq_id] = params.n_max;
+        adapt_n_draft_last[seq_id] = 0;
+    }
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         if (!has_markov_context) {
             return;
@@ -1467,9 +1497,12 @@ protected:
 
 public:
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
-        // the markov context draws: reseed per request rather than per round, or two identical requests differ
-        if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
-            draw_seed[seq_id] = -1;
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            // the markov context draws: reseed per request rather than per round, or two identical requests differ
+            if (has_markov_context) {
+                draw_seed[seq_id] = -1;
+            }
+            reset_adaptive(seq_id);
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1493,6 +1526,7 @@ public:
             if (!dp.drafting) {
                 continue;
             }
+            adapt_n_draft_last[seq_id] = 0;
 
             // the Markov head reads the context state of the token before the block, no draft without it
             const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
@@ -1512,6 +1546,8 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
+            // keep the draft batch shape fixed at params.n_max so DSpark graph replay stays cached;
+            // adaptive truncation below limits only the tokens returned to the target verifier
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
@@ -1570,12 +1606,14 @@ public:
 
             // bonus-anchor drafts read the mask positions only, like DFlash
             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+            const int32_t n_draft_cur = std::clamp<int32_t>(adapt_cur_n_max[seq_id], 0, n_block_tokens - i_draft_beg);
+            const int32_t i_draft_end = i_draft_beg + n_draft_cur;
 
             if (sampled[seq_id]) {
                 // the tokens the graph drew, and the distribution q each one was drawn from
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
-                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
                     const int32_t n_cand = (int32_t) row[1];
 
@@ -1591,12 +1629,15 @@ public:
                     result.clear();
                     dp.result_q->clear();
                 }
+                adapt_n_draft_last[seq_id] = dp.n_max > 0
+                    ? std::min<int32_t>((int32_t) result.size(), dp.n_max)
+                    : (int32_t) result.size();
                 continue;
             }
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
             const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
-            for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+            for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
                 const int32_t idx = beg + i;
 
                 if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
@@ -1622,6 +1663,52 @@ public:
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
+            }
+
+            adapt_n_draft_last[seq_id] = dp.n_max > 0
+                ? std::min<int32_t>((int32_t) result.size(), dp.n_max)
+                : (int32_t) result.size();
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        const int32_t n_drafted = adapt_n_draft_last[seq_id];
+        adapt_n_draft_last[seq_id] = 0;
+
+        if (params.n_max < 3 || n_drafted <= 0) {
+            return;
+        }
+
+        const int32_t n_acc    = std::min<int32_t>(n_accepted, n_drafted);
+        const int32_t n_trials = std::min<int32_t>(n_acc + 1, n_drafted);
+
+        adapt_ema_acc   [seq_id] = k_adapt_decay * adapt_ema_acc   [seq_id] + (float) n_acc;
+        adapt_ema_trials[seq_id] = k_adapt_decay * adapt_ema_trials[seq_id] + (float) n_trials;
+        adapt_n_rounds  [seq_id]++;
+
+        const float p_hat      = adapt_ema_acc[seq_id] / adapt_ema_trials[seq_id];
+        const float accept_ema = (p_hat + p_hat * p_hat + p_hat * p_hat * p_hat) * (1.0f / 3.0f);
+
+        if (adapt_n_rounds[seq_id] >= k_adapt_min_round) {
+            int32_t & cur = adapt_cur_n_max[seq_id];
+            if (cur >= 3 && accept_ema < k_adapt_lo) {
+                const int32_t next = std::min<int32_t>(params.n_max, std::max<int32_t>(2, params.n_min));
+                if (next != cur) {
+                    SPC_DBG("dspark adaptive n_max seq=%d: %d -> %d (ema=%.3f, p_hat=%.3f, rounds=%d)\n",
+                            (int) seq_id, (int) cur, (int) next, (double) accept_ema, (double) p_hat, (int) adapt_n_rounds[seq_id]);
+                    cur = next;
+                }
+            } else if (cur == 2 && accept_ema > k_adapt_hi) {
+                const int32_t next = std::min<int32_t>(3, params.n_max);
+                if (next != cur) {
+                    SPC_DBG("dspark adaptive n_max seq=%d: %d -> %d (ema=%.3f, p_hat=%.3f, rounds=%d)\n",
+                            (int) seq_id, (int) cur, (int) next, (double) accept_ema, (double) p_hat, (int) adapt_n_rounds[seq_id]);
+                    cur = next;
+                }
             }
         }
     }
