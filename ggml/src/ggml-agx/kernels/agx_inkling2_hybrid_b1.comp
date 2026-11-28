@@ -61,16 +61,8 @@
 #define LOCAL_X 512u
 #define N_SG    16u
 #else
-#ifndef HYBRID_M_LOCAL_X
-#define HYBRID_M_LOCAL_X 256
-#endif
-#if HYBRID_M_LOCAL_X == 512
-#define LOCAL_X 512u
-#define N_SG    16u
-#else
 #define LOCAL_X 256u
 #define N_SG    8u
-#endif
 #endif
 
 layout(local_size_x = LOCAL_X, local_size_y = 1, local_size_z = 1) in;
@@ -1758,16 +1750,14 @@ void main() {
     agx_sense_barrier(pc.barrier_va, pc.n_wg, local_sense);
 
 #if HAS_LOOP == 1
-    // Phase 2a: Wave 12 1-Wave 40-Core 8-SG/Row (512T -> 12.8 SGs/core!) F32 ctrl_down[3] (M = 2..8 chunked by 4, <= 60 GPR32!)
+    // Phase 2a: 1-Wave 40-Core 4-SG/Row (256T) F32 ctrl_down[3] (M = 2..8 chunked by 4)
     {
-        const uint sg_per_row = N_SG >> 1u; // 8 for 512T, 4 for 256T
-        const uint half_wg    = (N_SG == 16u) ? (sg >> 3u) : (sg >> 2u);
-        const uint sg_sub     = sg & (sg_per_row - 1u);
-        const uint tid_sub    = sg_sub * 32u + ln;
-        const uint step_k     = sg_per_row * 32u; // 256 for 512T, 128 for 256T
-        const uint row        = half_wg * 40u + wg;
-        CohBufVec4 xb         = CohBufVec4(D_FLD(desc_va, ctrl_cat_va)[0]);
-        CohBufF32  gb         = CohBufF32(D_FLD(desc_va, ctrl_gate_va)[0]);
+        const uint half_wg = sg >> 2u;
+        const uint sg_sub  = sg & 3u;
+        const uint tid_sub = sg_sub * 32u + ln;
+        const uint row     = half_wg * 40u + wg;
+        CohBufVec4 xb      = CohBufVec4(D_FLD(desc_va, ctrl_cat_va)[0]);
+        CohBufF32  gb      = CohBufF32(D_FLD(desc_va, ctrl_gate_va)[0]);
         for (uint t0 = 0u; t0 < n_tok; t0 += 4u) {
             const uint tc = min(4u, n_tok - t0);
             const uint o0 = t0 * 1152u;
@@ -1777,7 +1767,7 @@ void main() {
             float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
             if (row < 64u) {
                 ConstBufVec4 wb = ConstBufVec4(D_FLD(desc_va, ctrl_down_w_va)[3] + uint64_t(row) * 4608ul * 4ul);
-                for (uint k0 = tid_sub; k0 < 1152u; k0 += step_k) {
+                for (uint k0 = tid_sub; k0 < 1152u; k0 += 128u) {
                     vec4 wv = wb.v[k0];
                     a0 += dot(wv, xb.v[o0 + k0]);
                     a1 += dot(wv, xb.v[o1 + k0]);
@@ -1787,27 +1777,23 @@ void main() {
             }
             float s0 = subgroupAdd(a0), s1 = subgroupAdd(a1), s2 = subgroupAdd(a2), s3 = subgroupAdd(a3);
             if (ln == 0u) {
-                const uint bo = half_wg * (4u * sg_per_row) + sg_sub;
-                sh_cur[bo + 0u * sg_per_row] = s0;
-                sh_cur[bo + 1u * sg_per_row] = s1;
-                sh_cur[bo + 2u * sg_per_row] = s2;
-                sh_cur[bo + 3u * sg_per_row] = s3;
+                const uint bo = half_wg * 16u + sg_sub;
+                sh_cur[bo +  0u] = s0;
+                sh_cur[bo +  4u] = s1;
+                sh_cur[bo +  8u] = s2;
+                sh_cur[bo + 12u] = s3;
             }
             barrier();
             if (row < 64u && sg_sub == 0u && ln < 4u && ln < tc) {
-                const uint bo = half_wg * (4u * sg_per_row) + ln * sg_per_row;
-                float sum = sh_cur[bo + 0u] + sh_cur[bo + 1u] + sh_cur[bo + 2u] + sh_cur[bo + 3u];
-                if (sg_per_row == 8u) {
-                    sum += sh_cur[bo + 4u] + sh_cur[bo + 5u] + sh_cur[bo + 6u] + sh_cur[bo + 7u];
-                }
-                gb.v[(t0 + ln) * 64u + row] = sum;
+                const uint bo = half_wg * 16u + ln * 4u;
+                gb.v[(t0 + ln) * 64u + row] = sh_cur[bo + 0u] + sh_cur[bo + 1u] + sh_cur[bo + 2u] + sh_cur[bo + 3u];
             }
             if (t0 + 4u < n_tok) barrier();
         }
     }
     agx_sense_barrier(pc.barrier_va, pc.n_wg, local_sense);
 
-    // Phase 2b: Wave 12 1-Wave 512T (36 tiles @ 16 SGs/core!) FFN ctrl_up_mix reading weights ONCE across M!
+    // Phase 2b: 256T (72 tiles) FFN ctrl_up_mix reading weights ONCE across M
     {
         const uint n_g = n_tok * 64u;
         CohBufF32  gb  = CohBufF32(D_FLD(desc_va, ctrl_gate_va)[0]);
@@ -1818,7 +1804,7 @@ void main() {
         const uint     l8      = ln & 7u;
         const uint     k0      = l8 * 4u;
         const uint     k1      = (l8 + 8u) * 4u;
-        const uint     n_tiles = 2304u / (N_SG * 4u); // 36 for 512T (1 wave!), 72 for 256T
+        const uint     n_tiles = 72u; // 2304 / 32
         const uint64_t cur_va  = D_FLD(desc_va, qkv_in_va)[0];
         const uint64_t msg_va  = D_FLD(desc_va, h_msg_va);
         const uint64_t out_va  = D_FLD(desc_va, ctrl_gain_va)[0];
@@ -1861,7 +1847,7 @@ void main() {
     agx_sense_barrier(pc.barrier_va, pc.n_wg, local_sense);
 #endif
 
-    // Phase 3: Wave 12 1-Wave 40-Core 2-SG/Row (512T -> 8 rows/WG = 320 rows/wave!) Router GEMM (<= 64 GPR32!)
+    // Phase 3: 1-Wave 40-Core 2-SG/Row (256T -> 4 rows/WG = 160 rows/wave) Router GEMM
     const uint n_exp = D_FLD(desc_va, n_expert);
     {
         const uint64_t rw_va  = D_FLD(desc_va, router_w_va);
@@ -1869,10 +1855,10 @@ void main() {
         const uint     rw_rb  = D_FLD(desc_va, router_row_B);
         CohBufVec4     xb     = CohBufVec4(D_FLD(desc_va, x_q_va));
         CohBufF32      lb     = CohBufF32(D_FLD(desc_va, router_logits_va));
-        const uint     pair   = sg >> 1u;      // 0..7 (512T) or 0..3 (256T)
+        const uint     pair   = sg >> 1u; // 0..3
         const uint     sg2    = sg & 1u;
         const uint     tid64  = sg2 * 32u + ln;
-        const uint     w_step = (N_SG >> 1u) * 40u; // 320 for 512T (1 wave for <=256!), 160 for 256T
+        const uint     w_step = 160u;
 
         for (uint base = 0u; base < n_exp; base += w_step) {
             const uint row = base + pair * 40u + wg;
@@ -2353,51 +2339,8 @@ void main() {
     }
     agx_sense_barrier(pc.barrier_va, pc.n_wg, local_sense);
 
-    // Phase 2: Wave 12 1-Wave 40-Core 3-SG/Row (512T -> 576 SGs = 14.4 SGs/core = 3x occupancy on 85 MB!) 3x ctrl_down!
+    // Phase 2: 1-Wave 40-Core 1-SG/Row (256T) 3x ctrl_down
     {
-#if HYBRID_M_LOCAL_X == 512
-        const uint slot  = (sg * 11u) >> 5u; // exact sg / 3 for sg in 0..15 (0..4 valid, 5 unused)
-        const uint sg3   = sg - slot * 3u;   // 0..2
-        const uint tid96 = sg3 * 32u + ln;   // 0..95 (1152 = 12 * 96 exact!)
-        const uint r     = slot * 40u + wg;
-        const bool valid = (slot < 5u && r < 192u);
-        const uint c     = valid ? (r >> 6u) : 0u;
-        const uint row   = r & 63u;
-        CohBufVec4 xb    = CohBufVec4(D_FLD(d1_va, ctrl_cat_va)[c]);
-        CohBufF32  gb    = CohBufF32(D_FLD(d1_va, ctrl_gate_va)[c]);
-        for (uint t0 = 0u; t0 < n_tok; t0 += 4u) {
-            const uint tc = min(4u, n_tok - t0);
-            const uint o0 = t0 * 1152u;
-            const uint o1 = (t0 + min(1u, tc - 1u)) * 1152u;
-            const uint o2 = (t0 + min(2u, tc - 1u)) * 1152u;
-            const uint o3 = (t0 + min(3u, tc - 1u)) * 1152u;
-            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-            if (valid) {
-                ConstBufVec4 wb = ConstBufVec4(D_FLD(d1_va, ctrl_down_w_va)[c] + uint64_t(row) * 4608ul * 4ul);
-                for (uint k0 = tid96; k0 < 1152u; k0 += 96u) {
-                    vec4 wv = wb.v[k0];
-                    a0 += dot(wv, xb.v[o0 + k0]);
-                    a1 += dot(wv, xb.v[o1 + k0]);
-                    a2 += dot(wv, xb.v[o2 + k0]);
-                    a3 += dot(wv, xb.v[o3 + k0]);
-                }
-            }
-            float s0 = subgroupAdd(a0), s1 = subgroupAdd(a1), s2 = subgroupAdd(a2), s3 = subgroupAdd(a3);
-            if (valid && ln == 0u) {
-                const uint bo = slot * 12u + sg3;
-                sh_cur[bo + 0u] = s0;
-                sh_cur[bo + 3u] = s1;
-                sh_cur[bo + 6u] = s2;
-                sh_cur[bo + 9u] = s3;
-            }
-            barrier();
-            if (valid && sg3 == 0u && ln < 4u && ln < tc) {
-                const uint bo = slot * 12u + ln * 3u;
-                gb.v[(t0 + ln) * 64u + row] = sh_cur[bo] + sh_cur[bo + 1u] + sh_cur[bo + 2u];
-            }
-            if (t0 + 4u < n_tok) barrier();
-        }
-#else
         const uint r = sg * 40u + wg;
         if (r < 192u) {
             const uint   c   = r >> 6u;
@@ -2428,11 +2371,10 @@ void main() {
                 }
             }
         }
-#endif
     }
     agx_sense_barrier(pc.barrier_va, pc.n_wg, local_sense);
 
-    // Phase 3: Wave 12 Flat 108-Tile (512T -> 3 waves @ 16 SGs/core!) 3x ctrl_up_mix reading weights ONCE across M!
+    // Phase 3: Flat 216-Tile (256T) 3x ctrl_up_mix reading weights ONCE across M
     {
         const uint n_tot_g  = 3u * n_tok * 64u;
         const uint stride_c = n_tok * 64u;
@@ -2447,9 +2389,9 @@ void main() {
         const uint     l8          = ln & 7u;
         const uint     k0          = l8 * 4u;
         const uint     k1          = (l8 + 8u) * 4u;
-        const uint     rows_per_wg = N_SG * 4u;             // 64 for 512T, 32 for 256T
-        const uint     tiles_per_c = 2304u / rows_per_wg;   // 36 for 512T, 72 for 256T
-        const uint     total_tiles = 3u * tiles_per_c;      // 108 for 512T, 216 for 256T
+        const uint     rows_per_wg = 32u;  // 8 SGs * 4
+        const uint     tiles_per_c = 72u;  // 2304 / 32
+        const uint     total_tiles = 216u; // 3 * 72
         const uint64_t h_msg_va    = D_FLD(d1_va, h_msg_va);
 
         for (uint t_idx = wg; t_idx < total_tiles; t_idx += 40u) {

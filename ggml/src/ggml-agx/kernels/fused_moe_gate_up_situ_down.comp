@@ -80,43 +80,21 @@
 #define MERGED_GU 0
 #endif
 
-#ifndef MOE_GEMM_SGS
-  #if GEMM_TILE_M == 8
-    #define MOE_GEMM_SGS 4
-  #else
-    #define MOE_GEMM_SGS 8
-  #endif
-#endif
-
-#ifndef MOE_UNROLL_KP
-  #if GEMM_TILE_M == 8
-    #define MOE_UNROLL_KP 1
-  #else
-    #define MOE_UNROLL_KP 0
-  #endif
-#endif
-
-#ifndef MOE_SH_PAIR_SWIZ
-  #define MOE_SH_PAIR_SWIZ 0
-#endif
-
-#ifndef MOE_DOWN_NOSCATTER
-  #define MOE_DOWN_NOSCATTER 0
+#ifndef MOE_RAW_MMID
+#define MOE_RAW_MMID 0
 #endif
 
 #ifndef MOE_K_ALIGNED
-  #define MOE_K_ALIGNED 0
+#define MOE_K_ALIGNED 0
 #endif
 
 #ifndef MOE_DOWN_BF16
-  #define MOE_DOWN_BF16 0
+#define MOE_DOWN_BF16 0
 #endif
 
-#if PASS_STAGE == 2 || PASS_STAGE == 3
-layout(local_size_x = MOE_GEMM_SGS * 32, local_size_y = 1, local_size_z = 1) in;
-#elif (PASS_STAGE == 5 || PASS_STAGE == 7) && WEIGHT_MODE == 0
+#if PASS_STAGE == 5 && WEIGHT_MODE == 0
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
-#elif (PASS_STAGE == 6 || PASS_STAGE == 8) && WEIGHT_MODE == 0
+#elif PASS_STAGE == 6 && WEIGHT_MODE == 0
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #else
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -1113,579 +1091,6 @@ void main() {
 }
 
 // ============================================================================
-// Stage 7: Wave 12 Zero-Bucket Deduped Gate+Up + SiTU for M=2..4 (M*top_k <= 32)
-//   - Warp-wide subgroupBallot deduplicates repeated experts across all M tokens
-//     in ~5 ns with ZERO bucketing kernel, ZERO meta_bo, ZERO indirect grids!
-//   - Reads W_gate & W_up ONCE from DRAM per unique expert across 1..4 tokens!
-//   - pc.header_va carries n_tokens (unused in direct stages); grid=(gu_gx, M*top_k, 1).
-//   - NVFP4 (32T): 159 hGPRs (640T = 20 ActSGs/core), 0:0 spills, 28 B SRAM.
-//   - Q8_0 (128T): 135 hGPRs (768T = 24 ActSGs/core), 0:0 spills, 28 B SRAM.
-// ============================================================================
-#elif PASS_STAGE == 7
-
-shared uint sh_xb[4];
-shared uint sh_mask_wg;
-shared int  sh_eid_wg;
-shared uint sh_mcnt_wg;
-
-#if WEIGHT_MODE == 0
-void s7_nv_gu_half(uint wga, uint wgb, uint wua, uint wub, float scg, float scu,
-                   uint col4, AgxBufVec4R x_buf4, inout float ag, inout float au) {
-    f16vec4 hx0 = f16vec4(x_buf4.v[col4 + 0u]), hx1 = f16vec4(x_buf4.v[col4 + 1u]);
-    float16_t dg = moe_dot_e2m1_u32_f16x2(wga, hx0, hx1);
-    float16_t du = moe_dot_e2m1_u32_f16x2(wua, hx0, hx1);
-    hx0 = f16vec4(x_buf4.v[col4 + 2u]); hx1 = f16vec4(x_buf4.v[col4 + 3u]);
-    dg += moe_dot_e2m1_u32_f16x2(wgb, hx0, hx1);
-    du += moe_dot_e2m1_u32_f16x2(wub, hx0, hx1);
-    ag = fma(float(dg), scg, ag);
-    au = fma(float(du), scu, au);
-}
-#elif WEIGHT_MODE == 2
-void s7_q8_gu_tok(uvec4 qvg, float dg, uvec4 qvu, float du,
-                  uint col4, AgxBufVec4R x_buf4, inout float ag, inout float au) {
-    const vec4 x0 = x_buf4.v[col4 + 0u], x1 = x_buf4.v[col4 + 1u];
-    const vec4 x2 = x_buf4.v[col4 + 2u], x3 = x_buf4.v[col4 + 3u];
-    float dpg = dot(vec4(agx_q8_u32_magic_to_f16vec4(qvg.x)), x0)
-              + dot(vec4(agx_q8_u32_magic_to_f16vec4(qvg.y)), x1)
-              + dot(vec4(agx_q8_u32_magic_to_f16vec4(qvg.z)), x2)
-              + dot(vec4(agx_q8_u32_magic_to_f16vec4(qvg.w)), x3);
-    ag = fma(dpg, dg, ag);
-    float dpu = dot(vec4(agx_q8_u32_magic_to_f16vec4(qvu.x)), x0)
-              + dot(vec4(agx_q8_u32_magic_to_f16vec4(qvu.y)), x1)
-              + dot(vec4(agx_q8_u32_magic_to_f16vec4(qvu.z)), x2)
-              + dot(vec4(agx_q8_u32_magic_to_f16vec4(qvu.w)), x3);
-    au = fma(dpu, du, au);
-}
-#endif
-
-void main() {
-    const uint lane    = gl_SubgroupInvocationID;
-    const uint sg_id   = gl_SubgroupID;
-    const uint wg_row  = gl_WorkGroupID.x;
-    const uint slot0   = gl_WorkGroupID.y;
-    const uint n_slots = uint(pc.header_va) * pc.top_k;
-    if (slot0 >= n_slots) {
-        return;
-    }
-
-    if (sg_id == 0u) {
-        const uint ids_stride = (pc.ids_row_stride != 0u) ? pc.ids_row_stride : pc.top_k;
-        int eid_l = -1;
-        if (lane < n_slots) {
-            const uint tl = lane / pc.top_k;
-            const uint kl = lane - tl * pc.top_k;
-            const int  e  = BufI32R(pc.buckets_va).d[tl * ids_stride + kl];
-            if (e >= 0 && uint(e) < pc.n_ff) {
-                eid_l = e;
-            }
-        }
-        const int raw_eid = subgroupBroadcast(eid_l, slot0);
-        uint mask = 0u;
-        uint keep = 1u;
-        if (raw_eid >= 0) {
-            mask = subgroupBallot(eid_l == raw_eid).x;
-            const uint prior = bitCount(mask & ((1u << slot0) - 1u));
-            if ((prior & 3u) != 0u) {
-                keep = 0u;
-            }
-            mask &= (~0u << slot0);
-        }
-        if (lane == 0u) {
-            sh_eid_wg  = (keep != 0u) ? raw_eid : -2;
-            sh_mask_wg = mask;
-            const uint K4 = pc.K >> 2u;
-            uint m_cnt = 1u;
-            sh_xb[0] = (slot0 / pc.top_k) * K4;
-            if (raw_eid >= 0 && keep != 0u) {
-                uint rem = mask & ~(1u << slot0);
-                if (rem != 0u) { sh_xb[1] = (uint(findLSB(rem)) / pc.top_k) * K4; rem &= rem - 1u; m_cnt = 2u; }
-                if (rem != 0u) { sh_xb[2] = (uint(findLSB(rem)) / pc.top_k) * K4; rem &= rem - 1u; m_cnt = 3u; }
-                if (rem != 0u) { sh_xb[3] = (uint(findLSB(rem)) / pc.top_k) * K4; m_cnt = 4u; }
-            }
-            sh_mcnt_wg = m_cnt;
-        }
-    }
-    barrier();
-
-    const int raw_eid = sh_eid_wg;
-    if (raw_eid == -2) {
-        return;
-    }
-    const uint m_cnt = sh_mcnt_wg;
-
-#if WEIGHT_MODE == 0
-    const uint half_g = wg_row;
-    const uint kh     = lane & 1u;
-    const uint row    = half_g * 16u + (lane >> 1);
-    if (raw_eid < 0) {
-        if (kh == 0u && row < pc.N) {
-#if INTER_F16 != 0
-            BufF16W(pc.y_va).v[slot0 * pc.N + row] = float16_t(0.0);
-#else
-            AgxBufF32RW(pc.y_va).v[slot0 * pc.N + row] = 0.0f;
-#endif
-        }
-        return;
-    }
-
-    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
-    float ag2 = 0.0f, au2 = 0.0f, ag3 = 0.0f, au3 = 0.0f;
-    if (half_g * 16u < pc.N) {
-        const bool sep_gu     = (pc.flags & MOE_FLAG_SEPARATE_GU) != 0u;
-        const uint64_t w_g_b  = pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B;
-        const uint64_t w_u_b  = (sep_gu ? pc.w_up_va : pc.w_gate_va) + uint64_t(raw_eid) * pc.w_slice_B;
-        const uint half_u     = sep_gu ? half_g : (half_g + (pc.N >> 4));
-        AgxBufNvfp4ST st_g    = AgxBufNvfp4ST(w_g_b);
-        AgxBufNvfp4ST st_u    = AgxBufNvfp4ST(w_u_b);
-        AgxBufVec4R   x_buf4  = AgxBufVec4R(pc.x_va);
-        const uint nb_k       = pc.K >> 6;
-        const uint st_g_base  = (half_g >> 1) * nb_k;
-        const uint st_u_base  = (half_u >> 1) * nb_k;
-        const uint l_g        = (half_g & 1u) * 32u + lane;
-        const uint l_u        = (half_u & 1u) * 32u + lane;
-        const uint kh_col4    = kh * 8u;
-
-        for (uint tk = 0u; tk < nb_k; ++tk) {
-            const uint16_t dg = st_g.st[st_g_base + tk].d[l_g];
-            const uvec4    qg = st_g.st[st_g_base + tk].qs[l_g];
-            const uint16_t du = st_u.st[st_u_base + tk].d[l_u];
-            const uvec4    qu = st_u.st[st_u_base + tk].qs[l_u];
-            const uint c_off  = tk * 16u + kh_col4;
-            {
-                const float sg = agx_ue4m3_to_f32(uint(dg) & 0xFFu);
-                const float su = agx_ue4m3_to_f32(uint(du) & 0xFFu);
-                s7_nv_gu_half(qg.x, qg.y, qu.x, qu.y, sg, su, sh_xb[0] + c_off, x_buf4, ag0, au0);
-                if (m_cnt > 1u) s7_nv_gu_half(qg.x, qg.y, qu.x, qu.y, sg, su, sh_xb[1] + c_off, x_buf4, ag1, au1);
-                if (m_cnt > 2u) s7_nv_gu_half(qg.x, qg.y, qu.x, qu.y, sg, su, sh_xb[2] + c_off, x_buf4, ag2, au2);
-                if (m_cnt > 3u) s7_nv_gu_half(qg.x, qg.y, qu.x, qu.y, sg, su, sh_xb[3] + c_off, x_buf4, ag3, au3);
-            }
-            {
-                const float sg = agx_ue4m3_to_f32(uint(dg) >> 8);
-                const float su = agx_ue4m3_to_f32(uint(du) >> 8);
-                s7_nv_gu_half(qg.z, qg.w, qu.z, qu.w, sg, su, sh_xb[0] + c_off + 4u, x_buf4, ag0, au0);
-                if (m_cnt > 1u) s7_nv_gu_half(qg.z, qg.w, qu.z, qu.w, sg, su, sh_xb[1] + c_off + 4u, x_buf4, ag1, au1);
-                if (m_cnt > 2u) s7_nv_gu_half(qg.z, qg.w, qu.z, qu.w, sg, su, sh_xb[2] + c_off + 4u, x_buf4, ag2, au2);
-                if (m_cnt > 3u) s7_nv_gu_half(qg.z, qg.w, qu.z, qu.w, sg, su, sh_xb[3] + c_off + 4u, x_buf4, ag3, au3);
-            }
-        }
-    }
-
-    ag0 += subgroupShuffleXor(ag0, 1u); au0 += subgroupShuffleXor(au0, 1u);
-    if (m_cnt > 1u) { ag1 += subgroupShuffleXor(ag1, 1u); au1 += subgroupShuffleXor(au1, 1u); }
-    if (m_cnt > 2u) { ag2 += subgroupShuffleXor(ag2, 1u); au2 += subgroupShuffleXor(au2, 1u); }
-    if (m_cnt > 3u) { ag3 += subgroupShuffleXor(ag3, 1u); au3 += subgroupShuffleXor(au3, 1u); }
-
-    if (kh == 0u && row < pc.N) {
-        const float s2 = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[uint(raw_eid)] : 1.0f;
-        uint rem = sh_mask_wg;
-#if INTER_F16 != 0
-        BufF16W ybuf = BufF16W(pc.y_va);
-        uint sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = float16_t(eval_moe_act(ag0 * s2, au0 * s2));
-        if (m_cnt > 1u) { sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = float16_t(eval_moe_act(ag1 * s2, au1 * s2)); }
-        if (m_cnt > 2u) { sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = float16_t(eval_moe_act(ag2 * s2, au2 * s2)); }
-        if (m_cnt > 3u) { sl = uint(findLSB(rem));                  ybuf.v[sl * pc.N + row] = float16_t(eval_moe_act(ag3 * s2, au3 * s2)); }
-#else
-        AgxBufF32RW ybuf = AgxBufF32RW(pc.y_va);
-        uint sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = eval_moe_act(ag0 * s2, au0 * s2);
-        if (m_cnt > 1u) { sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = eval_moe_act(ag1 * s2, au1 * s2); }
-        if (m_cnt > 2u) { sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = eval_moe_act(ag2 * s2, au2 * s2); }
-        if (m_cnt > 3u) { sl = uint(findLSB(rem));                  ybuf.v[sl * pc.N + row] = eval_moe_act(ag3 * s2, au3 * s2); }
-#endif
-    }
-
-#elif WEIGHT_MODE == 2
-    const uint row    = (wg_row * 4u + sg_id) * 2u + (lane >> 4);
-    const uint lane16 = lane & 15u;
-    if (raw_eid < 0) {
-        if (lane16 == 0u && row < pc.N) {
-#if INTER_F16 != 0
-            BufF16W(pc.y_va).v[slot0 * pc.N + row] = float16_t(0.0);
-#else
-            AgxBufF32RW(pc.y_va).v[slot0 * pc.N + row] = 0.0f;
-#endif
-        }
-        return;
-    }
-
-    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
-    float ag2 = 0.0f, au2 = 0.0f, ag3 = 0.0f, au3 = 0.0f;
-    if (row < pc.N) {
-        const bool sep_gu    = (pc.flags & MOE_FLAG_SEPARATE_GU) != 0u;
-        const uint64_t w_g_b = pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B;
-        const uint64_t w_u_b = (sep_gu ? pc.w_up_va : pc.w_gate_va) + uint64_t(raw_eid) * pc.w_slice_B;
-        const uint row_u     = sep_gu ? row : (pc.N + row);
-        AgxBufQ8_8Blk wg_buf = AgxBufQ8_8Blk(w_g_b);
-        AgxBufQ8_8Blk wu_buf = AgxBufQ8_8Blk(w_u_b);
-        AgxBufVec4R   x_buf4 = AgxBufVec4R(pc.x_va);
-        const uint n_chunks  = (pc.K + 255u) >> 8;
-        const uint row_g0    = row   * n_chunks;
-        const uint row_u0    = row_u * n_chunks;
-        const uint d_slot    = lane16 >> 1;
-
-        for (uint c = 0u; c < n_chunks; ++c) {
-            const uint k0 = c * 256u + lane16 * 16u;
-            if (k0 < pc.K) {
-                const uint  cg  = row_g0 + c;
-                const uint  cu  = row_u0 + c;
-                const uvec4 qvg = wg_buf.blk[cg].qs[lane16];
-                const float dg  = float(unpackFloat2x16(uint(wg_buf.blk[cg].d[d_slot])).x);
-                const uvec4 qvu = wu_buf.blk[cu].qs[lane16];
-                const float du  = float(unpackFloat2x16(uint(wu_buf.blk[cu].d[d_slot])).x);
-                const uint col4 = k0 >> 2;
-                s7_q8_gu_tok(qvg, dg, qvu, du, sh_xb[0] + col4, x_buf4, ag0, au0);
-                if (m_cnt > 1u) s7_q8_gu_tok(qvg, dg, qvu, du, sh_xb[1] + col4, x_buf4, ag1, au1);
-                if (m_cnt > 2u) s7_q8_gu_tok(qvg, dg, qvu, du, sh_xb[2] + col4, x_buf4, ag2, au2);
-                if (m_cnt > 3u) s7_q8_gu_tok(qvg, dg, qvu, du, sh_xb[3] + col4, x_buf4, ag3, au3);
-            }
-        }
-    }
-
-    ag0 += subgroupShuffleXor(ag0, 1u); au0 += subgroupShuffleXor(au0, 1u);
-    ag0 += subgroupShuffleXor(ag0, 2u); au0 += subgroupShuffleXor(au0, 2u);
-    ag0 += subgroupShuffleXor(ag0, 4u); au0 += subgroupShuffleXor(au0, 4u);
-    ag0 += subgroupShuffleXor(ag0, 8u); au0 += subgroupShuffleXor(au0, 8u);
-    if (m_cnt > 1u) {
-        ag1 += subgroupShuffleXor(ag1, 1u); au1 += subgroupShuffleXor(au1, 1u);
-        ag1 += subgroupShuffleXor(ag1, 2u); au1 += subgroupShuffleXor(au1, 2u);
-        ag1 += subgroupShuffleXor(ag1, 4u); au1 += subgroupShuffleXor(au1, 4u);
-        ag1 += subgroupShuffleXor(ag1, 8u); au1 += subgroupShuffleXor(au1, 8u);
-    }
-    if (m_cnt > 2u) {
-        ag2 += subgroupShuffleXor(ag2, 1u); au2 += subgroupShuffleXor(au2, 1u);
-        ag2 += subgroupShuffleXor(ag2, 2u); au2 += subgroupShuffleXor(au2, 2u);
-        ag2 += subgroupShuffleXor(ag2, 4u); au2 += subgroupShuffleXor(au2, 4u);
-        ag2 += subgroupShuffleXor(ag2, 8u); au2 += subgroupShuffleXor(au2, 8u);
-    }
-    if (m_cnt > 3u) {
-        ag3 += subgroupShuffleXor(ag3, 1u); au3 += subgroupShuffleXor(au3, 1u);
-        ag3 += subgroupShuffleXor(ag3, 2u); au3 += subgroupShuffleXor(au3, 2u);
-        ag3 += subgroupShuffleXor(ag3, 4u); au3 += subgroupShuffleXor(au3, 4u);
-        ag3 += subgroupShuffleXor(ag3, 8u); au3 += subgroupShuffleXor(au3, 8u);
-    }
-
-    if (lane16 == 0u && row < pc.N) {
-        const float s2 = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[uint(raw_eid)] : 1.0f;
-        uint rem = sh_mask_wg;
-#if INTER_F16 != 0
-        BufF16W ybuf = BufF16W(pc.y_va);
-        uint sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = float16_t(eval_moe_act(ag0 * s2, au0 * s2));
-        if (m_cnt > 1u) { sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = float16_t(eval_moe_act(ag1 * s2, au1 * s2)); }
-        if (m_cnt > 2u) { sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = float16_t(eval_moe_act(ag2 * s2, au2 * s2)); }
-        if (m_cnt > 3u) { sl = uint(findLSB(rem));                  ybuf.v[sl * pc.N + row] = float16_t(eval_moe_act(ag3 * s2, au3 * s2)); }
-#else
-        AgxBufF32RW ybuf = AgxBufF32RW(pc.y_va);
-        uint sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = eval_moe_act(ag0 * s2, au0 * s2);
-        if (m_cnt > 1u) { sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = eval_moe_act(ag1 * s2, au1 * s2); }
-        if (m_cnt > 2u) { sl = uint(findLSB(rem)); rem &= rem - 1u; ybuf.v[sl * pc.N + row] = eval_moe_act(ag2 * s2, au2 * s2); }
-        if (m_cnt > 3u) { sl = uint(findLSB(rem));                  ybuf.v[sl * pc.N + row] = eval_moe_act(ag3 * s2, au3 * s2); }
-#endif
-    }
-#endif
-}
-
-// ============================================================================
-// Stage 8: Wave 12 Zero-Bucket Deduped Down + Exact Sequential Weighted-Sum
-//          for M=2..4 (M*top_k <= 32, grid=(dn_gx, 1, 1), ZERO atomics!)
-//   - SG 0 compacts unique experts with multi-token experts FIRST (2-pass ballot)
-//   - All SGs dynamically claim experts via atomicAdd(sh_next_u, 1u), reading
-//     W_down ONCE from DRAM across 1..4 tokens & writing sh_exp[slot][row]
-//   - Epilogue: sg_id=0..M-1 performs exact sequential precise-float sum + res_va!
-//   - NVFP4 (256T, INTER_F16=1): 127 hGPRs (832T = 3 WGs/core = 24 ActSGs!), 0:0 spills
-//   - Q8_0  (128T, INTER_F16=1):  95 hGPRs (1024T = 8 WGs/core = 32 ActSGs!), 0:0 spills
-// ============================================================================
-#elif PASS_STAGE == 8
-
-#if WEIGHT_MODE == 0
-shared float sh_exp[32][16]; // 2,048 B: slot (tok*top_k + ksl) x 16 rows
-shared uint  sh_xb[8][4];    // 128 B: per-SG token base offsets
-#else
-shared float sh_exp[32][2];  // 256 B: slot x 2 rows
-shared uint  sh_xb[4][4];    // 64 B: per-SG token base offsets
-#endif
-shared int  sh_raw_eid[32];
-shared uint sh_uniq_eid[32];
-shared uint sh_uniq_mask[32];
-shared uint sh_n_uniq;
-shared uint sh_next_u;
-
-#if WEIGHT_MODE == 0
-  #if INTER_F16 != 0
-void s8_nv_dn_half(uint w_a, uint w_b, float sc, uint c, BufF16Vec4R x_buf4, inout float acc) {
-    float16_t d = moe_dot_e2m1_u32_f16x2(w_a, x_buf4.v[c + 0u], x_buf4.v[c + 1u])
-                + moe_dot_e2m1_u32_f16x2(w_b, x_buf4.v[c + 2u], x_buf4.v[c + 3u]);
-    acc = fma(float(d), sc, acc);
-}
-  #else
-void s8_nv_dn_half(uint w_a, uint w_b, float sc, uint c, AgxBufVec4R x_buf4, inout float acc) {
-    float16_t d = moe_dot_e2m1_u32_f16x2(w_a, f16vec4(x_buf4.v[c + 0u]), f16vec4(x_buf4.v[c + 1u]))
-                + moe_dot_e2m1_u32_f16x2(w_b, f16vec4(x_buf4.v[c + 2u]), f16vec4(x_buf4.v[c + 3u]));
-    acc = fma(float(d), sc, acc);
-}
-  #endif
-#elif WEIGHT_MODE == 2
-  #if INTER_F16 != 0
-void s8_q8_dn_tok(uvec4 qv, float d0, uint o, BufF16Vec4R x_buf4, inout float acc) {
-    float dp = dot(vec4(agx_q8_u32_magic_to_f16vec4(qv.x)), vec4(x_buf4.v[o + 0u]))
-             + dot(vec4(agx_q8_u32_magic_to_f16vec4(qv.y)), vec4(x_buf4.v[o + 1u]))
-             + dot(vec4(agx_q8_u32_magic_to_f16vec4(qv.z)), vec4(x_buf4.v[o + 2u]))
-             + dot(vec4(agx_q8_u32_magic_to_f16vec4(qv.w)), vec4(x_buf4.v[o + 3u]));
-    acc = fma(dp, d0, acc);
-}
-  #else
-void s8_q8_dn_tok(uvec4 qv, float d0, uint o, AgxBufVec4R x_buf4, inout float acc) {
-    float dp = dot(vec4(agx_q8_u32_magic_to_f16vec4(qv.x)), x_buf4.v[o + 0u])
-             + dot(vec4(agx_q8_u32_magic_to_f16vec4(qv.y)), x_buf4.v[o + 1u])
-             + dot(vec4(agx_q8_u32_magic_to_f16vec4(qv.z)), x_buf4.v[o + 2u])
-             + dot(vec4(agx_q8_u32_magic_to_f16vec4(qv.w)), x_buf4.v[o + 3u]);
-    acc = fma(dp, d0, acc);
-}
-  #endif
-#endif
-
-void main() {
-    const uint tid    = gl_LocalInvocationIndex;
-    const uint lane   = gl_SubgroupInvocationID;
-    const uint sg_id  = gl_SubgroupID;
-    const uint wg_row = gl_WorkGroupID.x;
-
-#if WEIGHT_MODE == 0
-    if (wg_row * 16u >= pc.N) {
-        return;
-    }
-    sh_exp[tid >> 4][tid & 15u] = 0.0f;
-    sh_exp[(tid + 256u) >> 4][tid & 15u] = 0.0f;
-#else
-    if (wg_row * 2u >= pc.N) {
-        return;
-    }
-    if (tid < 64u) {
-        sh_exp[tid >> 1][tid & 1u] = 0.0f;
-    }
-#endif
-
-    if (sg_id == 0u) {
-        const uint n_slots    = uint(pc.header_va) * pc.top_k;
-        const uint ids_stride = (pc.ids_row_stride != 0u) ? pc.ids_row_stride : pc.top_k;
-        int eid_l = -1;
-        if (lane < n_slots) {
-            const uint tl = lane / pc.top_k;
-            const uint kl = lane - tl * pc.top_k;
-            const int  e  = BufI32R(pc.buckets_va).d[tl * ids_stride + kl];
-            if (e >= 0 && uint(e) < pc.n_ff) {
-                eid_l = e;
-            }
-        }
-        sh_raw_eid[lane] = eid_l;
-        subgroupBarrier();
-        subgroupMemoryBarrierShared();
-
-        uint prior = 0u, my_mask = 0u, my_cnt = 0u;
-        if (eid_l >= 0) {
-            for (uint j = 0u; j < n_slots; ++j) {
-                if (sh_raw_eid[j] == eid_l) {
-                    if (j < lane) {
-                        prior++;
-                    } else if (my_cnt < 4u) {
-                        my_mask |= (1u << j);
-                        my_cnt++;
-                    }
-                }
-            }
-        }
-        const bool is_head  = (eid_l >= 0) && ((prior & 3u) == 0u);
-        const uint b_multi  = subgroupBallot(is_head && (my_cnt > 1u)).x;
-        const uint b_single = subgroupBallot(is_head && (my_cnt == 1u)).x;
-        const uint n_multi  = bitCount(b_multi);
-        if (is_head) {
-            const uint lo  = (1u << lane) - 1u;
-            const uint idx = (my_cnt > 1u)
-                ? bitCount(b_multi & lo)
-                : (n_multi + bitCount(b_single & lo));
-            sh_uniq_eid[idx]  = uint(eid_l);
-            sh_uniq_mask[idx] = my_mask;
-        }
-        if (lane == 0u) {
-            sh_n_uniq = n_multi + bitCount(b_single);
-            sh_next_u = 0u;
-        }
-    }
-    barrier();
-
-    {
-        const uint n_uniq = sh_n_uniq;
-        const uint K4     = pc.K >> 2u;
-#if INTER_F16 != 0
-        BufF16Vec4R x_buf4 = BufF16Vec4R(pc.x_va);
-#else
-        AgxBufVec4R x_buf4 = AgxBufVec4R(pc.x_va);
-#endif
-
-#if WEIGHT_MODE == 0
-        const uint nb_k    = pc.K >> 6;
-        const uint st_base = (wg_row >> 1) * nb_k;
-        const uint l_idx   = (wg_row & 1u) * 32u + lane;
-        const uint kh_col4 = (lane & 1u) * 8u;
-
-        for (;;) {
-            uint u = 0u;
-            if (lane == 0u) {
-                u = atomicAdd(sh_next_u, 1u);
-            }
-            u = subgroupBroadcastFirst(u);
-            if (u >= n_uniq) {
-                break;
-            }
-
-            if (lane == 0u) {
-                uint rem = sh_uniq_mask[u];
-                sh_xb[sg_id][0] = uint(findLSB(rem)) * K4; rem &= rem - 1u;
-                if (rem != 0u) { sh_xb[sg_id][1] = uint(findLSB(rem)) * K4; rem &= rem - 1u; }
-                if (rem != 0u) { sh_xb[sg_id][2] = uint(findLSB(rem)) * K4; rem &= rem - 1u; }
-                if (rem != 0u) { sh_xb[sg_id][3] = uint(findLSB(rem)) * K4; }
-            }
-            subgroupBarrier();
-            subgroupMemoryBarrierShared();
-
-            const uint m_cnt = bitCount(sh_uniq_mask[u]);
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            {
-                AgxBufNvfp4ST st_buf = AgxBufNvfp4ST(pc.w_gate_va + uint64_t(sh_uniq_eid[u]) * pc.w_slice_B);
-                for (uint tk = 0u; tk < nb_k; ++tk) {
-                    const uint st0    = st_base + tk;
-                    const uint16_t dp = st_buf.st[st0].d[l_idx];
-                    const uvec4    qs = st_buf.st[st0].qs[l_idx];
-                    const uint c_off  = tk * 16u + kh_col4;
-                    const float sc0   = agx_ue4m3_to_f32(uint(dp) & 0xFFu);
-                    const float sc1   = agx_ue4m3_to_f32(uint(dp) >> 8);
-                    { const uint c = sh_xb[sg_id][0] + c_off; s8_nv_dn_half(qs.x, qs.y, sc0, c, x_buf4, a0); s8_nv_dn_half(qs.z, qs.w, sc1, c + 4u, x_buf4, a0); }
-                    if (m_cnt > 1u) { const uint c = sh_xb[sg_id][1] + c_off; s8_nv_dn_half(qs.x, qs.y, sc0, c, x_buf4, a1); s8_nv_dn_half(qs.z, qs.w, sc1, c + 4u, x_buf4, a1); }
-                    if (m_cnt > 2u) { const uint c = sh_xb[sg_id][2] + c_off; s8_nv_dn_half(qs.x, qs.y, sc0, c, x_buf4, a2); s8_nv_dn_half(qs.z, qs.w, sc1, c + 4u, x_buf4, a2); }
-                    if (m_cnt > 3u) { const uint c = sh_xb[sg_id][3] + c_off; s8_nv_dn_half(qs.x, qs.y, sc0, c, x_buf4, a3); s8_nv_dn_half(qs.z, qs.w, sc1, c + 4u, x_buf4, a3); }
-                }
-            }
-            a0 += subgroupShuffleXor(a0, 1u);
-            if (m_cnt > 1u) a1 += subgroupShuffleXor(a1, 1u);
-            if (m_cnt > 2u) a2 += subgroupShuffleXor(a2, 1u);
-            if (m_cnt > 3u) a3 += subgroupShuffleXor(a3, 1u);
-
-            if ((lane & 1u) == 0u) {
-                const uint row_in_h   = lane >> 1;
-                const uint eid        = sh_uniq_eid[u];
-                const float exp_scale = (pc.situ_beta != 0.0f) ? pc.situ_beta : 1.0f;
-                const float s2        = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[eid] : 1.0f;
-                const bool has_w      = (pc.sorted_w_va != 0ul);
-                AgxBufF32R w_buf      = AgxBufF32R(pc.sorted_w_va);
-                uint rem = sh_uniq_mask[u];
-                { uint sl = uint(findLSB(rem)); rem &= rem - 1u; precise float sc = a0 * s2; precise float pr = sc * ((has_w ? w_buf.v[sl] : 1.0f) * exp_scale); sh_exp[sl][row_in_h] = pr; }
-                if (m_cnt > 1u) { uint sl = uint(findLSB(rem)); rem &= rem - 1u; precise float sc = a1 * s2; precise float pr = sc * ((has_w ? w_buf.v[sl] : 1.0f) * exp_scale); sh_exp[sl][row_in_h] = pr; }
-                if (m_cnt > 2u) { uint sl = uint(findLSB(rem)); rem &= rem - 1u; precise float sc = a2 * s2; precise float pr = sc * ((has_w ? w_buf.v[sl] : 1.0f) * exp_scale); sh_exp[sl][row_in_h] = pr; }
-                if (m_cnt > 3u) { uint sl = uint(findLSB(rem));                  precise float sc = a3 * s2; precise float pr = sc * ((has_w ? w_buf.v[sl] : 1.0f) * exp_scale); sh_exp[sl][row_in_h] = pr; }
-            }
-        }
-
-#elif WEIGHT_MODE == 2
-        const uint r_half   = lane >> 4;
-        const uint lane16   = lane & 15u;
-        const uint row      = wg_row * 2u + r_half;
-        const uint n_chunks = (pc.K + 255u) >> 8;
-        const uint row_c0   = row * n_chunks;
-        const uint d_slot   = lane16 >> 1;
-
-        for (;;) {
-            uint u = 0u;
-            if (lane == 0u) {
-                u = atomicAdd(sh_next_u, 1u);
-            }
-            u = subgroupBroadcastFirst(u);
-            if (u >= n_uniq) {
-                break;
-            }
-
-            if (lane == 0u) {
-                uint rem = sh_uniq_mask[u];
-                sh_xb[sg_id][0] = uint(findLSB(rem)) * K4; rem &= rem - 1u;
-                if (rem != 0u) { sh_xb[sg_id][1] = uint(findLSB(rem)) * K4; rem &= rem - 1u; }
-                if (rem != 0u) { sh_xb[sg_id][2] = uint(findLSB(rem)) * K4; rem &= rem - 1u; }
-                if (rem != 0u) { sh_xb[sg_id][3] = uint(findLSB(rem)) * K4; }
-            }
-            subgroupBarrier();
-            subgroupMemoryBarrierShared();
-
-            const uint m_cnt = bitCount(sh_uniq_mask[u]);
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            if (row < pc.N) {
-                AgxBufQ8_8Blk w_buf_q = AgxBufQ8_8Blk(pc.w_gate_va + uint64_t(sh_uniq_eid[u]) * pc.w_slice_B);
-                for (uint c = 0u; c < n_chunks; ++c) {
-                    const uint k0 = c * 256u + lane16 * 16u;
-                    if (k0 < pc.K) {
-                        const uint  chk = row_c0 + c;
-                        const uvec4 qv  = w_buf_q.blk[chk].qs[lane16];
-                        const float d0  = float(unpackFloat2x16(uint(w_buf_q.blk[chk].d[d_slot])).x);
-                        const uint col4 = k0 >> 2;
-                        s8_q8_dn_tok(qv, d0, sh_xb[sg_id][0] + col4, x_buf4, a0);
-                        if (m_cnt > 1u) s8_q8_dn_tok(qv, d0, sh_xb[sg_id][1] + col4, x_buf4, a1);
-                        if (m_cnt > 2u) s8_q8_dn_tok(qv, d0, sh_xb[sg_id][2] + col4, x_buf4, a2);
-                        if (m_cnt > 3u) s8_q8_dn_tok(qv, d0, sh_xb[sg_id][3] + col4, x_buf4, a3);
-                    }
-                }
-            }
-            a0 += subgroupShuffleXor(a0, 1u); a0 += subgroupShuffleXor(a0, 2u); a0 += subgroupShuffleXor(a0, 4u); a0 += subgroupShuffleXor(a0, 8u);
-            if (m_cnt > 1u) { a1 += subgroupShuffleXor(a1, 1u); a1 += subgroupShuffleXor(a1, 2u); a1 += subgroupShuffleXor(a1, 4u); a1 += subgroupShuffleXor(a1, 8u); }
-            if (m_cnt > 2u) { a2 += subgroupShuffleXor(a2, 1u); a2 += subgroupShuffleXor(a2, 2u); a2 += subgroupShuffleXor(a2, 4u); a2 += subgroupShuffleXor(a2, 8u); }
-            if (m_cnt > 3u) { a3 += subgroupShuffleXor(a3, 1u); a3 += subgroupShuffleXor(a3, 2u); a3 += subgroupShuffleXor(a3, 4u); a3 += subgroupShuffleXor(a3, 8u); }
-
-            if (lane16 == 0u) {
-                const uint eid        = sh_uniq_eid[u];
-                const float exp_scale = (pc.situ_beta != 0.0f) ? pc.situ_beta : 1.0f;
-                const float s2        = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[eid] : 1.0f;
-                const bool has_w      = (pc.sorted_w_va != 0ul);
-                AgxBufF32R w_buf      = AgxBufF32R(pc.sorted_w_va);
-                uint rem = sh_uniq_mask[u];
-                { uint sl = uint(findLSB(rem)); rem &= rem - 1u; precise float sc = a0 * s2; precise float pr = sc * ((has_w ? w_buf.v[sl] : 1.0f) * exp_scale); sh_exp[sl][r_half] = pr; }
-                if (m_cnt > 1u) { uint sl = uint(findLSB(rem)); rem &= rem - 1u; precise float sc = a1 * s2; precise float pr = sc * ((has_w ? w_buf.v[sl] : 1.0f) * exp_scale); sh_exp[sl][r_half] = pr; }
-                if (m_cnt > 2u) { uint sl = uint(findLSB(rem)); rem &= rem - 1u; precise float sc = a2 * s2; precise float pr = sc * ((has_w ? w_buf.v[sl] : 1.0f) * exp_scale); sh_exp[sl][r_half] = pr; }
-                if (m_cnt > 3u) { uint sl = uint(findLSB(rem));                  precise float sc = a3 * s2; precise float pr = sc * ((has_w ? w_buf.v[sl] : 1.0f) * exp_scale); sh_exp[sl][r_half] = pr; }
-            }
-        }
-#endif
-    }
-    barrier();
-
-    {
-        const uint n_tokens = uint(pc.header_va);
-#if WEIGHT_MODE == 0
-        const uint row_in_h = lane >> 1;
-        const uint row      = wg_row * 16u + row_in_h;
-        if (sg_id < n_tokens && (lane & 1u) == 0u && row < pc.N) {
-            const uint base_sl = sg_id * pc.top_k;
-            precise float total = sh_exp[base_sl][row_in_h];
-            for (uint k = 1u; k < pc.top_k; ++k) {
-                total = total + sh_exp[base_sl + k][row_in_h];
-            }
-            if (pc.w_up_va != 0ul) {
-                total = total + AgxBufF32R(pc.w_up_va).v[sg_id * pc.N + row];
-            }
-            AgxBufF32RW(pc.y_va).v[sg_id * pc.N + row] = total;
-        }
-#elif WEIGHT_MODE == 2
-        const uint r_half = lane >> 4;
-        const uint row    = wg_row * 2u + r_half;
-        if (sg_id < n_tokens && (lane & 15u) == 0u && row < pc.N) {
-            const uint base_sl = sg_id * pc.top_k;
-            precise float total = sh_exp[base_sl][r_half];
-            for (uint k = 1u; k < pc.top_k; ++k) {
-                total = total + sh_exp[base_sl + k][r_half];
-            }
-            if (pc.w_up_va != 0ul) {
-                total = total + AgxBufF32R(pc.w_up_va).v[sg_id * pc.N + row];
-            }
-            AgxBufF32RW(pc.y_va).v[sg_id * pc.N + row] = total;
-        }
-#endif
-    }
-}
-
-// ============================================================================
 // Stages 0 & 1: Lean Array-Free Predicated K-Coalesced Vec-Mat (M_bucket <= 4!)
 //   - NVFP4_32x16: explicit scalar a0..a3 + clamped xb0..xb3, WG-uniform m_cnt,
 //     16-elem FP16 sub-block dot -> 1 scale FMA/sub-block (<=50 GPR32, 0:0 spills!)
@@ -2516,66 +1921,36 @@ void main() {
 }
 
 // ============================================================================
-// Stages 2 & 3: Wave 9 S24-Parity Direct-Register K_PAIRS=2 8x8 MoE MMA
-//   - 256T (8 SGs/WG), 128N x {32M, 48M (K_PAIRS=2, TILE_K=128) | 64M (K_PAIRS=1, TILE_K=64)}
-//   - Single sh_x LDS read across dual-tile wa+wb -> 0.25 LDS/MMA (2x less LDS traffic!)
-//   - Branchless co-issued gate+up / row0+row1 weight loads (>=4 loads -> agx_ilp_schedule!)
-//   - Branchless NVFP4 u8/uvec2 super-tile view + unconditional rt loop + interleaved acc[0]/acc[1]!
-//   - Padded sh_x (MOE_SH_X_PAD=2) + compile-time INTER_F16 specialization!
+// Stages 2 & 3: Direct-Register 128T (4-SG) TILE_K=128 (K_PAIRS=2) 8x8 MoE MMA
+//   - GEMM_TILE_M == 32 (Prefill): pair-transposed XOR-swizzled shared uvec4 sh_x[16][32]
+//     (exact 8,192 B SRAM -> 4 WGs/core = 16 ActSGs, 0 bank conflicts, 0 loop cf drains)
+//   - GEMM_TILE_M == 8 (M=5..8): direct-register sh_x[8][34] (2,176 B -> 32 ActSGs/core)
+//   - Zero-atomic direct epilogue in Stage 3 (BF16 down_bo or F32 raw MUL_MAT_ID dst)
 // ============================================================================
 #else // PASS_STAGE == 2 || PASS_STAGE == 3
 
-#ifndef MOE_K_PAIRS
-  #if GEMM_TILE_M <= 48
-    #define MOE_K_PAIRS 2
-  #else
-    #define MOE_K_PAIRS 1
-  #endif
-#endif
-
-#ifndef MOE_SH_X_PAD
-  #define MOE_SH_X_PAD 2
-#endif
-
-#define TILE_K        (64u * uint(MOE_K_PAIRS))
-#define MOE_SH_K4     (16u * uint(MOE_K_PAIRS))
-#define MOE_K4_MASK   (MOE_SH_K4 - 1u)
-#if MOE_K_PAIRS == 2
-  #define MOE_K4_SHIFT_I 5
-  #define MOE_K4_SHIFT   5u
-#else
-  #define MOE_K4_SHIFT_I 4
-  #define MOE_K4_SHIFT   4u
-#endif
-#define MOE_LOCAL_X   (uint(MOE_GEMM_SGS) * 32u)
-#define MOE_X_STEP    (MOE_LOCAL_X >> MOE_K4_SHIFT)
-#define MOE_WG_PAIRS  (uint(MOE_GEMM_SGS) * 8u)
-#define MOE_WG_OUT    (uint(MOE_GEMM_SGS) * 16u)
+#define TILE_K        128u
+#define MOE_SH_K4     32u
+#define MOE_K4_MASK   31u
+#define MOE_K4_SHIFT  5u
+#define MOE_WG_PAIRS  32u
+#define MOE_WG_OUT    64u
 #define WG_M          uint(GEMM_TILE_M)
-#define MOE_RT        (WG_M >> 3u)              // 1 (8M), 4 (32M), 6 (48M), or 8 (64M)
-#define X_LOADS       (WG_M / MOE_X_STEP)       // 2 (8M/128T/KP2), 4 (32M/256T/KP2), 6 (48M/KP2), 4 (64M/KP1)
-#define MOE_P_ROWS_I  (GEMM_TILE_M / 2)
-#define MOE_P_STEP_I  ((MOE_GEMM_SGS * 32) >> MOE_K4_SHIFT_I)
-#define MOE_USE_PAIR_SWIZ (MOE_SH_PAIR_SWIZ != 0 && GEMM_TILE_M >= 16 && ((MOE_P_ROWS_I % MOE_P_STEP_I) == 0))
-#define MOE_P_ROWS    uint(MOE_P_ROWS_I)
-#define MOE_P_STEP    uint(MOE_P_STEP_I)
-#define MOE_P_LOADS   uint(MOE_P_ROWS_I / MOE_P_STEP_I)
+#define MOE_RT        (WG_M >> 3u) // 4 (32M) or 1 (8M)
 
-#define MOE_SRAM_MINIMAL (MOE_GEMM_SGS == 4 && ((GEMM_TILE_M == 32 && (MOE_USE_PAIR_SWIZ || MOE_SH_X_PAD == 0)) || (GEMM_TILE_M == 64 && MOE_K_PAIRS == 1 && MOE_USE_PAIR_SWIZ)))
-
-#if MOE_USE_PAIR_SWIZ
-shared uvec4   sh_x[MOE_P_ROWS][MOE_SH_K4]; // exact 8,192 B @ 32M/KP2 & 64M/KP1 -> 4 WGs/core & 0 bank conflicts!
-#else
-shared f16vec4 sh_x[WG_M][MOE_SH_K4 + MOE_SH_X_PAD];
-#endif
-#if !MOE_SRAM_MINIMAL
-shared uint    sh_row_x[WG_M];
+#if GEMM_TILE_M == 32
+  #define MOE_P_ROWS  16u
+  #define MOE_P_STEP  4u
+  #define MOE_P_LOADS 4u
+shared uvec4   sh_x[MOE_P_ROWS][MOE_SH_K4]; // exact 8,192 B -> 4 WGs/core & 0 bank conflicts!
+#else // GEMM_TILE_M == 8
+  #define MOE_X_STEP  4u
+  #define X_LOADS     2u
+shared f16vec4 sh_x[8][MOE_SH_K4 + 2];      // 2,176 B -> 32 ActSGs/core!
+shared uint    sh_row_x[8];
 shared uint    sh_eid;
   #if PASS_STAGE == 3
-shared uint    sh_y_row[WG_M];
-    #if MOE_DOWN_NOSCATTER == 0
-shared float   sh_tok_w[WG_M];
-    #endif
+shared uint    sh_y_row[8];
   #endif
 #endif
 
@@ -2584,7 +1959,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Ag
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer AgxBufMoeU32FlatR   { uint    v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer AgxBufMoeU8FlatR    { uint8_t v[]; };
 
-#if MOE_USE_PAIR_SWIZ
+#if GEMM_TILE_M == 32
 uvec4 moe_pack_x_pair_f16(f16vec4 a, f16vec4 b) {
     return uvec4(
         packFloat2x16(f16vec2(a.x, b.x)),
@@ -2603,15 +1978,6 @@ uvec4 moe_pack_x_pair_u2(uvec2 a, uvec2 b) {
 #endif
 
 #if WEIGHT_MODE == 0
-// Exact 1152B NVFP4_32x16 super-tile view for branchless coalesced u8/uvec2 loads!
-struct AgxMoeNvfp4ST_U2 {
-    uint8_t d8[128];
-    uvec2   qs2[128];
-};
-layout(buffer_reference, scalar, buffer_reference_align = 128) readonly buffer AgxBufMoeNvfp4ST_U2 {
-    AgxMoeNvfp4ST_U2 st[];
-};
-
 void moe_decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f16vec4 w1) {
     f16vec2 v04 = agx_e2m1_swar2_to_f16vec2(w32) * sc;
     f16vec2 v15 = agx_e2m1_swar2_to_f16vec2(w32 >> 4) * sc;
@@ -2696,9 +2062,9 @@ void moe_load_w16_generic(uint64_t w_base, uint row, uint row_limit, uint k0,
 #endif
 
 void main() {
-    const uint tid      = gl_LocalInvocationIndex; // 0..255
+    const uint tid      = gl_LocalInvocationIndex; // 0..127
     const uint lane     = gl_SubgroupInvocationID; // 0..31
-    const uint sg_id    = gl_SubgroupID;           // 0..7
+    const uint sg_id    = gl_SubgroupID;           // 0..3
     const uint tile_idx = gl_WorkGroupID.y;
 
     if (tile_idx >= BufBucketHdrR(pc.header_va).n_gemm_tiles) {
@@ -2707,8 +2073,8 @@ void main() {
 
     const uint m_len = min(BufBucketArrR(pc.buckets_va).b[tile_idx].count, WG_M);
 
-#if !MOE_SRAM_MINIMAL
-    // Pre-load per-row X/Y indices & weights ONCE into SRAM (scoped so ZERO epilogue regs stay live!)
+#if GEMM_TILE_M != 32
+    // M=5..8 direct-register path: preload per-row indices ONCE into SRAM (scoped for 0 live epilogue regs)
     {
         const AgxMoeBucket bkt = BufBucketArrR(pc.buckets_va).b[tile_idx];
         const uint tok_off = bkt.token_offset;
@@ -2719,18 +2085,9 @@ void main() {
             if (tid < m_len) {
                 const uint t_id = BufU32R(pc.sorted_tok_va).d[tok_off + tid];
   #if PASS_STAGE == 3
-                const uint ksl      = BufU32R(pc.sorted_kslot_va).d[tok_off + tid];
-    #if MOE_DOWN_NOSCATTER != 0
+                const uint ksl = BufU32R(pc.sorted_kslot_va).d[tok_off + tid];
                 sh_row_x[tid] = tok_off + tid;
                 sh_y_row[tid] = t_id * pc.top_k + ksl;
-    #else
-                const bool raw_mmid = (pc.flags & MOE_FLAG_RAW_MMID) != 0u;
-                const bool per_slot = (pc.flags & MOE_FLAG_RAW_MMID_PERSLOT) != 0u;
-                const bool direct_y = raw_mmid || ((pc.flags & MOE_FLAG_DOWN_NOSCATTER) != 0u);
-                sh_row_x[tid] = (!raw_mmid) ? (tok_off + tid) : (per_slot ? (t_id * pc.top_k + ksl) : t_id);
-                sh_y_row[tid] = direct_y ? (t_id * pc.top_k + ksl) : t_id;
-                sh_tok_w[tid] = direct_y ? 1.0f : AgxBufF32R(pc.sorted_w_va).v[tok_off + tid];
-    #endif
   #else
                 sh_row_x[tid] = t_id;
   #endif
@@ -2738,9 +2095,6 @@ void main() {
                 sh_row_x[tid] = 0u;
   #if PASS_STAGE == 3
                 sh_y_row[tid] = 0u;
-    #if MOE_DOWN_NOSCATTER == 0
-                sh_tok_w[tid] = 0.0f;
-    #endif
   #endif
             }
         }
@@ -2757,9 +2111,11 @@ void main() {
 
     {
         const uint K4          = pc.K >> 2u;
+#if !(PASS_STAGE == 3 && MOE_RAW_MMID != 0)
         const bool full_x_tile = (m_len == WG_M) && ((pc.K & (TILE_K - 1u)) == 0u);
+#endif
 #if (PASS_STAGE == 3 && INTER_F16 != 0) || (PASS_STAGE == 2 && MOE_X_F16 != 0)
-  #if MOE_USE_PAIR_SWIZ
+  #if GEMM_TILE_M == 32
         AgxBufMoeUvec2FlatR x_buf4_u = AgxBufMoeUvec2FlatR(pc.x_va);
   #else
         BufF16Vec4R x_buf4_h   = BufF16Vec4R(pc.x_va);
@@ -2768,12 +2124,11 @@ void main() {
         AgxBufVec4R x_buf4     = AgxBufVec4R(pc.x_va);
 #endif
 
-#if MOE_SRAM_MINIMAL
+#if GEMM_TILE_M == 32
         const AgxMoeBucket bkt_m = BufBucketArrR(pc.buckets_va).b[tile_idx];
         const uint tok_off_m     = bkt_m.token_offset;
         const uint64_t w_eoff    = uint64_t(bkt_m.expert_id) * pc.w_slice_B;
-  #if PASS_STAGE == 3 && MOE_DOWN_NOSCATTER == 0
-        const bool raw_mmid_m    = (pc.flags & MOE_FLAG_RAW_MMID) != 0u;
+  #if PASS_STAGE == 3 && MOE_RAW_MMID != 0
         const bool per_slot_m    = (pc.flags & MOE_FLAG_RAW_MMID_PERSLOT) != 0u;
   #endif
 #else
@@ -2785,11 +2140,11 @@ void main() {
         const uint64_t wu_va    = (sep_gu ? pc.w_up_va : pc.w_gate_va) + w_eoff;
 #endif
 
-#if MOE_USE_PAIR_SWIZ
-        // Wave 11 Pair-Transposed XOR-Swizzled MoE MMA:
-        //   - Hoisted lane/weight invariants, 0 bank conflicts, 0 inner-loop mov1, 0 loop cf drains!
-        //   - Preloaded rx0_k4/rx1_k4 in s2 MOE_SRAM_MINIMAL (eliminates 8x sorted_tok global loads/iter!)
-        //   - 2x 64-bit uvec2 Q8_0 scale loads @ MOE_K_PAIRS=2!
+#if GEMM_TILE_M == 32
+        // Pair-Transposed XOR-Swizzled 128T 32M MoE MMA (exact 8,192 B SRAM -> 4 WGs/core):
+        //   - Hoisted lane/weight invariants, 0 bank conflicts, 0 inner-loop mov1, 0 loop cf drains
+        //   - Preloaded rx0_k4/rx1_k4 in Stage 2 (eliminates 8x sorted_tok global loads/iter)
+        //   - 2x 64-bit uvec2 Q8_0 scale loads @ TILE_K=128
         const uint fm     = agx_cmat8_row(lane);
         const uint fn     = agx_cmat8_col0(lane);
         const uint fn2    = fn >> 1u;
@@ -2799,7 +2154,7 @@ void main() {
         const uint x_k4   = tid & MOE_K4_MASK;
         const uint x_ksw  = x_k4 ^ (x_p0 & 3u);
 
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 2 && GEMM_TILE_M <= 32
+  #if PASS_STAGE == 2
         uint rx0_k4[MOE_P_LOADS];
         uint rx1_k4[MOE_P_LOADS];
         {
@@ -2861,24 +2216,15 @@ void main() {
       #if MERGED_GU != 0
         const uint row_u = min(gl_WorkGroupID.x * MOE_WG_PAIRS + sg_id * 8u + fm + pc.n_ff, 2u * pc.n_ff - 1u);
         AgxBufMoeUvec4FlatR w_q4 = AgxBufMoeUvec4FlatR(wg_va);
-        #if MOE_K_PAIRS == 2
         AgxBufMoeUvec2FlatR w_d2 = AgxBufMoeUvec2FlatR(wg_va);
-        #else
-        AgxBufMoeU32FlatR   w_d4 = AgxBufMoeU32FlatR(wg_va);
-        #endif
       #else
         const uint row_u = min(sep_gu ? (gl_WorkGroupID.x * MOE_WG_PAIRS + sg_id * 8u + fm)
                                       : (gl_WorkGroupID.x * MOE_WG_PAIRS + sg_id * 8u + fm + pc.n_ff),
                                (sep_gu ? pc.N : 2u * pc.n_ff) - 1u);
         AgxBufMoeUvec4FlatR wg_q4 = AgxBufMoeUvec4FlatR(wg_va);
         AgxBufMoeUvec4FlatR wu_q4 = AgxBufMoeUvec4FlatR(wu_va);
-        #if MOE_K_PAIRS == 2
         AgxBufMoeUvec2FlatR wg_d2 = AgxBufMoeUvec2FlatR(wg_va);
         AgxBufMoeUvec2FlatR wu_d2 = AgxBufMoeUvec2FlatR(wu_va);
-        #else
-        AgxBufMoeU32FlatR   wg_d4 = AgxBufMoeU32FlatR(wg_va);
-        AgxBufMoeU32FlatR   wu_d4 = AgxBufMoeU32FlatR(wu_va);
-        #endif
       #endif
         const uint sb0_row = row_g * n_chunks;
         const uint sb1_row = row_u * n_chunks;
@@ -2889,58 +2235,73 @@ void main() {
         const uint sb0_row = row0 * n_chunks;
         const uint sb1_row = row1 * n_chunks;
         AgxBufMoeUvec4FlatR w_q4 = AgxBufMoeUvec4FlatR(wg_va);
-      #if MOE_K_PAIRS == 2
         AgxBufMoeUvec2FlatR w_d2 = AgxBufMoeUvec2FlatR(wg_va);
-      #else
-        AgxBufMoeU32FlatR   w_d4 = AgxBufMoeU32FlatR(wg_va);
-      #endif
-    #endif
-    #if MOE_K_PAIRS == 1
-        uint sb0_u4_inc = sb0_row * 17u;
-        uint sb1_u4_inc = sb1_row * 17u;
-        uint k_64_inc   = 0u;
     #endif
   #endif
 
         for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
             const uint kb4 = (k_base >> 2u) + x_k4;
-            // 1. Zero-drain pair-transposed XOR-swizzled X gather & store (store inside branch -> 0 cf drains!)
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 3 && MOE_DOWN_NOSCATTER == 0
-            const bool fast_x_branch = full_x_tile && !raw_mmid_m;
-  #else
-            const bool fast_x_branch = full_x_tile;
-  #endif
-            if (fast_x_branch) {
+            // 1. Zero-drain pair-transposed XOR-swizzled X gather & store
+  #if PASS_STAGE == 3 && MOE_RAW_MMID != 0
+            {
                 uvec4 tmp_p[MOE_P_LOADS];
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 3
+                const bool k_ok = (kb4 < K4);
+                [[unroll]] for (uint pi = 0u; pi < MOE_P_LOADS; ++pi) {
+                    const uint p   = x_p0 + pi * MOE_P_STEP;
+                    const uint c0  = p << 1u;
+                    const uint c1  = c0 + 1u;
+                    const bool ok0 = (c0 < m_len) && k_ok;
+                    const bool ok1 = (c1 < m_len) && k_ok;
+                    const uint rx0 = ok0
+                        ? (per_slot_m ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + c0] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[tok_off_m + c0])
+                                      : BufU32R(pc.sorted_tok_va).d[tok_off_m + c0])
+                        : 0u;
+                    const uint rx1 = ok1
+                        ? (per_slot_m ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + c1] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[tok_off_m + c1])
+                                      : BufU32R(pc.sorted_tok_va).d[tok_off_m + c1])
+                        : 0u;
+                    const uint xo0 = rx0 * K4 + kb4;
+                    const uint xo1 = rx1 * K4 + kb4;
+    #if WEIGHT_MODE == 0 || WEIGHT_MODE == 2
+                    const f16vec4 v0 = ok0 ? f16vec4(x_buf4.v[xo0]) : f16vec4(float16_t(0.0));
+                    const f16vec4 v1 = ok1 ? f16vec4(x_buf4.v[xo1]) : f16vec4(float16_t(0.0));
+    #else
+                    const f16vec4 v0 = ok0 ? f16vec4(clamp(x_buf4.v[xo0], vec4(-65504.0f), vec4(65504.0f))) : f16vec4(float16_t(0.0));
+                    const f16vec4 v1 = ok1 ? f16vec4(clamp(x_buf4.v[xo1], vec4(-65504.0f), vec4(65504.0f))) : f16vec4(float16_t(0.0));
+    #endif
+                    tmp_p[pi] = moe_pack_x_pair_f16(v0, v1);
+                }
+                if (k_base > 0u) {
+                    barrier();
+                }
+                [[unroll]] for (uint pi = 0u; pi < MOE_P_LOADS; ++pi) {
+                    sh_x[x_p0 + pi * MOE_P_STEP][x_ksw] = tmp_p[pi];
+                }
+            }
+  #else
+            if (full_x_tile) {
+                uvec4 tmp_p[MOE_P_LOADS];
+    #if PASS_STAGE == 3
                 const uint x_row0_base = (tok_off_m + (x_p0 << 1u)) * K4 + kb4;
                 const uint x_step_k4   = (MOE_P_STEP << 1u) * K4;
-  #endif
+    #endif
                 [[unroll]] for (uint pi = 0u; pi < MOE_P_LOADS; ++pi) {
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 3
+    #if PASS_STAGE == 3
                     const uint xo0 = x_row0_base + pi * x_step_k4;
                     const uint xo1 = xo0 + K4;
-  #elif MOE_SRAM_MINIMAL && GEMM_TILE_M <= 32
+    #else
                     const uint xo0 = rx0_k4[pi] + kb4;
                     const uint xo1 = rx1_k4[pi] + kb4;
-  #elif MOE_SRAM_MINIMAL
-                    const uint c0_s = (x_p0 + pi * MOE_P_STEP) << 1u;
-                    const uint xo0 = BufU32R(pc.sorted_tok_va).d[tok_off_m + c0_s]      * K4 + kb4;
-                    const uint xo1 = BufU32R(pc.sorted_tok_va).d[tok_off_m + c0_s + 1u] * K4 + kb4;
-  #else
-                    const uint c0  = (x_p0 + pi * MOE_P_STEP) << 1u;
-                    const uint xo0 = sh_row_x[c0]      * K4 + kb4;
-                    const uint xo1 = sh_row_x[c0 + 1u] * K4 + kb4;
-  #endif
-  #if (PASS_STAGE == 3 && INTER_F16 != 0) || (PASS_STAGE == 2 && MOE_X_F16 != 0)
+    #endif
+    #if (PASS_STAGE == 3 && INTER_F16 != 0) || (PASS_STAGE == 2 && MOE_X_F16 != 0)
                     tmp_p[pi] = moe_pack_x_pair_u2(x_buf4_u.v[xo0], x_buf4_u.v[xo1]);
-  #elif WEIGHT_MODE == 0 || WEIGHT_MODE == 2
+    #elif WEIGHT_MODE == 0 || WEIGHT_MODE == 2
                     tmp_p[pi] = moe_pack_x_pair_f16(f16vec4(x_buf4.v[xo0]), f16vec4(x_buf4.v[xo1]));
-  #else
+    #else
                     tmp_p[pi] = moe_pack_x_pair_f16(
                         f16vec4(clamp(x_buf4.v[xo0], vec4(-65504.0f), vec4(65504.0f))),
                         f16vec4(clamp(x_buf4.v[xo1], vec4(-65504.0f), vec4(65504.0f))));
-  #endif
+    #endif
                 }
                 if (k_base > 0u) {
                     barrier();
@@ -2952,48 +2313,31 @@ void main() {
                 uvec4 tmp_p[MOE_P_LOADS];
                 const bool k_ok = (kb4 < K4);
                 [[unroll]] for (uint pi = 0u; pi < MOE_P_LOADS; ++pi) {
-                    const uint p  = x_p0 + pi * MOE_P_STEP;
-                    const uint c0 = p << 1u;
-                    const uint c1 = c0 + 1u;
+                    const uint p   = x_p0 + pi * MOE_P_STEP;
+                    const uint c0  = p << 1u;
+                    const uint c1  = c0 + 1u;
                     const bool ok0 = (c0 < m_len) && k_ok;
                     const bool ok1 = (c1 < m_len) && k_ok;
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 3
-    #if MOE_DOWN_NOSCATTER != 0
-                    const uint rx0 = tok_off_m + c0;
-                    const uint rx1 = tok_off_m + c1;
+    #if PASS_STAGE == 3
+                    const uint xo0 = (tok_off_m + c0) * K4 + kb4;
+                    const uint xo1 = (tok_off_m + c1) * K4 + kb4;
     #else
-                    const uint rx0 = ok0 ? ((!raw_mmid_m) ? (tok_off_m + c0)
-                        : (per_slot_m ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + c0] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[tok_off_m + c0])
-                                      : BufU32R(pc.sorted_tok_va).d[tok_off_m + c0])) : 0u;
-                    const uint rx1 = ok1 ? ((!raw_mmid_m) ? (tok_off_m + c1)
-                        : (per_slot_m ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + c1] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[tok_off_m + c1])
-                                      : BufU32R(pc.sorted_tok_va).d[tok_off_m + c1])) : 0u;
-    #endif
-                    const uint xo0 = rx0 * K4 + kb4;
-                    const uint xo1 = rx1 * K4 + kb4;
-  #elif MOE_SRAM_MINIMAL && GEMM_TILE_M <= 32
                     const uint xo0 = rx0_k4[pi] + kb4;
                     const uint xo1 = rx1_k4[pi] + kb4;
-  #elif MOE_SRAM_MINIMAL
-                    const uint xo0 = ok0 ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + c0] * K4 + kb4) : 0u;
-                    const uint xo1 = ok1 ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + c1] * K4 + kb4) : 0u;
-  #else
-                    const uint xo0 = sh_row_x[c0] * K4 + kb4;
-                    const uint xo1 = sh_row_x[c1] * K4 + kb4;
-  #endif
-  #if (PASS_STAGE == 3 && INTER_F16 != 0) || (PASS_STAGE == 2 && MOE_X_F16 != 0)
+    #endif
+    #if (PASS_STAGE == 3 && INTER_F16 != 0) || (PASS_STAGE == 2 && MOE_X_F16 != 0)
                     const uvec2 v0 = ok0 ? x_buf4_u.v[xo0] : uvec2(0u);
                     const uvec2 v1 = ok1 ? x_buf4_u.v[xo1] : uvec2(0u);
                     tmp_p[pi] = moe_pack_x_pair_u2(v0, v1);
-  #elif WEIGHT_MODE == 0 || WEIGHT_MODE == 2
+    #elif WEIGHT_MODE == 0 || WEIGHT_MODE == 2
                     const f16vec4 v0 = ok0 ? f16vec4(x_buf4.v[xo0]) : f16vec4(float16_t(0.0));
                     const f16vec4 v1 = ok1 ? f16vec4(x_buf4.v[xo1]) : f16vec4(float16_t(0.0));
                     tmp_p[pi] = moe_pack_x_pair_f16(v0, v1);
-  #else
+    #else
                     const f16vec4 v0 = ok0 ? f16vec4(clamp(x_buf4.v[xo0], vec4(-65504.0f), vec4(65504.0f))) : f16vec4(float16_t(0.0));
                     const f16vec4 v1 = ok1 ? f16vec4(clamp(x_buf4.v[xo1], vec4(-65504.0f), vec4(65504.0f))) : f16vec4(float16_t(0.0));
                     tmp_p[pi] = moe_pack_x_pair_f16(v0, v1);
-  #endif
+    #endif
                 }
                 if (k_base > 0u) {
                     barrier();
@@ -3002,10 +2346,11 @@ void main() {
                     sh_x[x_p0 + pi * MOE_P_STEP][x_ksw] = tmp_p[pi];
                 }
             }
+  #endif
             barrier();
 
             // 2. Hoisted flat-32 dual-tile weight decode + zero-bank-conflict zero-mov1 MMA
-  #if WEIGHT_MODE == 2 && MOE_K_PAIRS == 2
+  #if WEIGHT_MODE == 2
             const uint k_chk    = k_base >> 8u;
             const uint sb0_u4   = (sb0_row + k_chk) * 17u;
             const uint sb1_u4   = (sb1_row + k_chk) * 17u;
@@ -3018,29 +2363,13 @@ void main() {
             const uvec2 d1_w    = w_d2.v[(sb1_u4 << 1u) + d_half];
     #endif
             const uint q_base_k = q_lane + (d_half << 3u);
-    #if MOE_UNROLL_KP == 1
-      #if PASS_STAGE == 2 && MERGED_GU == 0
-            const uvec4 qv0_0   = wg_q4.v[sb0_u4 + q_base_k];
-            const uvec4 qv1_0   = wu_q4.v[sb1_u4 + q_base_k];
-            [[unroll]] for (uint s_kp = 0u; s_kp < 2u; ++s_kp) {
-                const uvec4 qv0 = (s_kp == 0u) ? qv0_0 : wg_q4.v[sb0_u4 + q_base_k + 4u];
-                const uvec4 qv1 = (s_kp == 0u) ? qv1_0 : wu_q4.v[sb1_u4 + q_base_k + 4u];
-      #else
-            const uvec4 qv0_0   = w_q4.v[sb0_u4 + q_base_k];
-            const uvec4 qv1_0   = w_q4.v[sb1_u4 + q_base_k];
-            [[unroll]] for (uint s_kp = 0u; s_kp < 2u; ++s_kp) {
-                const uvec4 qv0 = (s_kp == 0u) ? qv0_0 : w_q4.v[sb0_u4 + q_base_k + 4u];
-                const uvec4 qv1 = (s_kp == 0u) ? qv1_0 : w_q4.v[sb1_u4 + q_base_k + 4u];
-      #endif
-    #else
             [[dont_unroll]] for (uint s_kp = 0u; s_kp < 2u; ++s_kp) {
-      #if PASS_STAGE == 2 && MERGED_GU == 0
+    #if PASS_STAGE == 2 && MERGED_GU == 0
                 const uvec4 qv0 = wg_q4.v[sb0_u4 + q_base_k + (s_kp << 2u)];
                 const uvec4 qv1 = wu_q4.v[sb1_u4 + q_base_k + (s_kp << 2u)];
-      #else
+    #else
                 const uvec4 qv0 = w_q4.v[sb0_u4 + q_base_k + (s_kp << 2u)];
                 const uvec4 qv1 = w_q4.v[sb1_u4 + q_base_k + (s_kp << 2u)];
-      #endif
     #endif
                 const f16vec2 d0p   = unpackFloat2x16((s_kp == 0u) ? d0_w.x : d0_w.y);
                 const f16vec2 d1p   = unpackFloat2x16((s_kp == 0u) ? d1_w.x : d1_w.y);
@@ -3079,13 +2408,7 @@ void main() {
                 }
             }
   #else
-    #if MOE_UNROLL_KP == 1
-            [[unroll]] for (uint s_kp = 0u; s_kp < uint(MOE_K_PAIRS); ++s_kp) {
-    #elif MOE_K_PAIRS > 1
-            [[dont_unroll]] for (uint s_kp = 0u; s_kp < uint(MOE_K_PAIRS); ++s_kp) {
-    #else
-            [[unroll]] for (uint s_kp = 0u; s_kp < 1u; ++s_kp) {
-    #endif
+            [[dont_unroll]] for (uint s_kp = 0u; s_kp < 2u; ++s_kp) {
                 f16vec4 wa0, wa1, wa2, wa3;
                 f16vec4 wb0, wb1, wb2, wb3;
     #if WEIGHT_MODE == 0
@@ -3142,39 +2465,6 @@ void main() {
                 moe_decode_e2m1_u32_f16x2_scaled(q0.y, sc0, wa2, wa3);
                 moe_decode_e2m1_u32_f16x2_scaled(q1.x, sc1, wb0, wb1);
                 moe_decode_e2m1_u32_f16x2_scaled(q1.y, sc1, wb2, wb3);
-    #elif WEIGHT_MODE == 2
-                // MOE_K_PAIRS == 1 Q8_0 (zero-imad incremental chunk addressing!)
-                const uint sb0_u4 = sb0_u4_inc;
-                const uint sb1_u4 = sb1_u4_inc;
-                const uint k_64   = k_64_inc;
-                const uint q_off  = q_lane + (k_64 << 2u);
-      #if PASS_STAGE == 2 && MERGED_GU == 0
-                const uvec4 qv0   = wg_q4.v[sb0_u4 + q_off];
-                const uint  d0w   = wg_d4.v[(sb0_u4 << 2u) + k_64];
-                const uvec4 qv1   = wu_q4.v[sb1_u4 + q_off];
-                const uint  d1w   = wu_d4.v[(sb1_u4 << 2u) + k_64];
-      #else
-                const uvec4 qv0   = w_q4.v[sb0_u4 + q_off];
-                const uint  d0w   = w_d4.v[(sb0_u4 << 2u) + k_64];
-                const uvec4 qv1   = w_q4.v[sb1_u4 + q_off];
-                const uint  d1w   = w_d4.v[(sb1_u4 << 2u) + k_64];
-      #endif
-                const uint chk_inc = (k_64 == 3u) ? 17u : 0u;
-                sb0_u4_inc += chk_inc;
-                sb1_u4_inc += chk_inc;
-                k_64_inc    = (k_64 + 1u) & 3u;
-                const f16vec2 d0p = unpackFloat2x16(d0w);
-                const f16vec2 d1p = unpackFloat2x16(d1w);
-                const float16_t d0 = (fn_hi != 0u) ? d0p.y : d0p.x;
-                const float16_t d1 = (fn_hi != 0u) ? d1p.y : d1p.x;
-                wa0 = agx_q8_u32_magic_to_f16vec4(qv0.x) * d0;
-                wa1 = agx_q8_u32_magic_to_f16vec4(qv0.y) * d0;
-                wa2 = agx_q8_u32_magic_to_f16vec4(qv0.z) * d0;
-                wa3 = agx_q8_u32_magic_to_f16vec4(qv0.w) * d0;
-                wb0 = agx_q8_u32_magic_to_f16vec4(qv1.x) * d1;
-                wb1 = agx_q8_u32_magic_to_f16vec4(qv1.y) * d1;
-                wb2 = agx_q8_u32_magic_to_f16vec4(qv1.z) * d1;
-                wb3 = agx_q8_u32_magic_to_f16vec4(qv1.w) * d1;
     #else
                 const uint k_off = k_base + (s_kp << 6u) + (fn2 << 4u);
       #if PASS_STAGE == 2
@@ -3220,21 +2510,20 @@ void main() {
             }
     #if WEIGHT_MODE == 0 && MOE_K_ALIGNED != 0
       #if PASS_STAGE == 2
-            stg_q_idx += uint(MOE_K_PAIRS) * 144u;
-            stg_d_idx += uint(MOE_K_PAIRS) * 1152u;
-            stu_q_idx += uint(MOE_K_PAIRS) * 144u;
-            stu_d_idx += uint(MOE_K_PAIRS) * 1152u;
+            stg_q_idx += 288u;
+            stg_d_idx += 2304u;
+            stu_q_idx += 288u;
+            stu_d_idx += 2304u;
       #else
-            st_q_idx  += uint(MOE_K_PAIRS) * 144u;
-            st_d_idx  += uint(MOE_K_PAIRS) * 1152u;
+            st_q_idx  += 288u;
+            st_d_idx  += 2304u;
       #endif
     #endif
   #endif
         }
-#else // !MOE_USE_PAIR_SWIZ (Wave 10 legacy & M=8 direct-reg path)
+#else // GEMM_TILE_M == 8 (M=5..8 direct-register 128T 8M MMA, 32 ActSGs/core)
         for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
             // 1. Software-pipelined coalesced X gather into regs BEFORE barrier()
-            //    Keep x_col0/x_k4 local so NIR LICM doesn't hoist sh_x byte offsets!
             f16vec4 tmp_x[X_LOADS];
             {
                 const uint x_col0 = tid >> MOE_K4_SHIFT;
@@ -3244,94 +2533,28 @@ void main() {
                 if (full_x_tile) {
                     [[unroll]] for (uint li = 0u; li < X_LOADS; ++li) {
                         const uint col = x_col0 + li * MOE_X_STEP;
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 3
-    #if MOE_DOWN_NOSCATTER != 0
-                        const uint rx  = tok_off_m + col;
-    #else
-                        const uint rx  = (!raw_mmid_m) ? (tok_off_m + col)
-                            : (per_slot_m ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + col] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[tok_off_m + col])
-                                          : BufU32R(pc.sorted_tok_va).d[tok_off_m + col]);
-    #endif
-  #elif MOE_SRAM_MINIMAL
-                        const uint rx  = BufU32R(pc.sorted_tok_va).d[tok_off_m + col];
-  #else
-                        const uint rx  = sh_row_x[col];
-  #endif
-                        tmp_x[li] = x_buf4_h.v[rx * K4 + kb4];
+                        tmp_x[li] = x_buf4_h.v[sh_row_x[col] * K4 + kb4];
                     }
                 } else {
                     [[unroll]] for (uint li = 0u; li < X_LOADS; ++li) {
                         const uint col = x_col0 + li * MOE_X_STEP;
-                        if (col < m_len && kb4 < K4) {
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 3
-    #if MOE_DOWN_NOSCATTER != 0
-                            const uint rx = tok_off_m + col;
-    #else
-                            const uint rx = (!raw_mmid_m) ? (tok_off_m + col)
-                                : (per_slot_m ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + col] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[tok_off_m + col])
-                                              : BufU32R(pc.sorted_tok_va).d[tok_off_m + col]);
-    #endif
-  #elif MOE_SRAM_MINIMAL
-                            const uint rx = BufU32R(pc.sorted_tok_va).d[tok_off_m + col];
-  #else
-                            const uint rx = sh_row_x[col];
-  #endif
-                            tmp_x[li] = x_buf4_h.v[rx * K4 + kb4];
-                        } else {
-                            tmp_x[li] = f16vec4(float16_t(0.0));
-                        }
+                        tmp_x[li] = (col < m_len && kb4 < K4)
+                            ? x_buf4_h.v[sh_row_x[col] * K4 + kb4]
+                            : f16vec4(float16_t(0.0));
                     }
                 }
 #else
                 if (full_x_tile) {
                     [[unroll]] for (uint li = 0u; li < X_LOADS; ++li) {
                         const uint col = x_col0 + li * MOE_X_STEP;
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 3
-    #if MOE_DOWN_NOSCATTER != 0
-                        const uint rx  = tok_off_m + col;
-    #else
-                        const uint rx  = (!raw_mmid_m) ? (tok_off_m + col)
-                            : (per_slot_m ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + col] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[tok_off_m + col])
-                                          : BufU32R(pc.sorted_tok_va).d[tok_off_m + col]);
-    #endif
-  #elif MOE_SRAM_MINIMAL
-                        const uint rx  = BufU32R(pc.sorted_tok_va).d[tok_off_m + col];
-  #else
-                        const uint rx  = sh_row_x[col];
-  #endif
-                        const uint xo  = rx * K4 + kb4;
-  #if WEIGHT_MODE == 0 || WEIGHT_MODE == 2
-                        tmp_x[li] = f16vec4(x_buf4.v[xo]);
-  #else
-                        tmp_x[li] = f16vec4(clamp(x_buf4.v[xo], vec4(-65504.0f), vec4(65504.0f)));
-  #endif
+                        tmp_x[li] = f16vec4(x_buf4.v[sh_row_x[col] * K4 + kb4]);
                     }
                 } else {
                     [[unroll]] for (uint li = 0u; li < X_LOADS; ++li) {
                         const uint col = x_col0 + li * MOE_X_STEP;
-                        if (col < m_len && kb4 < K4) {
-  #if MOE_SRAM_MINIMAL && PASS_STAGE == 3
-    #if MOE_DOWN_NOSCATTER != 0
-                            const uint rx = tok_off_m + col;
-    #else
-                            const uint rx = (!raw_mmid_m) ? (tok_off_m + col)
-                                : (per_slot_m ? (BufU32R(pc.sorted_tok_va).d[tok_off_m + col] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[tok_off_m + col])
-                                              : BufU32R(pc.sorted_tok_va).d[tok_off_m + col]);
-    #endif
-  #elif MOE_SRAM_MINIMAL
-                            const uint rx = BufU32R(pc.sorted_tok_va).d[tok_off_m + col];
-  #else
-                            const uint rx = sh_row_x[col];
-  #endif
-                            const uint xo = rx * K4 + kb4;
-  #if WEIGHT_MODE == 0 || WEIGHT_MODE == 2
-                            tmp_x[li] = f16vec4(x_buf4.v[xo]);
-  #else
-                            tmp_x[li] = f16vec4(clamp(x_buf4.v[xo], vec4(-65504.0f), vec4(65504.0f)));
-  #endif
-                        } else {
-                            tmp_x[li] = f16vec4(float16_t(0.0));
-                        }
+                        tmp_x[li] = (col < m_len && kb4 < K4)
+                            ? f16vec4(x_buf4.v[sh_row_x[col] * K4 + kb4])
+                            : f16vec4(float16_t(0.0));
                     }
                 }
 #endif
@@ -3349,14 +2572,8 @@ void main() {
             }
             barrier();
 
-            // 2. Flat 32-bit co-issued dual-tile weight decode + single sh_x LDS read (0.25 LDS/MMA!)
-#if MOE_UNROLL_KP == 1
-            [[unroll]] for (uint s_kp = 0u; s_kp < uint(MOE_K_PAIRS); ++s_kp) {
-#elif MOE_K_PAIRS > 1
-            [[dont_unroll]] for (uint s_kp = 0u; s_kp < uint(MOE_K_PAIRS); ++s_kp) {
-#else
-            [[unroll]] for (uint s_kp = 0u; s_kp < 1u; ++s_kp) {
-#endif
+            // 2. Flat 32-bit co-issued dual-tile weight decode + RT=1 (8M) MMA
+            [[unroll]] for (uint s_kp = 0u; s_kp < 2u; ++s_kp) {
                 const uint fm      = agx_cmat8_row(lane);
                 const uint fn      = agx_cmat8_col0(lane);
                 const uint fn2     = fn >> 1u;
@@ -3416,7 +2633,7 @@ void main() {
                 moe_decode_e2m1_u32_f16x2_scaled(q0.y, sc0, wa2, wa3);
                 moe_decode_e2m1_u32_f16x2_scaled(q1.x, sc1, wb0, wb1);
                 moe_decode_e2m1_u32_f16x2_scaled(q1.y, sc1, wb2, wb3);
-#elif WEIGHT_MODE == 2
+#else // WEIGHT_MODE == 2
                 const uint n_chunks = (pc.K + 255u) >> 8u;
                 const uint k_chk    = k_base >> 8u;
                 const uint blk      = (((k_base >> 5u) & 7u) + (s_kp << 1u)) | (fn >> 2u);
@@ -3469,61 +2686,7 @@ void main() {
                 wb1 = agx_q8_u32_magic_to_f16vec4(qv1.y) * d1;
                 wb2 = agx_q8_u32_magic_to_f16vec4(qv1.z) * d1;
                 wb3 = agx_q8_u32_magic_to_f16vec4(qv1.w) * d1;
-#else
-                const uint k_off = k_base + (s_kp << 6u) + (fn2 << 4u);
-  #if PASS_STAGE == 2
-                const uint row_g = gl_WorkGroupID.x * MOE_WG_PAIRS + sg_id * 8u + fm;
-    #if MERGED_GU != 0
-                const uint row_u = row_g + pc.n_ff;
-                moe_load_w16_generic(wg_va, row_g, pc.n_ff,      k_off, wa0, wa1, wa2, wa3);
-                moe_load_w16_generic(wg_va, row_u, 2u * pc.n_ff, k_off, wb0, wb1, wb2, wb3);
-    #else
-                const uint row_u = sep_gu ? row_g : (row_g + pc.n_ff);
-                moe_load_w16_generic(wg_va, row_g, pc.n_ff, k_off, wa0, wa1, wa2, wa3);
-                moe_load_w16_generic(wu_va, row_u, sep_gu ? pc.N : 2u * pc.n_ff, k_off, wb0, wb1, wb2, wb3);
-    #endif
-  #else
-                const uint row_0 = gl_WorkGroupID.x * MOE_WG_OUT + sg_id * 16u + fm;
-                moe_load_w16_generic(wg_va, row_0,      pc.N, k_off, wa0, wa1, wa2, wa3);
-                moe_load_w16_generic(wg_va, row_0 + 8u, pc.N, k_off, wb0, wb1, wb2, wb3);
-  #endif
 #endif
-
-                // Single sh_x LDS read across wa & wb + pair-interleaved rtp=0,2 (matmad-gap 2 -> 4)!
-#if GEMM_TILE_M >= 16
-                [[unroll]] for (uint rtp = 0u; rtp < MOE_RT; rtp += 2u) {
-                    const uint c0 = 8u * rtp + fn;
-                    const uint c1 = c0 + 8u;
-                    const f16vec4 ba0_0 = sh_x[c0 + 0u][sub_off + 0u];
-                    const f16vec4 ba1_0 = sh_x[c0 + 0u][sub_off + 1u];
-                    const f16vec4 bb0_0 = sh_x[c0 + 1u][sub_off + 0u];
-                    const f16vec4 bb1_0 = sh_x[c0 + 1u][sub_off + 1u];
-                    const f16vec4 ba0_1 = sh_x[c1 + 0u][sub_off + 0u];
-                    const f16vec4 ba1_1 = sh_x[c1 + 0u][sub_off + 1u];
-                    const f16vec4 bb0_1 = sh_x[c1 + 1u][sub_off + 0u];
-                    const f16vec4 bb1_1 = sh_x[c1 + 1u][sub_off + 1u];
-                    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
-                        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0_0, ma1_0, ma0_1, ma1_1;
-                        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0_0, mb1_0, mb0_1, mb1_1;
-                        ma0_0[0] = wa0[s]; ma0_0[1] = wa2[s];
-                        ma1_0[0] = wa1[s]; ma1_0[1] = wa3[s];
-                        ma0_1[0] = wb0[s]; ma0_1[1] = wb2[s];
-                        ma1_1[0] = wb1[s]; ma1_1[1] = wb3[s];
-                        mb0_0[0] = ba0_0[s]; mb0_0[1] = bb0_0[s];
-                        mb0_1[0] = ba0_1[s]; mb0_1[1] = bb0_1[s];
-                        mb1_0[0] = ba1_0[s]; mb1_0[1] = bb1_0[s];
-                        mb1_1[0] = ba1_1[s]; mb1_1[1] = bb1_1[s];
-                        acc[0][rtp]      = coopMatMulAdd(ma0_0, mb0_0, acc[0][rtp]);
-                        acc[1][rtp]      = coopMatMulAdd(ma0_1, mb0_0, acc[1][rtp]);
-                        acc[0][rtp + 1u] = coopMatMulAdd(ma0_0, mb0_1, acc[0][rtp + 1u]);
-                        acc[1][rtp + 1u] = coopMatMulAdd(ma0_1, mb0_1, acc[1][rtp + 1u]);
-                        acc[0][rtp]      = coopMatMulAdd(ma1_0, mb1_0, acc[0][rtp]);
-                        acc[1][rtp]      = coopMatMulAdd(ma1_1, mb1_0, acc[1][rtp]);
-                        acc[0][rtp + 1u] = coopMatMulAdd(ma1_0, mb1_1, acc[0][rtp + 1u]);
-                        acc[1][rtp + 1u] = coopMatMulAdd(ma1_1, mb1_1, acc[1][rtp + 1u]);
-                    }
-                }
-#else
                 {
                     const uint c0 = fn;
                     const f16vec4 ba0 = sh_x[c0 + 0u][sub_off + 0u];
@@ -3545,14 +2708,13 @@ void main() {
                         acc[1][0] = coopMatMulAdd(ma1_1, mb1, acc[1][0]);
                     }
                 }
-#endif
             }
         }
-#endif // MOE_USE_PAIR_SWIZ
+#endif // GEMM_TILE_M
     }
 
 #if PASS_STAGE == 2
-    // Direct In-Register SiTU Epilogue (supports FP16 SLC-pinned hidden_bo & F32!)
+    // Direct In-Register SiTU Epilogue (FP16 SLC-pinned hidden_bo or F32)
     {
         const AgxMoeBucket ep_tile = BufBucketArrR(pc.buckets_va).b[tile_idx];
         const uint ep_tok_off = ep_tile.token_offset;
@@ -3589,95 +2751,47 @@ void main() {
     }
 
 #else
-    // Direct 32-bit Indexed Epilogue Store (ZERO 64-bit y_va0/y_va1 regs, 0:0 spills at 64M!)
+    // Direct Zero-Atomic 32-bit Indexed Epilogue Store (BF16 down_bo or F32 down_bo / raw MUL_MAT_ID dst)
     {
         const AgxMoeBucket ep_tile = BufBucketArrR(pc.buckets_va).b[tile_idx];
         const uint ep_fm     = agx_cmat8_row(lane);
         const uint ep_fn     = agx_cmat8_col0(lane);
         const uint ep_sg_n0  = gl_WorkGroupID.x * MOE_WG_OUT + sg_id * 16u;
-#if MOE_DOWN_NOSCATTER != 0
         const float s2 = (pc.w_scale_va != 0ul)
             ? AgxBufF32R(pc.w_scale_va).v[ep_tile.expert_id]
             : 1.0f;
-        {
-#else
-        const bool ep_raw    = (pc.flags & MOE_FLAG_RAW_MMID) != 0u;
-        const bool ep_direct = ep_raw || ((pc.flags & MOE_FLAG_DOWN_NOSCATTER) != 0u);
-        const float s2 = (!ep_raw && pc.w_scale_va != 0ul)
-            ? AgxBufF32R(pc.w_scale_va).v[ep_tile.expert_id]
-            : 1.0f;
-
-        if (ep_direct) {
-#endif
 #if MOE_DOWN_BF16 != 0
-            BufU16W ybuf = BufU16W(pc.y_va);
+        BufU16W ybuf = BufU16W(pc.y_va);
 #else
-            AgxBufF32RW ybuf = AgxBufF32RW(pc.y_va);
+        AgxBufF32RW ybuf = AgxBufF32RW(pc.y_va);
 #endif
-            [[dont_unroll]] for (uint rt = 0u; rt < MOE_RT; ++rt) {
-                const uint gm0   = rt * 8u + ep_fn;
-                const uint gm1   = gm0 + 1u;
-                const bool m0_ok = (gm0 < m_len);
-                const bool m1_ok = (gm1 < m_len);
-                if (m0_ok || m1_ok) {
-#if MOE_SRAM_MINIMAL
-                    const uint yr0 = m0_ok ? ((BufU32R(pc.sorted_tok_va).d[ep_tile.token_offset + gm0] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[ep_tile.token_offset + gm0]) * pc.N) : 0u;
-                    const uint yr1 = m1_ok ? ((BufU32R(pc.sorted_tok_va).d[ep_tile.token_offset + gm1] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[ep_tile.token_offset + gm1]) * pc.N) : 0u;
+        [[dont_unroll]] for (uint rt = 0u; rt < MOE_RT; ++rt) {
+            const uint gm0   = rt * 8u + ep_fn;
+            const uint gm1   = gm0 + 1u;
+            const bool m0_ok = (gm0 < m_len);
+            const bool m1_ok = (gm1 < m_len);
+            if (m0_ok || m1_ok) {
+#if GEMM_TILE_M == 32
+                const uint yr0 = m0_ok ? ((BufU32R(pc.sorted_tok_va).d[ep_tile.token_offset + gm0] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[ep_tile.token_offset + gm0]) * pc.N) : 0u;
+                const uint yr1 = m1_ok ? ((BufU32R(pc.sorted_tok_va).d[ep_tile.token_offset + gm1] * pc.top_k + BufU32R(pc.sorted_kslot_va).d[ep_tile.token_offset + gm1]) * pc.N) : 0u;
 #else
-                    const uint yr0 = m0_ok ? (sh_y_row[gm0] * pc.N) : 0u;
-                    const uint yr1 = m1_ok ? (sh_y_row[gm1] * pc.N) : 0u;
+                const uint yr0 = m0_ok ? (sh_y_row[gm0] * pc.N) : 0u;
+                const uint yr1 = m1_ok ? (sh_y_row[gm1] * pc.N) : 0u;
 #endif
-                    [[unroll]] for (uint t = 0u; t < 2u; ++t) {
-                        const uint gn = ep_sg_n0 + t * 8u + ep_fm;
-                        if (gn < pc.N) {
+                [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+                    const uint gn = ep_sg_n0 + t * 8u + ep_fm;
+                    if (gn < pc.N) {
 #if MOE_DOWN_BF16 != 0
-                            if (m0_ok) ybuf.v[yr0 + gn] = agx_f32_to_bf16_rne(acc[t][rt][0] * s2);
-                            if (m1_ok) ybuf.v[yr1 + gn] = agx_f32_to_bf16_rne(acc[t][rt][1] * s2);
+                        if (m0_ok) ybuf.v[yr0 + gn] = agx_f32_to_bf16_rne(acc[t][rt][0] * s2);
+                        if (m1_ok) ybuf.v[yr1 + gn] = agx_f32_to_bf16_rne(acc[t][rt][1] * s2);
 #else
-                            if (m0_ok) ybuf.v[yr0 + gn] = acc[t][rt][0] * s2;
-                            if (m1_ok) ybuf.v[yr1 + gn] = acc[t][rt][1] * s2;
+                        if (m0_ok) ybuf.v[yr0 + gn] = acc[t][rt][0] * s2;
+                        if (m1_ok) ybuf.v[yr1 + gn] = acc[t][rt][1] * s2;
 #endif
-                        }
                     }
                 }
             }
         }
-#if MOE_DOWN_NOSCATTER == 0
-        else {
-            [[dont_unroll]] for (uint rt = 0u; rt < MOE_RT; ++rt) {
-                const uint gm0   = rt * 8u + ep_fn;
-                const uint gm1   = gm0 + 1u;
-                const bool m0_ok = (gm0 < m_len);
-                const bool m1_ok = (gm1 < m_len);
-                if (m0_ok || m1_ok) {
-#if MOE_SRAM_MINIMAL
-                    const uint  yr0 = m0_ok ? (BufU32R(pc.sorted_tok_va).d[ep_tile.token_offset + gm0] * pc.N) : 0u;
-                    const uint  yr1 = m1_ok ? (BufU32R(pc.sorted_tok_va).d[ep_tile.token_offset + gm1] * pc.N) : 0u;
-                    const float tw0 = m0_ok ? AgxBufF32R(pc.sorted_w_va).v[ep_tile.token_offset + gm0] : 0.0f;
-                    const float tw1 = m1_ok ? AgxBufF32R(pc.sorted_w_va).v[ep_tile.token_offset + gm1] : 0.0f;
-#else
-                    const uint  yr0 = m0_ok ? (sh_y_row[gm0] * pc.N) : 0u;
-                    const uint  yr1 = m1_ok ? (sh_y_row[gm1] * pc.N) : 0u;
-                    const float tw0 = m0_ok ? sh_tok_w[gm0] : 0.0f;
-                    const float tw1 = m1_ok ? sh_tok_w[gm1] : 0.0f;
-#endif
-                    for (uint t = 0u; t < 2u; ++t) {
-                        const uint gn = ep_sg_n0 + t * 8u + ep_fm;
-                        if (gn < pc.N) {
-                            if (m0_ok) {
-                                precise float scaled = acc[t][rt][0] * s2;
-                                atomicAddF32(pc.y_va, yr0 + gn, scaled * tw0);
-                            }
-                            if (m1_ok) {
-                                precise float scaled = acc[t][rt][1] * s2;
-                                atomicAddF32(pc.y_va, yr1 + gn, scaled * tw1);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-#endif
     }
 #endif
 }

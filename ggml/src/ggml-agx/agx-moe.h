@@ -40,20 +40,16 @@
 //          `simdgroup_matrix` (`GL_KHR_cooperative_matrix`) GEMM (`<= 88` GPRs, `0:0` spills).
 
 #define AGX_MOE_MAX_EXPERTS      256u
-#define AGX_MOE_DIRECT_MAX_M     1u  // M=1 direct fastpath (M>=2 deduplicates shared experts via bitonic bucket!)
-#define AGX_MOE_VECMAT_MAX_M     4u  // Lean 4-scalar BATCH_CAP=4 for M>=9 tail buckets & M<=4 (<=52 GPR32, 0:0 spills)
-#define AGX_MOE_VECMAT_DSPARK_M  8u  // Wave 5: 8-way sh_x BATCH_CAP=8 for M=5..8 DSpark (1x W load, 0 GEMM dispatches!)
-#define AGX_MOE_GEMM_MIN_M       5u  // M >= 9 prefill: M_bucket >= 5 -> 128N x 32M/64M 8x8 MMA GEMM
-#define AGX_MOE_GEMM_TILE_M_SML  8u  // Wave 10 M=5..8 direct-register 128T (4 SG) 8M MMA (32 ActSGs/core!)
-#define AGX_MOE_GEMM_TILE_M      32u
-#define AGX_MOE_GEMM_TILE_M_MID  48u
-#define AGX_MOE_GEMM_TILE_M_BIG  64u
+#define AGX_MOE_DIRECT_MAX_M     1u  // M=1 direct fastpath for raw MUL_MAT_ID
+#define AGX_MOE_VECMAT_MAX_M     4u  // Lean 4-scalar BATCH_CAP=4 for prefill tail buckets & M<=4 (<=52 GPR32, 0:0 spills)
+#define AGX_MOE_VECMAT_DSPARK_M  8u  // 8-way sh_x BATCH_CAP=8 for M=5..8 non-repacked / raw MUL_MAT_ID fallback
+#define AGX_MOE_GEMM_MIN_M       5u  // M >= 9 prefill: M_bucket >= 5 -> 64N x 32M (128T) 8x8 MMA GEMM
+#define AGX_MOE_GEMM_TILE_M_SML  8u  // M=5..8 direct-register 128T (4 SG) 8M MMA (32 ActSGs/core)
+#define AGX_MOE_GEMM_TILE_M      32u // Prefill pair-swizzled 128T (4 SG) 32M MMA (exact 8,192 B SRAM -> 4 WGs/core)
 #define AGX_MOE_VECMAT_WG_PAIRS  32u // 32 (gate,up) pairs/WG for gate_up vec-mat (Q8_0_8BLK uses 4 pairs/WG)
 #define AGX_MOE_VECMAT_WG_OUT    64u // 64 output rows/WG for down vec-mat (Q8_0_8BLK uses 8 rows/WG)
-#define AGX_MOE_GEMM_WG_PAIRS    64u // 64 (gate,up) pairs/WG (= 128N, 256T) for gate_up 8x8 MMA GEMM
-#define AGX_MOE_GEMM_WG_OUT      128u // 128 output rows/WG (= 128N, 256T) for down 8x8 MMA GEMM
-#define AGX_MOE_GEMM_WG_PAIRS_M8 32u // 32 (gate,up) pairs/WG (= 64N, 128T) for M=5..8 gate_up 8M MMA
-#define AGX_MOE_GEMM_WG_OUT_M8   64u // 64 output rows/WG (= 64N, 128T) for M=5..8 down 8M MMA
+#define AGX_MOE_GEMM_WG_PAIRS    32u // 32 (gate,up) pairs/WG (= 64N, 128T) for gate_up 8x8 MMA GEMM (32M & 8M)
+#define AGX_MOE_GEMM_WG_OUT      64u // 64 output rows/WG (= 64N, 128T) for down 8x8 MMA GEMM (32M & 8M)
 
 enum agx_moe_act_op : uint32_t {
     AGX_MOE_ACT_SITU  = 0, // Inkling 2: beta*tanh(g/beta)*sigmoid(g) * (lb>0 ? lb*tanh(u/lb) : u)
@@ -155,12 +151,11 @@ bool agx_moe_dispatch(agx_moe_runner *           runner,
                       const agx_moe_stage_args & args,
                       agx_barrier_mode           post_barrier = AGX_BARRIER_STRONG_USC);
 
-// Wave 4 (Theorem W4.3): Fused 2-Stage MoE (`gate_up + SiTU -> SLC moe_inter -> down + wsum [+ res_va]`)
-//   - M == 1: strictly 2 dispatches + 1 STRONG_USC barrier (PASS_STAGE=5 -> PASS_STAGE=6),
-//             zero bucketing, zero zero-fill, zero atomics, exact 0-ULP sequential FP32 wsum!
-//   - M >= 2: deduplicated bitonic/histogram bucketing + lean BATCH_CAP=4/8 vecmat + gemm32/64 (count >= 5,
-//             with SLC-pinned FP16 hidden_bo and zero-atomic sequential down_reduce on prefill),
-//             using args.moe_inter_va (or internal hidden_bo) and optional args.res_va.
+// Fused 2-Stage MoE (`gate_up + SiTU -> SLC moe_inter -> down + wsum [+ res_va]`):
+//   - M = 1..4: strictly 2 dispatches + 1 STRONG_USC barrier (PASS_STAGE=5 -> PASS_STAGE=6),
+//               zero bucketing, zero zero-fill, zero atomics, exact 0-ULP sequential FP32 wsum.
+//   - M = 5..8: bitonic bucketing + direct-register 128T 8M MMA (s2_m8/s3_m8) + BF16 down_reduce.
+//   - M >= 9:   histogram bucketing + BATCH_CAP=4 tail vecmat + 128T 32M MMA (s2/s3) + BF16 down_reduce.
 bool agx_moe_dispatch_fused_situ_down(agx_moe_runner *           runner,
                                       agx_cdm_stream *           stream,
                                       const agx_moe_stage_args & args,

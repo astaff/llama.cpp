@@ -4,10 +4,9 @@
 // Wave 7 Pillar 3: agx_inkling2_dspark_mtp.comp
 // Fused DSpark Draft Body + High-BW 40-Core Markov Head (< 2.4 ms!)
 // ============================================================================
-// Compiled with -DDSPARK_FUSED_MODE=0..14:
-//   0: JOINT_PACK          (w1[prev] + concat4 -> joint_in_va)
-//   1: W2_SOFTCAP_TOPK     (160-WG 16B uvec4 2-row/SG w2 @ markov * scale + bias
-//                           + base_i[base_stride] + softcap + adaptive Top-64!)
+// Compiled with -DDSPARK_FUSED_MODE=1..14:
+//   1: W2_SOFTCAP_TOPK     (40-WG 16B uvec4 BF16/F16/Q8/F32 w2 @ markov * scale + bias
+//                           + base_i[base_stride] + softcap + adaptive Top-64 / slot-0 top-k)
 //   2: TOPK_MERGE_DRAW     (1-WG adaptive Top-64 merge + softmax CDF draw
 //                           + h_nextn pack + optional inline next-step JOINT_PACK!)
 //   3: JOINT_GRU           (fallback: joint_out + joint_b -> GRU state + markov)
@@ -73,7 +72,7 @@ bool comes_before_desc(float va, int ia, float vb, int ib) {
     return (va > vb) || (va == vb && ia < ib);
 }
 
-#if DSPARK_FUSED_MODE == 0 || DSPARK_FUSED_MODE == 2 || DSPARK_FUSED_MODE == 5 || DSPARK_FUSED_MODE == 7 || DSPARK_FUSED_MODE == 9 || DSPARK_FUSED_MODE == 10 || DSPARK_FUSED_MODE == 14
+#if DSPARK_FUSED_MODE == 2 || DSPARK_FUSED_MODE == 5 || DSPARK_FUSED_MODE == 7 || DSPARK_FUSED_MODE == 9 || DSPARK_FUSED_MODE == 10 || DSPARK_FUSED_MODE == 14
 float load_w_scalar(uint64_t row_va, uint wtype, uint k) {
     if (wtype == WTYPE_F32)  return ConstBufF32(row_va).v[k];
     if (wtype == WTYPE_BF16) return uintBitsToFloat(uint(ConstBufU16(row_va).v[k]) << 16u);
@@ -89,70 +88,7 @@ float load_w_scalar(uint64_t row_va, uint wtype, uint k) {
 }
 #endif
 
-#if DSPARK_FUSED_MODE == 0
-// ============================================================================
-// Mode 0: Fused w1[prev] + concat4 -> joint_in_va
-// Grid: (n_blocks, 1, 1), Local: (256, 1, 1)
-// ============================================================================
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-#define DSPARK_F_HAS_FRNN    (1u << 0)
-#define DSPARK_F_ZERO_STATE  (1u << 1)
-
-layout(push_constant) uniform PushArgs {
-    uint64_t prev_tok_va;
-    uint64_t w1_va;
-    uint64_t hidden_va;
-    uint64_t f_rnn_va;
-    uint64_t state_va;
-    uint64_t joint_in_va;
-    uint     n_embd;
-    uint     rank;
-    uint     n_blocks;
-    uint     block_drafts;
-    uint     draft_pos;
-    uint     w1_wtype;
-    uint     w1_row_bytes;
-    uint     flags;
-} pc;
-
-void main() {
-    const uint blk = gl_WorkGroupID.x;
-    if (blk >= pc.n_blocks) return;
-    const uint tid = gl_LocalInvocationID.x;
-    const uint R   = pc.rank;
-    const uint D   = pc.n_embd;
-    const bool has_frnn   = (pc.flags & DSPARK_F_HAS_FRNN) != 0u && pc.f_rnn_va != 0ul;
-    const bool zero_state = (pc.flags & DSPARK_F_ZERO_STATE) != 0u;
-    const uint n_joint    = 2u * R + (has_frnn ? 2u * D : D);
-
-    const int prev_tok = ConstBufI32(pc.prev_tok_va).v[blk];
-    const uint64_t w1_row_va = pc.w1_va + uint64_t(max(prev_tok, 0)) * uint64_t(pc.w1_row_bytes);
-    const uint64_t st_va     = pc.state_va + uint64_t(blk) * uint64_t(R) * 4ul;
-    const uint64_t hid_va    = pc.hidden_va + uint64_t(blk * pc.block_drafts + pc.draft_pos) * uint64_t(D) * 4ul;
-    const uint64_t frnn_va   = pc.f_rnn_va + uint64_t(blk * pc.block_drafts) * uint64_t(D) * 4ul;
-    const uint64_t dst_va    = pc.joint_in_va + uint64_t(blk * n_joint) * 4ul;
-
-    for (uint r = tid; r < R; r += 256u) {
-        BufF32(dst_va).v[r]     = zero_state ? 0.0 : ConstBufF32(st_va).v[r];
-        BufF32(dst_va).v[R + r] = load_w_scalar(w1_row_va, pc.w1_wtype, r);
-    }
-    const uint D4 = D >> 2u;
-    BufVec4      dh = BufVec4(dst_va + uint64_t(2u * R) * 4ul);
-    ConstBufVec4 hb = ConstBufVec4(hid_va);
-    for (uint i4 = tid; i4 < D4; i4 += 256u) {
-        dh.v[i4] = hb.v[i4];
-    }
-    if (has_frnn) {
-        BufVec4      df = BufVec4(dst_va + uint64_t(2u * R + D) * 4ul);
-        ConstBufVec4 fb = ConstBufVec4(frnn_va);
-        for (uint i4 = tid; i4 < D4; i4 += 256u) {
-            df.v[i4] = fb.v[i4];
-        }
-    }
-}
-
-#elif DSPARK_FUSED_MODE == 3
+#if DSPARK_FUSED_MODE == 3
 // ============================================================================
 // Mode 3: Fallback Fused joint_b add + GRU state update + markov = tanh(chunk2)
 // Grid: (n_blocks, 1, 1), Local: (256, 1, 1)
@@ -534,64 +470,6 @@ void main() {
         for (uint v = beg + tid; v < end; v += 512u) {
             ob.v[out_off + v] = bb.v[base_off + v];
         }
-    } else if (pc.w2_wtype == WTYPE_Q4_32 && R == 256u) {
-        // Wave 8 SLC-Resident 28.81 MB Q4_32 (144B/row: 16B FP16 scales + 128B nibbles) @ 1.64 TB/s!
-        // Zero-denormal 0-ULP IEEE-754 magic decode ((nib | 0x64006400u) - 1032.0hf) + 2x f16vec2 FMA!
-        uint64_t mk_va = pc.markov_va + uint64_t(blk) * 256ul * 4ul;
-        if (tid < 64u) {
-            s_mk4[tid] = ConstBufVec4(mk_va).v[tid];
-        }
-        barrier();
-
-        const uint row_in8  = sg * 4u + (ln >> 3u); // 0..63 (64 rows/WG iter!)
-        const uint l8       = ln & 7u;              // 0..7 (32 weights/lane)
-        const uint k4       = l8 * 8u;
-        const bool has_bias = (pc.flags & DSPARK_F_HAS_W2_BIAS) != 0u && pc.w2_bias_va != 0ul;
-        const bool do_cap   = (pc.softcap > 0.0);
-
-        const f16vec2 kBias = f16vec2(float16_t(1032.0));
-        float b0 = neg_inf;
-        ConstBufF32 bb = ConstBufF32(pc.base_va);
-        BufF32      ob = BufF32(pc.out_logits_va);
-        for (uint v = beg + row_in8; v < end; v += 64u) {
-            const uint64_t rva = pc.w2_va + uint64_t(v) * 144ul;
-            const float    d   = float(ConstBufF16(rva).v[l8]);
-            const uvec4    qp  = ConstBufUvec4(rva + 16ul).v[l8];
-            f16vec2 dp2 = f16vec2(float16_t(0.0));
-            [[unroll]] for (uint w_i = 0u; w_i < 4u; ++w_i) {
-                const uint pw   = (w_i == 0u) ? qp.x : ((w_i == 1u) ? qp.y : ((w_i == 2u) ? qp.z : qp.w));
-                const vec4 m_lo = s_mk4[k4 + w_i * 2u + 0u];
-                const vec4 m_hi = s_mk4[k4 + w_i * 2u + 1u];
-                dp2 = fma(unpackFloat2x16(( pw         & 0x000F000Fu) | 0x64006400u) - kBias, f16vec2(float16_t(m_lo.x), float16_t(m_hi.x)), dp2);
-                dp2 = fma(unpackFloat2x16(((pw >>  4u) & 0x000F000Fu) | 0x64006400u) - kBias, f16vec2(float16_t(m_lo.y), float16_t(m_hi.y)), dp2);
-                dp2 = fma(unpackFloat2x16(((pw >>  8u) & 0x000F000Fu) | 0x64006400u) - kBias, f16vec2(float16_t(m_lo.z), float16_t(m_hi.z)), dp2);
-                dp2 = fma(unpackFloat2x16(((pw >> 12u) & 0x000F000Fu) | 0x64006400u) - kBias, f16vec2(float16_t(m_lo.w), float16_t(m_hi.w)), dp2);
-            }
-            float acc = float(dp2.x + dp2.y) * d;
-            acc += subgroupShuffleXor(acc, 1u);
-            acc += subgroupShuffleXor(acc, 2u);
-            acc += subgroupShuffleXor(acc, 4u);
-            if (l8 == 0u) {
-                float bias = acc * pc.w2_scale;
-                if (has_bias) bias += ConstBufF32(pc.w2_bias_va).v[v];
-                float logit = bb.v[base_off + v] + bias;
-                if (do_cap) logit = pc.softcap * tanh(logit * pc.inv_softcap);
-                ob.v[out_off + v] = logit;
-                b0 = max(b0, logit);
-            }
-        }
-        float sg_min = subgroupMin((l8 == 0u) ? b0 : pos_inf);
-        if (ln == 0u) s_t2[sg] = sg_min;
-        if (tid == 0u) s_cnt = 0u;
-        memoryBarrierBuffer();
-        barrier();
-        float t_lo = min(min(min(s_t2[0], s_t2[1]), min(s_t2[2], s_t2[3])),
-                         min(min(s_t2[4], s_t2[5]), min(s_t2[6], s_t2[7])));
-        float t_hi = min(min(min(s_t2[8], s_t2[9]), min(s_t2[10], s_t2[11])),
-                         min(min(s_t2[12], s_t2[13]), min(s_t2[14], s_t2[15])));
-        fast_thresh = min(t_lo, t_hi);
-        if (end - beg <= 64u) fast_thresh = neg_inf;
-        have_fast_thresh = true;
     } else if (pc.w2_wtype == WTYPE_BF16 && R == 256u) {
         // Ultra-fast 8-lane/row (64 rows/WG iter at 512T!) paired 2x uvec4 BF16 (<= 52 GPR32!) + Top-1 Pigeonhole!
         uint64_t mk_va = pc.markov_va + uint64_t(blk) * 256ul * 4ul;
@@ -1545,21 +1423,15 @@ void main() {
 
 #elif DSPARK_FUSED_MODE == 8
 // ============================================================================
-// Mode 8: Fused Q8_0_8BLK M=1..8 FFN Gate + Up + GLU (0 gu_out traffic!)
-//   - X_IS_F16 == 1 (Wave 12 default!): Zero-SRAM, zero-barrier 128T (32 SGs/core!)
-//     Direct-L1 FP16 X via 16B uvec4 loads! Grid: ((N + 7) / 8, 1, 1), Local: (128, 1, 1)
-//   - X_IS_F16 == 0 (Legacy fallback): 256T SRAM-buffered F32->F16 X.
-//     Grid: ((N + 15) / 16, 1, 1), Local: (256, 1, 1)
+// Mode 8: Wave 12 Zero-SRAM, Zero-Barrier 128T (32 SGs/core!) Direct-L1 FP16
+//         Fused Q8_0_8BLK M=1..8 FFN Gate + Up + GLU (0 gu_out traffic!)
+//   - Grid: ((N + 7) / 8, 1, 1), Local: (128, 1, 1)
 //   - Optional y_f16_va mirror feeds direct-L1 FP16 ffn_down Q8 GEMV!
 // ============================================================================
 #ifndef BATCH_CAP
 #define BATCH_CAP 4
 #endif
-#ifndef X_IS_F16
-#define X_IS_F16 0
-#endif
 
-#if X_IS_F16 == 1
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PushArgs {
@@ -1705,188 +1577,6 @@ void main() {
         }
     }
 }
-
-#else // X_IS_F16 == 0 (Legacy SRAM-buffered fallback)
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(push_constant) uniform PushArgs {
-    uint64_t wg_va;
-    uint64_t wu_va;
-    uint64_t x_va;
-    uint64_t y_va;
-    uint     M;
-    uint     N;
-    uint     K;
-    uint     glu_op;
-    float    glu_alpha;
-    float    glu_limit;
-    uint64_t y_f16_va;
-} pc;
-
-shared f16vec4 sh_x[2][BATCH_CAP][64]; // 4 KB (M<=4) or 8 KB (M<=8), XOR-swizzled 0 bank conflicts
-
-void load_sh_x(ConstBufVec4 xb, uint tid, uint buf, uint c, uint k4_lim) {
-    const uint m0   = tid >> 6u;
-    const uint idx  = tid & 63u;
-    const uint l    = idx >> 2u;
-    const uint j    = idx & 3u;
-    const uint swiz = (j << 4u) | (l ^ (j << 2u));
-    const uint col4 = c * 64u + idx;
-    sh_x[buf][m0][swiz] = (m0 < pc.M && col4 < k4_lim)
-        ? f16vec4(xb.v[m0 * k4_lim + col4])
-        : f16vec4(float16_t(0.0));
-#if BATCH_CAP > 4
-    const uint m1 = m0 + 4u;
-    sh_x[buf][m1][swiz] = (m1 < pc.M && col4 < k4_lim)
-        ? f16vec4(xb.v[m1 * k4_lim + col4])
-        : f16vec4(float16_t(0.0));
-#endif
-}
-
-void main() {
-    const uint tid      = gl_LocalInvocationID.x;
-    const uint sg       = tid >> 5u;
-    const uint ln       = tid & 31u;
-    const uint lane16   = ln & 15u;
-    const uint d_slot   = lane16 >> 1u;
-    const uint row      = (gl_WorkGroupID.x * 8u + sg) * 2u + (ln >> 4u);
-    const bool r_valid  = (row < pc.N);
-    const uint n_chunks = (pc.K + 255u) >> 8u;
-    const uint k4_lim   = pc.K >> 2u;
-    const uint rchk0    = row * n_chunks;
-
-    AgxBufQ8_8Blk wg_buf = AgxBufQ8_8Blk(pc.wg_va);
-    AgxBufQ8_8Blk wu_buf = AgxBufQ8_8Blk(pc.wu_va);
-    ConstBufVec4  x_buf4 = ConstBufVec4(pc.x_va);
-
-    const uint s0 =  0u | (lane16 ^ 0u);
-    const uint s1 = 16u | (lane16 ^ 4u);
-    const uint s2 = 32u | (lane16 ^ 8u);
-    const uint s3 = 48u | (lane16 ^ 12u);
-
-    float acc_g[BATCH_CAP];
-    float acc_u[BATCH_CAP];
-    [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
-        acc_g[m] = 0.0;
-        acc_u[m] = 0.0;
-    }
-
-    uvec4 qv = uvec4(0u);
-    float dv = 0.0;
-    if (n_chunks > 0u) {
-        load_sh_x(x_buf4, tid, 0u, 0u, k4_lim);
-        if (r_valid) {
-            qv = wg_buf.blk[rchk0].qs[lane16];
-            dv = float(unpackFloat2x16(uint(wg_buf.blk[rchk0].d[d_slot])).x) * 128.0;
-        }
-    }
-    barrier();
-
-    uint buf = 0u;
-    for (uint c = 0u; c < n_chunks; ++c) {
-        // 1. Decode Gate chunk c while prefetching Up chunk c!
-        const f16vec4 gw0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
-        const f16vec4 gw1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
-        const f16vec4 gw2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
-        const f16vec4 gw3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
-        const float   dg  = dv;
-        if (r_valid) {
-            qv = wu_buf.blk[rchk0 + c].qs[lane16];
-            dv = float(unpackFloat2x16(uint(wu_buf.blk[rchk0 + c].d[d_slot])).x) * 128.0;
-        }
-        const uint k0 = c * 256u + lane16 * 16u;
-        if (r_valid && k0 < pc.K) {
-            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
-                const f16vec4 x0 = sh_x[buf][m][s0];
-                const f16vec4 x1 = sh_x[buf][m][s1];
-                const f16vec4 x2 = sh_x[buf][m][s2];
-                const f16vec4 x3 = sh_x[buf][m][s3];
-                f16vec2 dp2 = gw0.xy * x0.xy;
-                dp2 = fma(gw0.zw, x0.zw, dp2);
-                dp2 = fma(gw1.xy, x1.xy, dp2);
-                dp2 = fma(gw1.zw, x1.zw, dp2);
-                dp2 = fma(gw2.xy, x2.xy, dp2);
-                dp2 = fma(gw2.zw, x2.zw, dp2);
-                dp2 = fma(gw3.xy, x3.xy, dp2);
-                dp2 = fma(gw3.zw, x3.zw, dp2);
-                acc_g[m] = fma(float(dp2.x + dp2.y), dg, acc_g[m]);
-            }
-        }
-
-        // 2. Decode Up chunk c while prefetching sh_x[buf^1] + Gate chunk c+1!
-        const f16vec4 uw0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
-        const f16vec4 uw1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
-        const f16vec4 uw2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
-        const f16vec4 uw3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
-        const float   du  = dv;
-        const bool has_next = (c + 1u < n_chunks);
-        if (has_next) {
-            load_sh_x(x_buf4, tid, buf ^ 1u, c + 1u, k4_lim);
-            if (r_valid) {
-                qv = wg_buf.blk[rchk0 + c + 1u].qs[lane16];
-                dv = float(unpackFloat2x16(uint(wg_buf.blk[rchk0 + c + 1u].d[d_slot])).x) * 128.0;
-            }
-        }
-        if (r_valid && k0 < pc.K) {
-            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
-                const f16vec4 x0 = sh_x[buf][m][s0];
-                const f16vec4 x1 = sh_x[buf][m][s1];
-                const f16vec4 x2 = sh_x[buf][m][s2];
-                const f16vec4 x3 = sh_x[buf][m][s3];
-                f16vec2 dp2 = uw0.xy * x0.xy;
-                dp2 = fma(uw0.zw, x0.zw, dp2);
-                dp2 = fma(uw1.xy, x1.xy, dp2);
-                dp2 = fma(uw1.zw, x1.zw, dp2);
-                dp2 = fma(uw2.xy, x2.xy, dp2);
-                dp2 = fma(uw2.zw, x2.zw, dp2);
-                dp2 = fma(uw3.xy, x3.xy, dp2);
-                dp2 = fma(uw3.zw, x3.zw, dp2);
-                acc_u[m] = fma(float(dp2.x + dp2.y), du, acc_u[m]);
-            }
-        }
-        if (has_next) {
-            barrier();
-            buf ^= 1u;
-        }
-    }
-
-    BufF32 yb = BufF32(pc.y_va);
-    [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
-        acc_g[m] += subgroupShuffleXor(acc_g[m], 1u);
-        acc_g[m] += subgroupShuffleXor(acc_g[m], 2u);
-        acc_g[m] += subgroupShuffleXor(acc_g[m], 4u);
-        acc_g[m] += subgroupShuffleXor(acc_g[m], 8u);
-        acc_u[m] += subgroupShuffleXor(acc_u[m], 1u);
-        acc_u[m] += subgroupShuffleXor(acc_u[m], 2u);
-        acc_u[m] += subgroupShuffleXor(acc_u[m], 4u);
-        acc_u[m] += subgroupShuffleXor(acc_u[m], 8u);
-        if (r_valid && lane16 == 0u && m < pc.M) {
-            float g = acc_g[m];
-            float u = acc_u[m];
-            float y = 0.0;
-            if (pc.glu_op == 2u) {
-                y = (g / (1.0 + exp(-g))) * u;
-            } else if (pc.glu_op == 1u) {
-                const float cc = 0.7978845608028654 * (g + 0.044715 * g * g * g);
-                y = (0.5 * g * (1.0 + tanh(cc))) * u;
-            } else if (pc.glu_op == 3u) {
-                float gc = min(g, pc.glu_limit);
-                float uc = clamp(u, -pc.glu_limit, pc.glu_limit);
-                y = (gc / (1.0 + exp(-pc.glu_alpha * gc))) * (uc + 1.0);
-            } else if (pc.glu_op == 5u) {
-                y = (g / (1.0 + exp(-1.702 * g))) * u;
-            } else {
-                y = max(g, 0.0) * u;
-            }
-            const uint idx = m * pc.N + row;
-            yb.v[idx] = y;
-            if (pc.y_f16_va != 0ul) {
-                BufF16(pc.y_f16_va).v[idx] = float16_t(y);
-            }
-        }
-    }
-}
-#endif // X_IS_F16 == 1
 
 #elif DSPARK_FUSED_MODE == 9
 // ============================================================================
@@ -2253,17 +1943,13 @@ void main() {
 
 #elif DSPARK_FUSED_MODE == 12
 // ============================================================================
-// Mode 12: Wave 9/12 Zero-SRAM, Zero-Barrier 128T (32 SGs/core!) M=1..8 Q8_0_8BLK GEMV
-//   - Compiled with -DBATCH_CAP=4|5|8 -DX_IS_F16=1|0 -DSOFTCAP_EPILOGUE=0|1
+// Mode 12: Wave 9/12 Zero-SRAM, Zero-Barrier 128T (32 SGs/core!) Direct-L1 FP16 M=1..8 Q8_0_8BLK GEMV
+//   - Compiled with -DBATCH_CAP=4|5|8 -DSOFTCAP_EPILOGUE=0|1
 //   - Grid: ((N + 7) / 8, 1, 1), Local: (128, 1, 1) [4 SGs = 8 rows/WG, 0 B SRAM, 0 barriers!]
-//   - Wave 12: 16B ConstBufUvec4 FP16 X loads (2x fewer L1 loads!), hoisted xbase[m],
-//     optional SOFTCAP_EPILOGUE=1 fusing final logit softcapping + vocab truncation (-6.44 MB)!
+//   - Optional SOFTCAP_EPILOGUE=1 fuses final logit softcapping + vocab truncation (-6.44 MB)!
 // ============================================================================
 #ifndef BATCH_CAP
 #define BATCH_CAP 4
-#endif
-#ifndef X_IS_F16
-#define X_IS_F16 1
 #endif
 #ifndef SOFTCAP_EPILOGUE
 #define SOFTCAP_EPILOGUE 0
@@ -2300,12 +1986,8 @@ void main() {
     const uint x_str4 = pc.x_stride >> 2u;
     const uint rchk0  = row * n_chunks;
 
-    AgxBufQ8_8Blk wb = AgxBufQ8_8Blk(pc.w_va);
-#if X_IS_F16
+    AgxBufQ8_8Blk   wb = AgxBufQ8_8Blk(pc.w_va);
     ConstBufF16Vec4 xb = ConstBufF16Vec4(pc.x_va);
-#else
-    ConstBufVec4    xb = ConstBufVec4(pc.x_va);
-#endif
 
     float acc[BATCH_CAP];
     [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
@@ -2328,17 +2010,10 @@ void main() {
         [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
             const uint mi = min(m, n_tok - 1u);
             const uint xo = mi * x_str4 + c4;
-#if X_IS_F16
             const f16vec4 x0 = xb.v[xo + 0u];
             const f16vec4 x1 = xb.v[xo + 1u];
             const f16vec4 x2 = xb.v[xo + 2u];
             const f16vec4 x3 = xb.v[xo + 3u];
-#else
-            const f16vec4 x0 = f16vec4(xb.v[xo + 0u]);
-            const f16vec4 x1 = f16vec4(xb.v[xo + 1u]);
-            const f16vec4 x2 = f16vec4(xb.v[xo + 2u]);
-            const f16vec4 x3 = f16vec4(xb.v[xo + 3u]);
-#endif
             f16vec2 dp2 = w0.xy * x0.xy;
             dp2 = fma(w0.zw, x0.zw, dp2);
             dp2 = fma(w1.xy, x1.xy, dp2);
@@ -2364,17 +2039,10 @@ void main() {
         [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
             const uint mi = min(m, n_tok - 1u);
             const uint xo = mi * x_str4 + c4;
-#if X_IS_F16
             const f16vec4 x0 = xb.v[xo + 0u];
             const f16vec4 x1 = xb.v[xo + 1u];
             const f16vec4 x2 = xb.v[xo + 2u];
             const f16vec4 x3 = xb.v[xo + 3u];
-#else
-            const f16vec4 x0 = f16vec4(xb.v[xo + 0u]);
-            const f16vec4 x1 = f16vec4(xb.v[xo + 1u]);
-            const f16vec4 x2 = f16vec4(xb.v[xo + 2u]);
-            const f16vec4 x3 = f16vec4(xb.v[xo + 3u]);
-#endif
             f16vec2 dp2 = w0.xy * x0.xy;
             dp2 = fma(w0.zw, x0.zw, dp2);
             dp2 = fma(w1.xy, x1.xy, dp2);

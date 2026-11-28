@@ -7,10 +7,8 @@
 #include "agx-repack.h"
 #include "agx-kv-hybrid.h"
 
-#include "kernels/fused_ctrl_gates_sram.h"
 #include "kernels/fused_loop_prep_qkv_conv.h"
 #include "kernels/fused_softcap_argmax.h"
-#include "kernels/dspark_mtp.h"
 #include "kernels/agx_inkling2_w4.h"
 
 #include <cstddef>
@@ -152,14 +150,6 @@ struct agx_dspark_mtp_tensors {
     float    rms_eps            = 1e-6f;
 };
 
-struct agx_inkling2_step_stats {
-    uint32_t passes_executed;
-    uint32_t cdm_dispatches;
-    uint32_t cdm_submits;         // 1 for single-CDM-stream 48-pass decode!
-    uint64_t gpu_time_ns;
-    int32_t  greedy_token;
-};
-
 struct agx_inkling2_engine;
 
 // Create / destroy the Inkling 2 Mini + DSpark MTP execution engine on an existing AGX context.
@@ -168,72 +158,16 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
                                                  uint32_t                    max_batch_tokens = 8);
 void                  agx_inkling2_engine_destroy(agx_inkling2_engine * eng);
 
-// Reset recurrent conv history & hybrid KV cache for a fresh sequence.
-void agx_inkling2_engine_reset(agx_inkling2_engine * eng);
-
 // Helper to map any ggml_tensor to its AGX_WTYPE_* enum and row byte stride
 uint32_t agx_inkling2_tensor_wtype(const struct ggml_tensor * t, uint32_t * out_row_bytes);
 
-// Execute a full 48-pass Inkling 2 Mini forward step (Prelude 0..5 -> Looped Core 6..17 x 3
-// -> Coda 18..23 -> LM Head + Softcap/Argmax) in a SINGLE CDM submission (0 CPU wakeups).
-bool agx_inkling2_run_forward(agx_inkling2_engine *              eng,
-                              const agx_inkling2_model_tensors & weights,
-                              agx_kv_hybrid_pool *               kv_pool,
-                              const int32_t *                    tokens,
-                              const int32_t *                    positions,
-                              uint32_t                           n_tokens,
-                              uint32_t                           n_kv_past,
-                              float *                            out_logits, // optional (nullptr = greedy token only)
-                              agx_inkling2_step_stats *          out_stats);
-
 // ============================================================================
-// Direct Pillar 3 Fused Kernel Dispatchers (used by engine, graph-exec & @verifier)
+// Direct Pillar 3 Fused Kernel Dispatchers (used by engine & graph-exec)
 // ============================================================================
-
-bool agx_inkling2_dispatch_depth_mix(agx_inkling2_engine * eng,
-                                     agx_cdm_stream *      stream,
-                                     const uint64_t *      state_vas,
-                                     uint32_t              n_states,
-                                     uint64_t              query_va,
-                                     uint32_t              n_queries,
-                                     uint64_t              norm_w_va,
-                                     uint64_t              out_va,
-                                     uint64_t              out_pre_va,
-                                     uint32_t              n_embd,
-                                     uint32_t              n_tokens,
-                                     float                 eps_mix,
-                                     float                 eps_norm,
-                                     agx_barrier_mode      post_barrier = AGX_BARRIER_STRONG_USC);
-
-bool agx_inkling2_dispatch_ctrl_gates(agx_inkling2_engine *      eng,
-                                      agx_cdm_stream *           stream,
-                                      const agx_ctrl_gate_desc * descs,
-                                      uint32_t                   n_ctrls,
-                                      uint32_t                   n_embd,
-                                      uint32_t                   rank,
-                                      uint32_t                   n_tokens,
-                                      float                      eps_ctrl,
-                                      float                      eps_norm,
-                                      agx_barrier_mode           post_barrier = AGX_BARRIER_STRONG_USC);
 
 bool agx_inkling2_dispatch_conv_clip_fwht(agx_inkling2_engine *          eng,
                                           agx_cdm_stream *               stream,
                                           const agx_conv_clip_fwht_push & args,
-                                          agx_barrier_mode               post_barrier = AGX_BARRIER_STRONG_USC);
-
-bool agx_inkling2_dispatch_post_conv_res(agx_inkling2_engine *         eng,
-                                         agx_cdm_stream *              stream,
-                                         const agx_post_conv_res_push & args,
-                                         agx_barrier_mode              post_barrier = AGX_BARRIER_STRONG_USC);
-
-bool agx_inkling2_dispatch_router_top8(agx_inkling2_engine *       eng,
-                                       agx_cdm_stream *            stream,
-                                       const agx_router_top8_push & args,
-                                       agx_barrier_mode            post_barrier = AGX_BARRIER_STRONG_USC);
-
-bool agx_inkling2_dispatch_rel_bias_table(agx_inkling2_engine *          eng,
-                                          agx_cdm_stream *               stream,
-                                          const agx_rel_bias_table_push & args,
                                           agx_barrier_mode               post_barrier = AGX_BARRIER_STRONG_USC);
 
 bool agx_inkling2_dispatch_softcap_argmax(agx_inkling2_engine * eng,
@@ -248,49 +182,12 @@ bool agx_inkling2_dispatch_softcap_argmax(agx_inkling2_engine * eng,
                                           bool                  compute_argmax,
                                           agx_barrier_mode      post_barrier = AGX_BARRIER_STRONG_USC);
 
-// DSpark MTP fused sidecar dispatchers (sharing the same AGX context & CDM stream)
-bool agx_dspark_dispatch_inject_ctx_mix(agx_inkling2_engine * eng,
-                                        agx_cdm_stream *      stream,
-                                        uint64_t              feats_va,
-                                        uint64_t              mix_w_va,
-                                        uint64_t              norm_w_va,
-                                        uint64_t              out_va,
-                                        uint32_t              n_embd,
-                                        uint32_t              n_target,
-                                        uint32_t              n_tokens,
-                                        float                 rms_eps,
-                                        agx_barrier_mode      post_barrier = AGX_BARRIER_STRONG_USC);
-
-bool agx_dspark_dispatch_markov_head(agx_inkling2_engine *          eng,
-                                     agx_cdm_stream *               stream,
-                                     const agx_dspark_mtp_tensors & w,
-                                     uint64_t                       anchor_toks_va, // [n_blocks] I32
-                                     uint64_t                       base_logits_va, // [n_vocab, block_drafts, n_blocks] F32
-                                     uint64_t                       hidden_va,      // [n_embd, block_drafts, n_blocks] F32
-                                     uint64_t                       f_rnn_va,       // optional [n_embd, n_blocks] F32
-                                     uint64_t                       rnn_state_va,   // optional [n_embd, block_drafts, n_blocks] F32
-                                     uint64_t                       out_logits_va,  // [n_vocab, block_drafts, n_blocks] F32
-                                     uint64_t                       out_h_nextn_va, // optional [n_embd, block_drafts, n_blocks] F32
-                                     uint32_t                       n_blocks,
-                                     uint32_t                       block_drafts,
-                                     agx_barrier_mode               post_barrier = AGX_BARRIER_STRONG_USC);
-
-// TLA+-verified 40-workgroup sense-reversing atomic barrier hardware verification
-bool agx_inkling2_run_sense_barrier_probe(agx_inkling2_engine * eng,
-                                          uint32_t              n_workgroups,
-                                          uint32_t              n_iters,
-                                          uint64_t *            out_gpu_ns,
-                                          uint32_t *            out_epoch);
-
 // ============================================================================
-// Wave 4 Pillar 3: Dedicated 48-Pass Megakernel Engine & DSpark Fastpath
+// Inkling-2 48-Pass Megakernel Engine & DSpark Fastpath
 // ============================================================================
 
-// Precompile all Wave 4 megakernel + DSpark shaders (for Borealis shaderdb audit)
+// Precompile active megakernel + DSpark shaders
 bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng);
-
-// Precompile all Wave 5 persistent 40-WG SENSE_BARRIER B=1 shaders (for Borealis shaderdb audit)
-bool agx_inkling2_precompile_w5(agx_inkling2_engine * eng);
 
 // High-BW 40-core fused DSpark Markov Head dispatcher (writes directly into
 // [n_vocab, block_drafts, n_blocks] out_logits and [n_embd, block_drafts, n_blocks] out_h_nextn)

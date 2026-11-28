@@ -4,11 +4,19 @@
 #include <cstdint>
 
 // ============================================================================
-// Wave 4 Pillar 3: C++ Push/Descriptor Structs Matching:
-//   - kernels/agx_inkling2_qkv_prep_store.comp
-//   - kernels/agx_inkling2_stage_prep.comp (STAGE_MODE=0..5)
-//   - kernels/agx_inkling2_dspark_mtp.comp (DSPARK_FUSED_MODE=0..3)
+// Pillar 3: C++ Push/Descriptor Structs Matching:
+//   - inline Wave 12 QKV-Prep / SWA RelMask / Banded RelBias shaders
+//   - kernels/agx_inkling2_stage_prep.comp (STAGE_MODE=1)
+//   - kernels/agx_inkling2_dspark_mtp.comp (DSPARK_FUSED_MODE=1..14)
+//   - kernels/agx_inkling2_hybrid_b1.comp (HYBRID_MODE=0..4)
+//   - kernels/agx_inkling2_attn_in_b1.comp (BATCH_M=1,4,5,8)
 // ============================================================================
+
+#define AGX_WTYPE_F32        0u
+#define AGX_WTYPE_F16        1u
+#define AGX_WTYPE_BF16       2u
+#define AGX_WTYPE_Q8_0_RAW   3u
+#define AGX_WTYPE_Q8_0_8BLK  4u
 
 #define AGX_W4_QKV_FLAG_IS_FULL_ATTN   (1u << 0)
 #define AGX_W4_QKV_FLAG_FWHT_K         (1u << 1)
@@ -135,113 +143,6 @@ struct agx_w4_desc_va_push {
     uint64_t desc_va;
 };
 
-struct agx_w4_rel_mask_push {
-    uint64_t r_va;
-    uint64_t rel_bias_va;
-    uint64_t sinks_va;
-    uint64_t rel_pos_va;
-    uint64_t base_mask_va;
-    uint64_t dst_va;
-    uint32_t n_rel;
-    uint32_t n_extent;
-    uint32_t n_kv;
-    uint32_t n_kv_stride;
-    uint32_t n_head;
-    uint32_t n_tokens;
-    uint32_t sinks_stride_f32;
-    uint32_t rpos_nb1_B;
-    uint32_t bmask_nb1_B;
-    uint32_t bias_wtype;
-    uint32_t bias_nb1_B;
-    uint32_t base_mask_is_f16;
-};
-static_assert(sizeof(agx_w4_rel_mask_push) <= 256, "agx_w4_rel_mask_push > 256B");
-
-// Wave 10: O(n_kv) Banded Rel-Bias Table Projection (rel_bias[eff_rows, n_rel] @ R[M, 24, n_rel] -> [M, 24, eff_rows])
-// + optional inline compact sinks[M, 24] copy when sinks are strided inside qkv_buf.
-struct agx_w10_rel_table_push {
-    uint64_t r_va;
-    uint64_t rel_bias_va;
-    uint64_t dst_va;
-    uint64_t sinks_src_va;
-    uint64_t sinks_dst_va;
-    uint32_t n_rel;
-    uint32_t eff_rows;
-    uint32_t n_tokens;
-    uint32_t bias_wtype;
-    uint32_t bias_nb1_B;
-    uint32_t sinks_stride_f32;
-};
-static_assert(sizeof(agx_w10_rel_table_push) == 64, "agx_w10_rel_table_push must be 64B (<= 256B)");
-
-struct agx_w4_fwht_qgate_push {
-    uint64_t attn_va;
-    uint64_t qgate_va;
-    uint32_t n_head;
-    uint32_t n_tokens;
-    uint32_t qgate_stride_f32;
-    uint32_t do_fwht128;
-};
-static_assert(sizeof(agx_w4_fwht_qgate_push) <= 256, "agx_w4_fwht_qgate_push > 256B");
-
-// STAGE_MODE == 4: Batched [RMSNorm(cur) || RMSNorm(msg)] -> ctrl_cat[0..2] for 40-core agx_gemm
-struct agx_w4_ctrl_norm_cat_push {
-    uint64_t cur_va[3];
-    uint64_t msg_va;
-    uint64_t dst_va[3];
-    uint32_t n_embd;
-    uint32_t n_tokens;
-    uint32_t n_ctrls;
-    uint32_t msg_base;
-    float    eps_ctrl;
-    uint32_t pad0;
-};
-static_assert(sizeof(agx_w4_ctrl_norm_cat_push) <= 256, "agx_w4_ctrl_norm_cat_push > 256B");
-
-// STAGE_MODE == 5: Batched (cur - tanh(forget)*cur) + tanh(gain)*msg + fused RMSNorm * norm_w
-struct agx_w4_ctrl_mix_norm_push {
-    uint64_t cur_va[3];
-    uint64_t msg_va;
-    uint64_t gain_va[3];
-    uint64_t forget_va[3];
-    uint64_t norm_w_va[3];
-    uint64_t out_va[3];
-    uint32_t n_embd;
-    uint32_t n_tokens;
-    uint32_t n_ctrls;
-    uint32_t msg_base;
-    float    eps_norm;
-    uint32_t pad0;
-};
-static_assert(sizeof(agx_w4_ctrl_mix_norm_push) <= 256, "agx_w4_ctrl_mix_norm_push > 256B");
-
-// STAGE_MODE == 6: 40-Core Fused F32 (K=64) ctrl_gain + ctrl_forget + tanh + residual mix -> out_va
-struct agx_w4_ctrl_up_mix_push {
-    uint64_t cur_va[3];
-    uint64_t gate_va[3];
-    uint64_t gain_w_va[3];
-    uint64_t forget_w_va[3];
-    uint64_t out_va[3];
-    uint64_t msg_va;
-    uint32_t n_embd;
-    uint32_t n_tokens;
-    uint32_t n_ctrls;
-    uint32_t msg_base;
-};
-static_assert(sizeof(agx_w4_ctrl_up_mix_push) <= 256, "agx_w4_ctrl_up_mix_push > 256B");
-
-// STAGE_MODE == 7: Batched vec4 RMSNorm * norm_w for n_ctrls in [1..3]
-struct agx_w4_batch_rmsnorm_push {
-    uint64_t src_va[3];
-    uint64_t norm_w_va[3];
-    uint64_t dst_va[3];
-    uint32_t n_embd;
-    uint32_t n_tokens;
-    uint32_t n_ctrls;
-    float    eps_norm;
-};
-static_assert(sizeof(agx_w4_batch_rmsnorm_push) <= 256, "agx_w4_batch_rmsnorm_push > 256B");
-
 // DSpark Fused Markov Head (agx_inkling2_dspark_mtp.comp)
 #define AGX_W4_DSPARK_F_HAS_FRNN     (1u << 0)
 #define AGX_W4_DSPARK_F_ZERO_STATE   (1u << 1)
@@ -255,24 +156,6 @@ struct agx_w7_dspark_topk_entry {
     uint64_t k_u64;
 };
 static_assert(sizeof(agx_w7_dspark_topk_entry) == 24, "agx_w7_dspark_topk_entry must be 24B");
-
-struct agx_w4_dspark_pack_push {
-    uint64_t prev_tok_va;
-    uint64_t w1_va;
-    uint64_t hidden_va;
-    uint64_t f_rnn_va;
-    uint64_t state_va;
-    uint64_t joint_in_va;
-    uint32_t n_embd;
-    uint32_t rank;
-    uint32_t n_blocks;
-    uint32_t block_drafts;
-    uint32_t draft_pos;
-    uint32_t w1_wtype;
-    uint32_t w1_row_bytes;
-    uint32_t flags;
-};
-static_assert(sizeof(agx_w4_dspark_pack_push) <= 256, "agx_w4_dspark_pack_push > 256B");
 
 struct agx_w4_dspark_gru_push {
     uint64_t joint_out_va;
@@ -552,9 +435,8 @@ struct agx_w8_dspark_inject_kv_push {
 static_assert(sizeof(agx_w8_dspark_inject_kv_push) <= 256, "agx_w8_dspark_inject_kv_push > 256B");
 
 // ============================================================================
-// Wave 5 Pillar 3: Persistent 40-WG SENSE_BARRIER B=1 Megakernel Descriptors
-// Matches kernels/agx_inkling2_persist_b1.comp (PERSIST_MODE=0,1,2)
-// Formally verified in formal/AgxPersistentW5.tla & Wave5Roofline.lean (W5.1/W5.4)
+// Wave 5/6 Pillar 3: 40-WG SENSE_BARRIER Hybrid Megakernel Descriptors
+// Matches kernels/agx_inkling2_hybrid_b1.comp (HYBRID_MODE=0..4)
 // ============================================================================
 
 #define AGX_W5_PFLAG_IS_SWA            (1u << 0)

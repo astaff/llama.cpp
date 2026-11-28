@@ -87,8 +87,6 @@ layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 #endif
 
-layout(buffer_reference, scalar, buffer_reference_align = 1) readonly  buffer BufU8     { uint8_t   d[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 1) writeonly buffer BufU8W    { uint8_t   d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly  buffer BufI8V2   { i8vec2    d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly  buffer BufU16    { uint16_t  d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly  buffer BufF16    { float16_t d[]; };
@@ -373,13 +371,11 @@ void get_sink_info(uint tok, uint h_q, out bool has_sink, out float eff_sink) {
 
 #endif // PASS_MODE == 0 || PASS_MODE == 1 || PASS_MODE == 3 || PASS_MODE == 4
 
-#if PASS_MODE == 0 || PASS_MODE == 3 || PASS_MODE == 4
-
 #if PASS_MODE == 0
+
 shared float sh_m[N_SG];
 shared float sh_l[N_SG];
 shared VEC_T sh_o[N_SG][32];
-#endif
 
 #if HEAD_DIM == 128
 vec4 load_paged_kv(uint64_t page_va, uint v_or_k_off_B, uint sc_off_B, uint in_page, uint h_kv, uint lane) {
@@ -523,7 +519,6 @@ vec4 load_ext_v(uint64_t base_va, uint nb1, uint nb2, uint kv_idx, uint h_kv, ui
 }
 #endif
 
-#if PASS_MODE == 0
 #if GQA_GRP == 3 && HEAD_DIM == 128
 // ============================================================================
 // Wave 10 GQA=3 Grouped Split-K Flash-Decode (grid.x = n_head_kv):
@@ -938,7 +933,7 @@ void main() {
 #elif PASS_MODE == 3 || PASS_MODE == 4
 
 // ============================================================================
-// Shared FP16 E4M3FN Helpers for 8x8 Coopmat Prefill & GQA-Grouped Verify (Mode 3 & Mode 4)
+// Shared FP16 E4M3FN, Q/K/V Load & Epilogue Helpers for 8x8 Coopmat (Mode 3 & Mode 4)
 // ============================================================================
 float16_t pf_e4m3_to_f16(uint b) {
     uint s    = (b & 0x80u) << 8u;
@@ -952,6 +947,163 @@ float16_t pf_e4m3_to_f16(uint b) {
 f16vec2 pf_e4m3_pair_to_f16x2(uint16_t b2) {
     uint u = uint(b2);
     return f16vec2(pf_e4m3_to_f16(u & 0xFFu), pf_e4m3_to_f16(u >> 8u));
+}
+
+f16vec4 pf_load_q_f16vec4(uint64_t qva, uint d4, bool q_is_f16, float q_sc) {
+    vec4 qf;
+    if (q_is_f16) {
+        qf = vec4(BufF16V4(qva).d[d4 >> 2u]) * q_sc;
+    } else if ((qva & 15ul) == 0ul) {
+        qf = BufVec4R(qva).d[d4 >> 2u] * q_sc;
+    } else {
+        BufF32 qb = BufF32(qva);
+        qf = vec4(qb.d[d4 + 0u], qb.d[d4 + 1u], qb.d[d4 + 2u], qb.d[d4 + 3u]) * q_sc;
+    }
+    return f16vec4(clamp(qf, vec4(-65504.0f), vec4(65504.0f)));
+}
+
+void pf_load_k_4tiles(uint64_t k_rva, uint blk, uint cm_c,
+                      out f16vec2 k0, out f16vec2 k1, out f16vec2 k2, out f16vec2 k3) {
+    const uint d32 = blk * 32u;
+#if KV_DTYPE_K == 2
+    const uint cidx = (d32 + cm_c) >> 1u;
+    uint pk0 = BufU32(k_rva).d[cidx +  0u];
+    uint pk1 = BufU32(k_rva).d[cidx +  4u];
+    uint pk2 = BufU32(k_rva).d[cidx +  8u];
+    uint pk3 = BufU32(k_rva).d[cidx + 12u];
+    k0 = unpackFloat2x16(pk0);
+    k1 = unpackFloat2x16(pk1);
+    k2 = unpackFloat2x16(pk2);
+    k3 = unpackFloat2x16(pk3);
+#elif KV_DTYPE_K == 4
+    const uint64_t bva = k_rva + uint64_t(blk) * 34ul;
+    const float16_t sc = BufF16(bva).d[0];
+    const uint qidx = cm_c >> 1u;
+    i8vec2 q0v = BufI8V2(bva + 2ul).d[qidx +  0u];
+    i8vec2 q1v = BufI8V2(bva + 2ul).d[qidx +  4u];
+    i8vec2 q2v = BufI8V2(bva + 2ul).d[qidx +  8u];
+    i8vec2 q3v = BufI8V2(bva + 2ul).d[qidx + 12u];
+    k0 = f16vec2(q0v) * sc;
+    k1 = f16vec2(q1v) * sc;
+    k2 = f16vec2(q2v) * sc;
+    k3 = f16vec2(q3v) * sc;
+#else
+    const uint cidx = (d32 + cm_c) >> 1u;
+    uint16_t b0 = BufU16(k_rva).d[cidx +  0u];
+    uint16_t b1 = BufU16(k_rva).d[cidx +  4u];
+    uint16_t b2 = BufU16(k_rva).d[cidx +  8u];
+    uint16_t b3 = BufU16(k_rva).d[cidx + 12u];
+    k0 = pf_e4m3_pair_to_f16x2(b0);
+    k1 = pf_e4m3_pair_to_f16x2(b1);
+    k2 = pf_e4m3_pair_to_f16x2(b2);
+    k3 = pf_e4m3_pair_to_f16x2(b3);
+#endif
+}
+
+void pf_load_v_2x2tiles(uint64_t v_rva0, uint64_t v_rva1, uint d_sg_base, uint cm_c,
+                        out f16vec2 va0, out f16vec2 va1, out f16vec2 vb0, out f16vec2 vb1) {
+#if KV_DTYPE_V == 2
+    const uint vidx = (d_sg_base + cm_c) >> 1u;
+    uint pv0 = BufU32(v_rva0).d[vidx + 0u];
+    uint pv1 = BufU32(v_rva0).d[vidx + 4u];
+    uint pv2 = BufU32(v_rva1).d[vidx + 0u];
+    uint pv3 = BufU32(v_rva1).d[vidx + 4u];
+    va0 = unpackFloat2x16(pv0);
+    va1 = unpackFloat2x16(pv1);
+    vb0 = unpackFloat2x16(pv2);
+    vb1 = unpackFloat2x16(pv3);
+#elif KV_DTYPE_V == 4
+    const uint v_blk_off = (d_sg_base >> 5u) * 34u;
+    const uint v_qidx    = ((d_sg_base & 31u) + cm_c) >> 1u;
+    const uint64_t vb0a  = v_rva0 + uint64_t(v_blk_off);
+    const uint64_t vb1a  = v_rva1 + uint64_t(v_blk_off);
+    const float16_t sc0  = BufF16(vb0a).d[0];
+    const float16_t sc1  = BufF16(vb1a).d[0];
+    i8vec2 q0a = BufI8V2(vb0a + 2ul).d[v_qidx + 0u];
+    i8vec2 q1a = BufI8V2(vb0a + 2ul).d[v_qidx + 4u];
+    i8vec2 q0b = BufI8V2(vb1a + 2ul).d[v_qidx + 0u];
+    i8vec2 q1b = BufI8V2(vb1a + 2ul).d[v_qidx + 4u];
+    va0 = f16vec2(q0a) * sc0;
+    va1 = f16vec2(q1a) * sc0;
+    vb0 = f16vec2(q0b) * sc1;
+    vb1 = f16vec2(q1b) * sc1;
+#else
+    const uint vidx = (d_sg_base + cm_c) >> 1u;
+    uint16_t bv0 = BufU16(v_rva0).d[vidx + 0u];
+    uint16_t bv1 = BufU16(v_rva0).d[vidx + 4u];
+    uint16_t bv2 = BufU16(v_rva1).d[vidx + 0u];
+    uint16_t bv3 = BufU16(v_rva1).d[vidx + 4u];
+    va0 = pf_e4m3_pair_to_f16x2(bv0);
+    va1 = pf_e4m3_pair_to_f16x2(bv1);
+    vb0 = pf_e4m3_pair_to_f16x2(bv2);
+    vb1 = pf_e4m3_pair_to_f16x2(bv3);
+#endif
+}
+
+float pf_compute_invl(bool valid, uint q_row, uint h_q, float M, float L) {
+    float ms = 1.0f;
+    if (valid) {
+        bool  has_sink;
+        float eff_sink;
+        get_sink_info(q_row, h_q, has_sink, eff_sink);
+        if (has_sink) {
+            float vs = 1.0f;
+            if (eff_sink > M) { ms = (M > -1.0e30f) ? exp(M - eff_sink) : 0.0f; }
+            else              { vs = exp(eff_sink - M); }
+            L = L * ms + vs;
+        }
+    }
+    return (L > 0.0f) ? (ms / L) : 0.0f;
+}
+
+void pf_store_pair(uint base_elem, vec2 v0, vec2 v1, bool do_qg32, bool do_qg16, bool out_f16) {
+    if (do_qg32) {
+        v0 /= (vec2(1.0f) + exp(-vec2(BufF32(pc.q_gate_va).d[base_elem],      BufF32(pc.q_gate_va).d[base_elem + 1u])));
+        v1 /= (vec2(1.0f) + exp(-vec2(BufF32(pc.q_gate_va).d[base_elem + 8u], BufF32(pc.q_gate_va).d[base_elem + 9u])));
+    } else if (do_qg16) {
+        vec2 g0 = vec2(unpackFloat2x16(BufU32(pc.q_gate_va).d[base_elem >> 1u]));
+        vec2 g1 = vec2(unpackFloat2x16(BufU32(pc.q_gate_va).d[(base_elem + 8u) >> 1u]));
+        v0 /= (vec2(1.0f) + exp(-g0));
+        v1 /= (vec2(1.0f) + exp(-g1));
+    }
+    if (out_f16) {
+        BufF16W(pc.out_va).d[base_elem + 0u] = float16_t(v0.x);
+        BufF16W(pc.out_va).d[base_elem + 1u] = float16_t(v0.y);
+        BufF16W(pc.out_va).d[base_elem + 8u] = float16_t(v1.x);
+        BufF16W(pc.out_va).d[base_elem + 9u] = float16_t(v1.y);
+    } else {
+        BufF32W(pc.out_va).d[base_elem + 0u] = v0.x;
+        BufF32W(pc.out_va).d[base_elem + 1u] = v0.y;
+        BufF32W(pc.out_va).d[base_elem + 8u] = v1.x;
+        BufF32W(pc.out_va).d[base_elem + 9u] = v1.y;
+    }
+}
+
+void pf_fwht64_qgate_store(float a, float b, uint base, uint lane, bool do_qg32, bool do_qg16, bool out_f16) {
+    float t0 = a + b; float t1 = a - b;
+    a = t0; b = t1;
+    [[unroll]] for (uint step = 1u; step < 32u; step <<= 1u) {
+        float sa = subgroupShuffleXor(a, step);
+        float sb = subgroupShuffleXor(b, step);
+        bool hi = (lane & step) != 0u;
+        a = hi ? (sa - a) : (a + sa);
+        b = hi ? (sb - b) : (b + sb);
+    }
+    a *= 0.125f; b *= 0.125f;
+    if (do_qg32) {
+        a /= (1.0f + exp(-BufF32(pc.q_gate_va).d[base + lane]));
+        b /= (1.0f + exp(-BufF32(pc.q_gate_va).d[base + lane + 32u]));
+    } else if (do_qg16) {
+        a /= (1.0f + exp(-float(BufF16(pc.q_gate_va).d[base + lane])));
+        b /= (1.0f + exp(-float(BufF16(pc.q_gate_va).d[base + lane + 32u])));
+    }
+    if (out_f16) {
+        BufF16W(pc.out_va).d[base + lane]       = float16_t(a);
+        BufF16W(pc.out_va).d[base + lane + 32u] = float16_t(b);
+    } else {
+        BufF32W(pc.out_va).d[base + lane]       = a;
+        BufF32W(pc.out_va).d[base + lane + 32u] = b;
+    }
 }
 
 #if PASS_MODE == 3
@@ -1032,29 +1184,11 @@ void main() {
         f16vec4 qv1 = f16vec4(float16_t(0.0));
         if (q0 + ql0 < pc.n_tokens) {
             uint64_t qva = pc.q_va + uint64_t(q0 + ql0) * uint64_t(pc.q_nb1) + uint64_t(h_q) * uint64_t(pc.q_nb2);
-            vec4 qf;
-            if (q_is_f16) {
-                qf = vec4(BufF16V4(qva).d[d4 >> 2u]) * q_sc;
-            } else if ((qva & 15ul) == 0ul) {
-                qf = BufVec4R(qva).d[d4 >> 2u] * q_sc;
-            } else {
-                BufF32 qb = BufF32(qva);
-                qf = vec4(qb.d[d4 + 0u], qb.d[d4 + 1u], qb.d[d4 + 2u], qb.d[d4 + 3u]) * q_sc;
-            }
-            qv0 = f16vec4(clamp(qf, vec4(-65504.0f), vec4(65504.0f)));
+            qv0 = pf_load_q_f16vec4(qva, d4, q_is_f16, q_sc);
         }
         if (q0 + ql1 < pc.n_tokens) {
             uint64_t qva = pc.q_va + uint64_t(q0 + ql1) * uint64_t(pc.q_nb1) + uint64_t(h_q) * uint64_t(pc.q_nb2);
-            vec4 qf;
-            if (q_is_f16) {
-                qf = vec4(BufF16V4(qva).d[d4 >> 2u]) * q_sc;
-            } else if ((qva & 15ul) == 0ul) {
-                qf = BufVec4R(qva).d[d4 >> 2u] * q_sc;
-            } else {
-                BufF32 qb = BufF32(qva);
-                qf = vec4(qb.d[d4 + 0u], qb.d[d4 + 1u], qb.d[d4 + 2u], qb.d[d4 + 3u]) * q_sc;
-            }
-            qv1 = f16vec4(clamp(qf, vec4(-65504.0f), vec4(65504.0f)));
+            qv1 = pf_load_q_f16vec4(qva, d4, q_is_f16, q_sc);
         }
         const uint sw_a = qp ^ ((d4 & 4u) << 1u); // (d4+0, d4+1): bit 1 of d is 0
         const uint sw_b = sw_a ^ 4u;              // (d4+2, d4+3): bit 1 of d is 1
@@ -1326,39 +1460,8 @@ void main() {
 
         [[dont_unroll]] for (uint blk = 0u; blk < HEAD_DIM / 32u; ++blk) {
             const uint d32 = blk * 32u;
-#if KV_DTYPE_K == 2
-            const uint cidx = (d32 + cm_c) >> 1u;
-            uint pk0 = BufU32(k_rva).d[cidx +  0u];
-            uint pk1 = BufU32(k_rva).d[cidx +  4u];
-            uint pk2 = BufU32(k_rva).d[cidx +  8u];
-            uint pk3 = BufU32(k_rva).d[cidx + 12u];
-            f16vec2 k0 = unpackFloat2x16(pk0);
-            f16vec2 k1 = unpackFloat2x16(pk1);
-            f16vec2 k2 = unpackFloat2x16(pk2);
-            f16vec2 k3 = unpackFloat2x16(pk3);
-#elif KV_DTYPE_K == 4
-            const uint64_t bva = k_rva + uint64_t(blk) * 34ul;
-            const float16_t sc = BufF16(bva).d[0];
-            const uint qidx = cm_c >> 1u;
-            i8vec2 q0v = BufI8V2(bva + 2ul).d[qidx +  0u];
-            i8vec2 q1v = BufI8V2(bva + 2ul).d[qidx +  4u];
-            i8vec2 q2v = BufI8V2(bva + 2ul).d[qidx +  8u];
-            i8vec2 q3v = BufI8V2(bva + 2ul).d[qidx + 12u];
-            f16vec2 k0 = f16vec2(q0v) * sc;
-            f16vec2 k1 = f16vec2(q1v) * sc;
-            f16vec2 k2 = f16vec2(q2v) * sc;
-            f16vec2 k3 = f16vec2(q3v) * sc;
-#else
-            const uint cidx = (d32 + cm_c) >> 1u;
-            uint16_t b0 = BufU16(k_rva).d[cidx +  0u];
-            uint16_t b1 = BufU16(k_rva).d[cidx +  4u];
-            uint16_t b2 = BufU16(k_rva).d[cidx +  8u];
-            uint16_t b3 = BufU16(k_rva).d[cidx + 12u];
-            f16vec2 k0 = pf_e4m3_pair_to_f16x2(b0);
-            f16vec2 k1 = pf_e4m3_pair_to_f16x2(b1);
-            f16vec2 k2 = pf_e4m3_pair_to_f16x2(b2);
-            f16vec2 k3 = pf_e4m3_pair_to_f16x2(b3);
-#endif
+            f16vec2 k0, k1, k2, k3;
+            pf_load_k_4tiles(k_rva, blk, cm_c, k0, k1, k2, k3);
             coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Km0, Km1, Km2, Km3;
             Km0[0] = k0.x; Km0[1] = k0.y;
             Km1[0] = k1.x; Km1[1] = k1.y;
@@ -1527,43 +1630,8 @@ void main() {
             const uint vr1_raw = kv0 + k16 + 8u + cm_r;
             const uint64_t v_rva0 = v_head_va + uint64_t(min(vr0_raw, kv_last)) * uint64_t(pc.ext_v_nb1);
             const uint64_t v_rva1 = v_head_va + uint64_t(min(vr1_raw, kv_last)) * uint64_t(pc.ext_v_nb1);
-
-#if KV_DTYPE_V == 2
-            const uint vidx = (d_sg_base + cm_c) >> 1u;
-            uint pv0 = BufU32(v_rva0).d[vidx + 0u];
-            uint pv1 = BufU32(v_rva0).d[vidx + 4u];
-            uint pv2 = BufU32(v_rva1).d[vidx + 0u];
-            uint pv3 = BufU32(v_rva1).d[vidx + 4u];
-            f16vec2 va0 = unpackFloat2x16(pv0);
-            f16vec2 va1 = unpackFloat2x16(pv1);
-            f16vec2 vb0 = unpackFloat2x16(pv2);
-            f16vec2 vb1 = unpackFloat2x16(pv3);
-#elif KV_DTYPE_V == 4
-            const uint v_blk_off = (d_sg_base >> 5u) * 34u;
-            const uint v_qidx    = ((d_sg_base & 31u) + cm_c) >> 1u;
-            const uint64_t vb0a  = v_rva0 + uint64_t(v_blk_off);
-            const uint64_t vb1a  = v_rva1 + uint64_t(v_blk_off);
-            const float16_t sc0  = BufF16(vb0a).d[0];
-            const float16_t sc1  = BufF16(vb1a).d[0];
-            i8vec2 q0a = BufI8V2(vb0a + 2ul).d[v_qidx + 0u];
-            i8vec2 q1a = BufI8V2(vb0a + 2ul).d[v_qidx + 4u];
-            i8vec2 q0b = BufI8V2(vb1a + 2ul).d[v_qidx + 0u];
-            i8vec2 q1b = BufI8V2(vb1a + 2ul).d[v_qidx + 4u];
-            f16vec2 va0 = f16vec2(q0a) * sc0;
-            f16vec2 va1 = f16vec2(q1a) * sc0;
-            f16vec2 vb0 = f16vec2(q0b) * sc1;
-            f16vec2 vb1 = f16vec2(q1b) * sc1;
-#else
-            const uint vidx = (d_sg_base + cm_c) >> 1u;
-            uint16_t bv0 = BufU16(v_rva0).d[vidx + 0u];
-            uint16_t bv1 = BufU16(v_rva0).d[vidx + 4u];
-            uint16_t bv2 = BufU16(v_rva1).d[vidx + 0u];
-            uint16_t bv3 = BufU16(v_rva1).d[vidx + 4u];
-            f16vec2 va0 = pf_e4m3_pair_to_f16x2(bv0);
-            f16vec2 va1 = pf_e4m3_pair_to_f16x2(bv1);
-            f16vec2 vb0 = pf_e4m3_pair_to_f16x2(bv2);
-            f16vec2 vb1 = pf_e4m3_pair_to_f16x2(bv3);
-#endif
+            f16vec2 va0, va1, vb0, vb1;
+            pf_load_v_2x2tiles(v_rva0, v_rva1, d_sg_base, cm_c, va0, va1, vb0, vb1);
             if (vr0_raw >= pc.n_kv) { va0 = f16vec2(float16_t(0.0)); va1 = f16vec2(float16_t(0.0)); }
             if (vr1_raw >= pc.n_kv) { vb0 = f16vec2(float16_t(0.0)); vb1 = f16vec2(float16_t(0.0)); }
 
@@ -1597,22 +1665,9 @@ void main() {
     [[dont_unroll]] for (uint r = 0u; r < PF_SM_ROWS; ++r) {
         const uint rl    = sg * PF_SM_ROWS + r;
         const uint q_row = q0 + rl;
-        float ms = 1.0f;
-        float L  = Lf[r];
-        float M  = Mf[r];
-        if (q_row < pc.n_tokens) {
-            bool  has_sink;
-            float eff_sink;
-            get_sink_info(q_row, h_q, has_sink, eff_sink);
-            if (has_sink) {
-                float vs = 1.0f;
-                if (eff_sink > M) { ms = (M > -1.0e30f) ? exp(M - eff_sink) : 0.0f; }
-                else              { vs = exp(eff_sink - M); }
-                L = L * ms + vs;
-            }
-        }
+        const float invL = pf_compute_invl(q_row < pc.n_tokens, q_row, h_q, Mf[r], Lf[r]);
         if (lane == 0u) {
-            sh_buf[rl * 64u + 32u + rl] = floatBitsToUint((L > 0.0f) ? (ms / L) : 0.0f);
+            sh_buf[rl * 64u + 32u + rl] = floatBitsToUint(invL);
         }
     }
     barrier();
@@ -1635,28 +1690,8 @@ void main() {
             const uint q_row = q0 + m * 8u + cm_r;
             if (q_row < pc.n_tokens) {
                 const uint base_elem = (q_row * pc.n_head_q + h_q) * HEAD_DIM + d_sg_base + cm_c;
-                vec2 v0 = vec2(OfMat[m][0][0], OfMat[m][0][1]);
-                vec2 v1 = vec2(OfMat[m][1][0], OfMat[m][1][1]);
-                if (do_qg32) {
-                    v0 /= (vec2(1.0f) + exp(-vec2(BufF32(pc.q_gate_va).d[base_elem],      BufF32(pc.q_gate_va).d[base_elem + 1u])));
-                    v1 /= (vec2(1.0f) + exp(-vec2(BufF32(pc.q_gate_va).d[base_elem + 8u], BufF32(pc.q_gate_va).d[base_elem + 9u])));
-                } else if (do_qg16) {
-                    vec2 g0 = vec2(unpackFloat2x16(BufU32(pc.q_gate_va).d[base_elem >> 1u]));
-                    vec2 g1 = vec2(unpackFloat2x16(BufU32(pc.q_gate_va).d[(base_elem + 8u) >> 1u]));
-                    v0 /= (vec2(1.0f) + exp(-g0));
-                    v1 /= (vec2(1.0f) + exp(-g1));
-                }
-                if (out_f16) {
-                    BufF16W(pc.out_va).d[base_elem + 0u] = float16_t(v0.x);
-                    BufF16W(pc.out_va).d[base_elem + 1u] = float16_t(v0.y);
-                    BufF16W(pc.out_va).d[base_elem + 8u] = float16_t(v1.x);
-                    BufF16W(pc.out_va).d[base_elem + 9u] = float16_t(v1.y);
-                } else {
-                    BufF32W(pc.out_va).d[base_elem + 0u] = v0.x;
-                    BufF32W(pc.out_va).d[base_elem + 1u] = v0.y;
-                    BufF32W(pc.out_va).d[base_elem + 8u] = v1.x;
-                    BufF32W(pc.out_va).d[base_elem + 9u] = v1.y;
-                }
+                pf_store_pair(base_elem, vec2(OfMat[m][0][0], OfMat[m][0][1]),
+                              vec2(OfMat[m][1][0], OfMat[m][1][1]), do_qg32, do_qg16, out_f16);
             }
         }
     } else {
@@ -1679,33 +1714,10 @@ void main() {
                 const uint q_row = q0 + rl;
                 if (q_row < pc.n_tokens) {
                     const uint sw_e = (rl & 3u) << 3u;
-                    float a = uintBitsToFloat(sh_buf[rl * 64u + (lane ^ sw_e)]);
-                    float b = uintBitsToFloat(sh_buf[rl * 64u + ((lane + 32u) ^ sw_e)]);
-                    float t0 = a + b; float t1 = a - b;
-                    a = t0; b = t1;
-                    [[unroll]] for (uint step = 1u; step < 32u; step <<= 1u) {
-                        float sa = subgroupShuffleXor(a, step);
-                        float sb = subgroupShuffleXor(b, step);
-                        bool hi = (lane & step) != 0u;
-                        a = hi ? (sa - a) : (a + sa);
-                        b = hi ? (sb - b) : (b + sb);
-                    }
-                    a *= 0.125f; b *= 0.125f;
+                    const float a = uintBitsToFloat(sh_buf[rl * 64u + (lane ^ sw_e)]);
+                    const float b = uintBitsToFloat(sh_buf[rl * 64u + ((lane + 32u) ^ sw_e)]);
                     const uint base = (q_row * pc.n_head_q + h_q) * HEAD_DIM + half_i * 64u;
-                    if (do_qg32) {
-                        a /= (1.0f + exp(-BufF32(pc.q_gate_va).d[base + lane]));
-                        b /= (1.0f + exp(-BufF32(pc.q_gate_va).d[base + lane + 32u]));
-                    } else if (do_qg16) {
-                        a /= (1.0f + exp(-float(BufF16(pc.q_gate_va).d[base + lane])));
-                        b /= (1.0f + exp(-float(BufF16(pc.q_gate_va).d[base + lane + 32u])));
-                    }
-                    if (out_f16) {
-                        BufF16W(pc.out_va).d[base + lane]       = float16_t(a);
-                        BufF16W(pc.out_va).d[base + lane + 32u] = float16_t(b);
-                    } else {
-                        BufF32W(pc.out_va).d[base + lane]       = a;
-                        BufF32W(pc.out_va).d[base + lane + 32u] = b;
-                    }
+                    pf_fwht64_qgate_store(a, b, base, lane, do_qg32, do_qg16, out_f16);
                 }
             }
         }
@@ -1760,16 +1772,7 @@ void main() {
         f16vec4 qv = f16vec4(float16_t(0.0));
         if (q0 + ql < pc.n_tokens) {
             uint64_t qva = pc.q_va + uint64_t(q0 + ql) * uint64_t(pc.q_nb1) + uint64_t(h_q) * uint64_t(pc.q_nb2);
-            vec4 qf;
-            if (q_is_f16) {
-                qf = vec4(BufF16V4(qva).d[d4 >> 2u]) * q_sc;
-            } else if ((qva & 15ul) == 0ul) {
-                qf = BufVec4R(qva).d[d4 >> 2u] * q_sc;
-            } else {
-                BufF32 qb = BufF32(qva);
-                qf = vec4(qb.d[d4 + 0u], qb.d[d4 + 1u], qb.d[d4 + 2u], qb.d[d4 + 3u]) * q_sc;
-            }
-            qv = f16vec4(clamp(qf, vec4(-65504.0f), vec4(65504.0f)));
+            qv = pf_load_q_f16vec4(qva, d4, q_is_f16, q_sc);
         }
         const uint ql_sw = ql ^ ((d4 & 4u) << 1u);
         sh_q[(d4 + 0u) * PF_BR + ql_sw] = qv.x;
@@ -1884,39 +1887,8 @@ void main() {
 
         [[dont_unroll]] for (uint blk = 0u; blk < HEAD_DIM / 32u; ++blk) {
             const uint d32 = blk * 32u;
-#if KV_DTYPE_K == 2
-            const uint cidx = (d32 + cm_c) >> 1u;
-            uint pk0 = BufU32(k_rva).d[cidx +  0u];
-            uint pk1 = BufU32(k_rva).d[cidx +  4u];
-            uint pk2 = BufU32(k_rva).d[cidx +  8u];
-            uint pk3 = BufU32(k_rva).d[cidx + 12u];
-            f16vec2 k0 = unpackFloat2x16(pk0);
-            f16vec2 k1 = unpackFloat2x16(pk1);
-            f16vec2 k2 = unpackFloat2x16(pk2);
-            f16vec2 k3 = unpackFloat2x16(pk3);
-#elif KV_DTYPE_K == 4
-            const uint64_t bva = k_rva + uint64_t(blk) * 34ul;
-            const float16_t sc = BufF16(bva).d[0];
-            const uint qidx = cm_c >> 1u;
-            i8vec2 q0v = BufI8V2(bva + 2ul).d[qidx +  0u];
-            i8vec2 q1v = BufI8V2(bva + 2ul).d[qidx +  4u];
-            i8vec2 q2v = BufI8V2(bva + 2ul).d[qidx +  8u];
-            i8vec2 q3v = BufI8V2(bva + 2ul).d[qidx + 12u];
-            f16vec2 k0 = f16vec2(q0v) * sc;
-            f16vec2 k1 = f16vec2(q1v) * sc;
-            f16vec2 k2 = f16vec2(q2v) * sc;
-            f16vec2 k3 = f16vec2(q3v) * sc;
-#else
-            const uint cidx = (d32 + cm_c) >> 1u;
-            uint16_t b0 = BufU16(k_rva).d[cidx +  0u];
-            uint16_t b1 = BufU16(k_rva).d[cidx +  4u];
-            uint16_t b2 = BufU16(k_rva).d[cidx +  8u];
-            uint16_t b3 = BufU16(k_rva).d[cidx + 12u];
-            f16vec2 k0 = pf_e4m3_pair_to_f16x2(b0);
-            f16vec2 k1 = pf_e4m3_pair_to_f16x2(b1);
-            f16vec2 k2 = pf_e4m3_pair_to_f16x2(b2);
-            f16vec2 k3 = pf_e4m3_pair_to_f16x2(b3);
-#endif
+            f16vec2 k0, k1, k2, k3;
+            pf_load_k_4tiles(k_rva, blk, cm_c, k0, k1, k2, k3);
             coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Km0, Km1, Km2, Km3;
             Km0[0] = k0.x; Km0[1] = k0.y;
             Km1[0] = k1.x; Km1[1] = k1.y;
@@ -2056,43 +2028,8 @@ void main() {
             const uint vr1_raw = kv0 + k16 + 8u + cm_r;
             const uint64_t v_rva0 = v_head_va + uint64_t(min(vr0_raw, kv_last)) * uint64_t(pc.ext_v_nb1);
             const uint64_t v_rva1 = v_head_va + uint64_t(min(vr1_raw, kv_last)) * uint64_t(pc.ext_v_nb1);
-
-#if KV_DTYPE_V == 2
-            const uint vidx = (d_sg_base + cm_c) >> 1u;
-            uint pv0 = BufU32(v_rva0).d[vidx + 0u];
-            uint pv1 = BufU32(v_rva0).d[vidx + 4u];
-            uint pv2 = BufU32(v_rva1).d[vidx + 0u];
-            uint pv3 = BufU32(v_rva1).d[vidx + 4u];
-            f16vec2 va0 = unpackFloat2x16(pv0);
-            f16vec2 va1 = unpackFloat2x16(pv1);
-            f16vec2 vb0 = unpackFloat2x16(pv2);
-            f16vec2 vb1 = unpackFloat2x16(pv3);
-#elif KV_DTYPE_V == 4
-            const uint v_blk_off = (d_sg_base >> 5u) * 34u;
-            const uint v_qidx    = ((d_sg_base & 31u) + cm_c) >> 1u;
-            const uint64_t vb0a  = v_rva0 + uint64_t(v_blk_off);
-            const uint64_t vb1a  = v_rva1 + uint64_t(v_blk_off);
-            const float16_t sc0  = BufF16(vb0a).d[0];
-            const float16_t sc1  = BufF16(vb1a).d[0];
-            i8vec2 q0a = BufI8V2(vb0a + 2ul).d[v_qidx + 0u];
-            i8vec2 q1a = BufI8V2(vb0a + 2ul).d[v_qidx + 4u];
-            i8vec2 q0b = BufI8V2(vb1a + 2ul).d[v_qidx + 0u];
-            i8vec2 q1b = BufI8V2(vb1a + 2ul).d[v_qidx + 4u];
-            f16vec2 va0 = f16vec2(q0a) * sc0;
-            f16vec2 va1 = f16vec2(q1a) * sc0;
-            f16vec2 vb0 = f16vec2(q0b) * sc1;
-            f16vec2 vb1 = f16vec2(q1b) * sc1;
-#else
-            const uint vidx = (d_sg_base + cm_c) >> 1u;
-            uint16_t bv0 = BufU16(v_rva0).d[vidx + 0u];
-            uint16_t bv1 = BufU16(v_rva0).d[vidx + 4u];
-            uint16_t bv2 = BufU16(v_rva1).d[vidx + 0u];
-            uint16_t bv3 = BufU16(v_rva1).d[vidx + 4u];
-            f16vec2 va0 = pf_e4m3_pair_to_f16x2(bv0);
-            f16vec2 va1 = pf_e4m3_pair_to_f16x2(bv1);
-            f16vec2 vb0 = pf_e4m3_pair_to_f16x2(bv2);
-            f16vec2 vb1 = pf_e4m3_pair_to_f16x2(bv3);
-#endif
+            f16vec2 va0, va1, vb0, vb1;
+            pf_load_v_2x2tiles(v_rva0, v_rva1, d_sg_base, cm_c, va0, va1, vb0, vb1);
             if (vr0_raw >= pc.n_kv) { va0 = f16vec2(float16_t(0.0)); va1 = f16vec2(float16_t(0.0)); }
             if (vr1_raw >= pc.n_kv) { vb0 = f16vec2(float16_t(0.0)); vb1 = f16vec2(float16_t(0.0)); }
 
@@ -2122,22 +2059,9 @@ void main() {
     [[dont_unroll]] for (uint r = 0u; r < PF_SM_ROWS; ++r) {
         const uint rl    = sg * PF_SM_ROWS + r;
         const uint q_row = q0 + rl;
-        float ms = 1.0f;
-        float L  = Lf[r];
-        float M  = Mf[r];
-        if (q_row < pc.n_tokens) {
-            bool  has_sink;
-            float eff_sink;
-            get_sink_info(q_row, h_q, has_sink, eff_sink);
-            if (has_sink) {
-                float vs = 1.0f;
-                if (eff_sink > M) { ms = (M > -1.0e30f) ? exp(M - eff_sink) : 0.0f; }
-                else              { vs = exp(eff_sink - M); }
-                L = L * ms + vs;
-            }
-        }
+        const float invL = pf_compute_invl(q_row < pc.n_tokens, q_row, h_q, Mf[r], Lf[r]);
         if (lane == 0u) {
-            sh_eM[rl] = (L > 0.0f) ? (ms / L) : 0.0f;
+            sh_eM[rl] = invL;
         }
     }
     barrier();
@@ -2158,28 +2082,8 @@ void main() {
             const uint q_row = q0 + m * 8u + cm_r;
             if (q_row < pc.n_tokens) {
                 const uint base_elem = (q_row * pc.n_head_q + h_q) * HEAD_DIM + d_sg_base + cm_c;
-                vec2 v0 = vec2(OfMat[m][0][0], OfMat[m][0][1]);
-                vec2 v1 = vec2(OfMat[m][1][0], OfMat[m][1][1]);
-                if (do_qg32) {
-                    v0 /= (vec2(1.0f) + exp(-vec2(BufF32(pc.q_gate_va).d[base_elem],      BufF32(pc.q_gate_va).d[base_elem + 1u])));
-                    v1 /= (vec2(1.0f) + exp(-vec2(BufF32(pc.q_gate_va).d[base_elem + 8u], BufF32(pc.q_gate_va).d[base_elem + 9u])));
-                } else if (do_qg16) {
-                    vec2 g0 = vec2(unpackFloat2x16(BufU32(pc.q_gate_va).d[base_elem >> 1u]));
-                    vec2 g1 = vec2(unpackFloat2x16(BufU32(pc.q_gate_va).d[(base_elem + 8u) >> 1u]));
-                    v0 /= (vec2(1.0f) + exp(-g0));
-                    v1 /= (vec2(1.0f) + exp(-g1));
-                }
-                if (out_f16) {
-                    BufF16W(pc.out_va).d[base_elem + 0u] = float16_t(v0.x);
-                    BufF16W(pc.out_va).d[base_elem + 1u] = float16_t(v0.y);
-                    BufF16W(pc.out_va).d[base_elem + 8u] = float16_t(v1.x);
-                    BufF16W(pc.out_va).d[base_elem + 9u] = float16_t(v1.y);
-                } else {
-                    BufF32W(pc.out_va).d[base_elem + 0u] = v0.x;
-                    BufF32W(pc.out_va).d[base_elem + 1u] = v0.y;
-                    BufF32W(pc.out_va).d[base_elem + 8u] = v1.x;
-                    BufF32W(pc.out_va).d[base_elem + 9u] = v1.y;
-                }
+                pf_store_pair(base_elem, vec2(OfMat[m][0][0], OfMat[m][0][1]),
+                              vec2(OfMat[m][1][0], OfMat[m][1][1]), do_qg32, do_qg16, out_f16);
             }
         }
     } else {
@@ -2200,33 +2104,10 @@ void main() {
                 const uint rl    = sg * PF_SM_ROWS + r;
                 const uint q_row = q0 + rl;
                 if (q_row < pc.n_tokens) {
-                    float a = sh_sf[rl * PF_SF_STR + lane];
-                    float b = sh_sf[rl * PF_SF_STR + lane + 32u];
-                    float t0 = a + b; float t1 = a - b;
-                    a = t0; b = t1;
-                    [[unroll]] for (uint step = 1u; step < 32u; step <<= 1u) {
-                        float sa = subgroupShuffleXor(a, step);
-                        float sb = subgroupShuffleXor(b, step);
-                        bool hi = (lane & step) != 0u;
-                        a = hi ? (sa - a) : (a + sa);
-                        b = hi ? (sb - b) : (b + sb);
-                    }
-                    a *= 0.125f; b *= 0.125f;
+                    const float a = sh_sf[rl * PF_SF_STR + lane];
+                    const float b = sh_sf[rl * PF_SF_STR + lane + 32u];
                     const uint base = (q_row * pc.n_head_q + h_q) * HEAD_DIM + half_i * 64u;
-                    if (do_qg32) {
-                        a /= (1.0f + exp(-BufF32(pc.q_gate_va).d[base + lane]));
-                        b /= (1.0f + exp(-BufF32(pc.q_gate_va).d[base + lane + 32u]));
-                    } else if (do_qg16) {
-                        a /= (1.0f + exp(-float(BufF16(pc.q_gate_va).d[base + lane])));
-                        b /= (1.0f + exp(-float(BufF16(pc.q_gate_va).d[base + lane + 32u])));
-                    }
-                    if (out_f16) {
-                        BufF16W(pc.out_va).d[base + lane]       = float16_t(a);
-                        BufF16W(pc.out_va).d[base + lane + 32u] = float16_t(b);
-                    } else {
-                        BufF32W(pc.out_va).d[base + lane]       = a;
-                        BufF32W(pc.out_va).d[base + lane + 32u] = b;
-                    }
+                    pf_fwht64_qgate_store(a, b, base, lane, do_qg32, do_qg16, out_f16);
                 }
             }
         }
@@ -2296,16 +2177,7 @@ void main() {
             const uint q_tok = wg_t0 + (ql / gqa);
             const uint h_q   = h_kv * gqa + (ql % gqa);
             uint64_t qva = pc.q_va + uint64_t(q_tok) * uint64_t(pc.q_nb1) + uint64_t(h_q) * uint64_t(pc.q_nb2);
-            vec4 qf;
-            if (q_is_f16) {
-                qf = vec4(BufF16V4(qva).d[d4 >> 2u]) * q_sc;
-            } else if ((qva & 15ul) == 0ul) {
-                qf = BufVec4R(qva).d[d4 >> 2u] * q_sc;
-            } else {
-                BufF32 qb = BufF32(qva);
-                qf = vec4(qb.d[d4 + 0u], qb.d[d4 + 1u], qb.d[d4 + 2u], qb.d[d4 + 3u]) * q_sc;
-            }
-            qv = f16vec4(clamp(qf, vec4(-65504.0f), vec4(65504.0f)));
+            qv = pf_load_q_f16vec4(qva, d4, q_is_f16, q_sc);
         }
         const uint ql_sw = ql ^ ((d4 & 4u) << 1u);
         sh4_q[(d4 + 0u) * PF4_BR + ql_sw] = qv.x;
@@ -2381,39 +2253,8 @@ void main() {
 
         [[dont_unroll]] for (uint blk = 0u; blk < HEAD_DIM / 32u; ++blk) {
             const uint d32 = blk * 32u;
-#if KV_DTYPE_K == 2
-            const uint cidx = (d32 + cm_c) >> 1u;
-            uint pk0 = BufU32(k_rva).d[cidx +  0u];
-            uint pk1 = BufU32(k_rva).d[cidx +  4u];
-            uint pk2 = BufU32(k_rva).d[cidx +  8u];
-            uint pk3 = BufU32(k_rva).d[cidx + 12u];
-            f16vec2 k0 = unpackFloat2x16(pk0);
-            f16vec2 k1 = unpackFloat2x16(pk1);
-            f16vec2 k2 = unpackFloat2x16(pk2);
-            f16vec2 k3 = unpackFloat2x16(pk3);
-#elif KV_DTYPE_K == 4
-            const uint64_t bva = k_rva + uint64_t(blk) * 34ul;
-            const float16_t sc = BufF16(bva).d[0];
-            const uint qidx = cm_c >> 1u;
-            i8vec2 q0v = BufI8V2(bva + 2ul).d[qidx +  0u];
-            i8vec2 q1v = BufI8V2(bva + 2ul).d[qidx +  4u];
-            i8vec2 q2v = BufI8V2(bva + 2ul).d[qidx +  8u];
-            i8vec2 q3v = BufI8V2(bva + 2ul).d[qidx + 12u];
-            f16vec2 k0 = f16vec2(q0v) * sc;
-            f16vec2 k1 = f16vec2(q1v) * sc;
-            f16vec2 k2 = f16vec2(q2v) * sc;
-            f16vec2 k3 = f16vec2(q3v) * sc;
-#else
-            const uint cidx = (d32 + cm_c) >> 1u;
-            uint16_t b0 = BufU16(k_rva).d[cidx +  0u];
-            uint16_t b1 = BufU16(k_rva).d[cidx +  4u];
-            uint16_t b2 = BufU16(k_rva).d[cidx +  8u];
-            uint16_t b3 = BufU16(k_rva).d[cidx + 12u];
-            f16vec2 k0 = pf_e4m3_pair_to_f16x2(b0);
-            f16vec2 k1 = pf_e4m3_pair_to_f16x2(b1);
-            f16vec2 k2 = pf_e4m3_pair_to_f16x2(b2);
-            f16vec2 k3 = pf_e4m3_pair_to_f16x2(b3);
-#endif
+            f16vec2 k0, k1, k2, k3;
+            pf_load_k_4tiles(k_rva, blk, cm_c, k0, k1, k2, k3);
             coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Km0, Km1, Km2, Km3;
             Km0[0] = k0.x; Km0[1] = k0.y;
             Km1[0] = k1.x; Km1[1] = k1.y;
@@ -2568,43 +2409,8 @@ void main() {
             const uint vr1_raw = kv0 + k16 + 8u + cm_r;
             const uint64_t v_rva0 = v_head_va + uint64_t(min(vr0_raw, kv_last)) * uint64_t(pc.ext_v_nb1);
             const uint64_t v_rva1 = v_head_va + uint64_t(min(vr1_raw, kv_last)) * uint64_t(pc.ext_v_nb1);
-
-#if KV_DTYPE_V == 2
-            const uint vidx = (d_sg_base + cm_c) >> 1u;
-            uint pv0 = BufU32(v_rva0).d[vidx + 0u];
-            uint pv1 = BufU32(v_rva0).d[vidx + 4u];
-            uint pv2 = BufU32(v_rva1).d[vidx + 0u];
-            uint pv3 = BufU32(v_rva1).d[vidx + 4u];
-            f16vec2 va0 = unpackFloat2x16(pv0);
-            f16vec2 va1 = unpackFloat2x16(pv1);
-            f16vec2 vb0 = unpackFloat2x16(pv2);
-            f16vec2 vb1 = unpackFloat2x16(pv3);
-#elif KV_DTYPE_V == 4
-            const uint v_blk_off = (d_sg_base >> 5u) * 34u;
-            const uint v_qidx    = ((d_sg_base & 31u) + cm_c) >> 1u;
-            const uint64_t vb0a  = v_rva0 + uint64_t(v_blk_off);
-            const uint64_t vb1a  = v_rva1 + uint64_t(v_blk_off);
-            const float16_t sc0  = BufF16(vb0a).d[0];
-            const float16_t sc1  = BufF16(vb1a).d[0];
-            i8vec2 q0a = BufI8V2(vb0a + 2ul).d[v_qidx + 0u];
-            i8vec2 q1a = BufI8V2(vb0a + 2ul).d[v_qidx + 4u];
-            i8vec2 q0b = BufI8V2(vb1a + 2ul).d[v_qidx + 0u];
-            i8vec2 q1b = BufI8V2(vb1a + 2ul).d[v_qidx + 4u];
-            f16vec2 va0 = f16vec2(q0a) * sc0;
-            f16vec2 va1 = f16vec2(q1a) * sc0;
-            f16vec2 vb0 = f16vec2(q0b) * sc1;
-            f16vec2 vb1 = f16vec2(q1b) * sc1;
-#else
-            const uint vidx = (d_sg_base + cm_c) >> 1u;
-            uint16_t bv0 = BufU16(v_rva0).d[vidx + 0u];
-            uint16_t bv1 = BufU16(v_rva0).d[vidx + 4u];
-            uint16_t bv2 = BufU16(v_rva1).d[vidx + 0u];
-            uint16_t bv3 = BufU16(v_rva1).d[vidx + 4u];
-            f16vec2 va0 = pf_e4m3_pair_to_f16x2(bv0);
-            f16vec2 va1 = pf_e4m3_pair_to_f16x2(bv1);
-            f16vec2 vb0 = pf_e4m3_pair_to_f16x2(bv2);
-            f16vec2 vb1 = pf_e4m3_pair_to_f16x2(bv3);
-#endif
+            f16vec2 va0, va1, vb0, vb1;
+            pf_load_v_2x2tiles(v_rva0, v_rva1, d_sg_base, cm_c, va0, va1, vb0, vb1);
             if (vr0_raw >= k_end) { va0 = f16vec2(float16_t(0.0)); va1 = f16vec2(float16_t(0.0)); }
             if (vr1_raw >= k_end) { vb0 = f16vec2(float16_t(0.0)); vb1 = f16vec2(float16_t(0.0)); }
 
@@ -2663,25 +2469,12 @@ void main() {
 
     // Single-split epilogue: Sink + InvL + Optional FWHT64 + Optional QGate + Store
     [[dont_unroll]] for (uint r = 0u; r < PF4_SM_ROWS; ++r) {
-        const uint rl = sg * PF4_SM_ROWS + r;
-        float ms = 1.0f;
-        float L  = Lf[r];
-        float M  = Mf[r];
-        if (rl < n_q_wg) {
-            const uint q_tok = wg_t0 + (rl / gqa);
-            const uint h_q   = h_kv * gqa + (rl % gqa);
-            bool  has_sink;
-            float eff_sink;
-            get_sink_info(q_tok, h_q, has_sink, eff_sink);
-            if (has_sink) {
-                float vs = 1.0f;
-                if (eff_sink > M) { ms = (M > -1.0e30f) ? exp(M - eff_sink) : 0.0f; }
-                else              { vs = exp(eff_sink - M); }
-                L = L * ms + vs;
-            }
-        }
+        const uint rl    = sg * PF4_SM_ROWS + r;
+        const uint q_tok = wg_t0 + (rl / gqa);
+        const uint h_q   = h_kv * gqa + (rl % gqa);
+        const float invL = pf_compute_invl(rl < n_q_wg, q_tok, h_q, Mf[r], Lf[r]);
         if (lane == 0u) {
-            sh4_eM[rl] = (L > 0.0f) ? (ms / L) : 0.0f;
+            sh4_eM[rl] = invL;
         }
     }
     barrier();
@@ -2704,28 +2497,8 @@ void main() {
                 const uint q_tok = wg_t0 + (rl / gqa);
                 const uint h_q   = h_kv * gqa + (rl % gqa);
                 const uint base_elem = (q_tok * pc.n_head_q + h_q) * HEAD_DIM + d_sg_base + cm_c;
-                vec2 v0 = vec2(OfMat[m][0][0], OfMat[m][0][1]);
-                vec2 v1 = vec2(OfMat[m][1][0], OfMat[m][1][1]);
-                if (do_qg32) {
-                    v0 /= (vec2(1.0f) + exp(-vec2(BufF32(pc.q_gate_va).d[base_elem],      BufF32(pc.q_gate_va).d[base_elem + 1u])));
-                    v1 /= (vec2(1.0f) + exp(-vec2(BufF32(pc.q_gate_va).d[base_elem + 8u], BufF32(pc.q_gate_va).d[base_elem + 9u])));
-                } else if (do_qg16) {
-                    vec2 g0 = vec2(unpackFloat2x16(BufU32(pc.q_gate_va).d[base_elem >> 1u]));
-                    vec2 g1 = vec2(unpackFloat2x16(BufU32(pc.q_gate_va).d[(base_elem + 8u) >> 1u]));
-                    v0 /= (vec2(1.0f) + exp(-g0));
-                    v1 /= (vec2(1.0f) + exp(-g1));
-                }
-                if (out_f16) {
-                    BufF16W(pc.out_va).d[base_elem + 0u] = float16_t(v0.x);
-                    BufF16W(pc.out_va).d[base_elem + 1u] = float16_t(v0.y);
-                    BufF16W(pc.out_va).d[base_elem + 8u] = float16_t(v1.x);
-                    BufF16W(pc.out_va).d[base_elem + 9u] = float16_t(v1.y);
-                } else {
-                    BufF32W(pc.out_va).d[base_elem + 0u] = v0.x;
-                    BufF32W(pc.out_va).d[base_elem + 1u] = v0.y;
-                    BufF32W(pc.out_va).d[base_elem + 8u] = v1.x;
-                    BufF32W(pc.out_va).d[base_elem + 9u] = v1.y;
-                }
+                pf_store_pair(base_elem, vec2(OfMat[m][0][0], OfMat[m][0][1]),
+                              vec2(OfMat[m][1][0], OfMat[m][1][1]), do_qg32, do_qg16, out_f16);
             }
         }
     } else {
@@ -2747,40 +2520,16 @@ void main() {
                 if (rl < n_q_wg) {
                     const uint q_tok = wg_t0 + (rl / gqa);
                     const uint h_q   = h_kv * gqa + (rl % gqa);
-                    float a = sh4_sf[rl * PF4_SF_STR + lane];
-                    float b = sh4_sf[rl * PF4_SF_STR + lane + 32u];
-                    float t0 = a + b; float t1 = a - b;
-                    a = t0; b = t1;
-                    [[unroll]] for (uint step = 1u; step < 32u; step <<= 1u) {
-                        float sa = subgroupShuffleXor(a, step);
-                        float sb = subgroupShuffleXor(b, step);
-                        bool hi = (lane & step) != 0u;
-                        a = hi ? (sa - a) : (a + sa);
-                        b = hi ? (sb - b) : (b + sb);
-                    }
-                    a *= 0.125f; b *= 0.125f;
+                    const float a = sh4_sf[rl * PF4_SF_STR + lane];
+                    const float b = sh4_sf[rl * PF4_SF_STR + lane + 32u];
                     const uint base = (q_tok * pc.n_head_q + h_q) * HEAD_DIM + half_i * 64u;
-                    if (do_qg32) {
-                        a /= (1.0f + exp(-BufF32(pc.q_gate_va).d[base + lane]));
-                        b /= (1.0f + exp(-BufF32(pc.q_gate_va).d[base + lane + 32u]));
-                    } else if (do_qg16) {
-                        a /= (1.0f + exp(-float(BufF16(pc.q_gate_va).d[base + lane])));
-                        b /= (1.0f + exp(-float(BufF16(pc.q_gate_va).d[base + lane + 32u])));
-                    }
-                    if (out_f16) {
-                        BufF16W(pc.out_va).d[base + lane]       = float16_t(a);
-                        BufF16W(pc.out_va).d[base + lane + 32u] = float16_t(b);
-                    } else {
-                        BufF32W(pc.out_va).d[base + lane]       = a;
-                        BufF32W(pc.out_va).d[base + lane + 32u] = b;
-                    }
+                    pf_fwht64_qgate_store(a, b, base, lane, do_qg32, do_qg16, out_f16);
                 }
             }
         }
     }
 }
 #endif // PASS_MODE == 3 vs 4
-#endif // PASS_MODE == 0 vs 3/4
 
 #elif PASS_MODE == 1
 

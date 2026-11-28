@@ -581,7 +581,7 @@ struct agx_cdm_stream {
     agx_bo *         sense_barrier_bo = nullptr;
 
     // Wave 12: Lazy double-buffered CDM rings (ring 1 allocated on first async reset -> 0 overhead on B=1,
-    // 0-wait pipelined Inject -> Draft when GGML_AGX_ASYNC_INJECT=1!)
+    // 0-wait pipelined Inject -> Draft!)
     agx_bo *         ring_cmd[2]             = { nullptr, nullptr };
     agx_bo *         ring_ioto[2]            = { nullptr, nullptr };
     agx_bo *         ring_arg[2]             = { nullptr, nullptr };
@@ -699,40 +699,34 @@ void agx_cdm_stream_reset(agx_cdm_stream * s) {
         return;
     }
     if (s->in_flight_point != 0) {
-        static const bool no_double_ring = []() {
-            const char * v = std::getenv("GGML_AGX_NO_DOUBLE_RING");
-            return v && v[0] && v[0] != '0';
-        }();
         bool switched = false;
-        if (!no_double_ring) {
-            const uint32_t next_ring = s->cur_ring ^ 1u;
-            if (!s->ring_cmd[next_ring]) {
-                s->ring_cmd[next_ring]  = agx_bo_alloc(s->dev, s->ring_cmd_bytes,  AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-cmdstream-1");
-                s->ring_ioto[next_ring] = agx_bo_alloc(s->dev, s->ring_ioto_bytes, AGX_BO_EXEC | AGX_BO_ZERO,      "cdm-ioto-arena-1");
-                s->ring_arg[next_ring]  = agx_bo_alloc(s->dev, s->ring_arg_bytes,  AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-arg-ring-1");
-                if (s->ring_cmd[next_ring] && s->ring_ioto[next_ring] && s->ring_arg[next_ring]) {
-                    const uint64_t beg_hi = s->ring_arg[next_ring]->gpu_va >> 32;
-                    const uint64_t end_hi = (s->ring_arg[next_ring]->gpu_va + s->ring_arg[next_ring]->alloc_size - 1u) >> 32;
-                    s->ring_arg_single_hi32[next_ring] =
-                        s->ring_arg_single_hi32[0] && (beg_hi == end_hi) && (static_cast<uint32_t>(beg_hi) == s->arg_hi32_baked);
-                } else {
-                    agx_bo_free(s->dev, s->ring_arg[next_ring]);  s->ring_arg[next_ring]  = nullptr;
-                    agx_bo_free(s->dev, s->ring_ioto[next_ring]); s->ring_ioto[next_ring] = nullptr;
-                    agx_bo_free(s->dev, s->ring_cmd[next_ring]);  s->ring_cmd[next_ring]  = nullptr;
-                }
+        const uint32_t next_ring = s->cur_ring ^ 1u;
+        if (!s->ring_cmd[next_ring]) {
+            s->ring_cmd[next_ring]  = agx_bo_alloc(s->dev, s->ring_cmd_bytes,  AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-cmdstream-1");
+            s->ring_ioto[next_ring] = agx_bo_alloc(s->dev, s->ring_ioto_bytes, AGX_BO_EXEC | AGX_BO_ZERO,      "cdm-ioto-arena-1");
+            s->ring_arg[next_ring]  = agx_bo_alloc(s->dev, s->ring_arg_bytes,  AGX_BO_CMDSTREAM | AGX_BO_ZERO, "cdm-arg-ring-1");
+            if (s->ring_cmd[next_ring] && s->ring_ioto[next_ring] && s->ring_arg[next_ring]) {
+                const uint64_t beg_hi = s->ring_arg[next_ring]->gpu_va >> 32;
+                const uint64_t end_hi = (s->ring_arg[next_ring]->gpu_va + s->ring_arg[next_ring]->alloc_size - 1u) >> 32;
+                s->ring_arg_single_hi32[next_ring] =
+                    s->ring_arg_single_hi32[0] && (beg_hi == end_hi) && (static_cast<uint32_t>(beg_hi) == s->arg_hi32_baked);
+            } else {
+                agx_bo_free(s->dev, s->ring_arg[next_ring]);  s->ring_arg[next_ring]  = nullptr;
+                agx_bo_free(s->dev, s->ring_ioto[next_ring]); s->ring_ioto[next_ring] = nullptr;
+                agx_bo_free(s->dev, s->ring_cmd[next_ring]);  s->ring_cmd[next_ring]  = nullptr;
             }
-            if (s->ring_cmd[next_ring]) {
-                if (s->ring_in_flight[next_ring] != 0) {
-                    agx_cdm_wait_timeline_adaptive(s, s->ring_in_flight[next_ring]);
-                    s->ring_in_flight[next_ring] = 0;
-                }
-                s->cur_ring           = next_ring;
-                s->cmd_bo             = s->ring_cmd[next_ring];
-                s->ioto_bo            = s->ring_ioto[next_ring];
-                s->arg_bo             = s->ring_arg[next_ring];
-                s->arg_bo_single_hi32 = s->ring_arg_single_hi32[next_ring];
-                switched              = true;
+        }
+        if (s->ring_cmd[next_ring]) {
+            if (s->ring_in_flight[next_ring] != 0) {
+                agx_cdm_wait_timeline_adaptive(s, s->ring_in_flight[next_ring]);
+                s->ring_in_flight[next_ring] = 0;
             }
+            s->cur_ring           = next_ring;
+            s->cmd_bo             = s->ring_cmd[next_ring];
+            s->ioto_bo            = s->ring_ioto[next_ring];
+            s->arg_bo             = s->ring_arg[next_ring];
+            s->arg_bo_single_hi32 = s->ring_arg_single_hi32[next_ring];
+            switched              = true;
         }
         if (!switched) {
             agx_cdm_wait(s, nullptr);
@@ -1303,12 +1297,8 @@ static inline void agx_update_asymmetric_ema(double & ema, double sample_us) {
 
 #if defined(__linux__) && defined(__aarch64__)
 static void agx_pin_decode_thread_once() {
-    static const bool no_pin = []() {
-        const char * v = std::getenv("GGML_AGX_NO_PIN_DECODE");
-        return v && v[0] && v[0] != '0';
-    }();
     static thread_local bool tl_pinned = false;
-    if (tl_pinned || no_pin) {
+    if (tl_pinned) {
         return;
     }
     tl_pinned = true;
@@ -1364,64 +1354,17 @@ static void agx_pin_decode_thread_once() {
 #endif
 
 static int agx_cdm_wait_timeline_adaptive(agx_cdm_stream * s, uint64_t pt) {
-    // GGML_AGX_WAIT_MODE:
-    //   wfe   (default on Linux aarch64): ARM64 clock-gated `sevl; wfe; wfe` + tight tail + prefill sleep
-    //         Prevents Linux schedutil PELT P-core clock collapse (4.104 -> 1.260 GHz) after >5 ms sleep!
-    //   block : original blocking DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT
-    //   spin  : pure non-blocking yield poll
-    static const int wait_mode = []() {
-        const char * m = std::getenv("GGML_AGX_WAIT_MODE");
-        if (m && m[0]) {
-            if (std::strcmp(m, "block") == 0) return 1;
-            if (std::strcmp(m, "spin")  == 0) return 2;
-            if (std::strcmp(m, "wfe")   == 0) return 0;
-        }
 #if defined(__linux__) && defined(__aarch64__)
-        return 0;
-#else
-        return 1;
-#endif
-    }();
-
-    if (wait_mode == 1) {
-        return agx_drm_wait_timeline(s->dev, pt, UINT64_MAX);
-    }
+    // ARM64 clock-gated `sevl; wfe; wfe` + tight tail + prefill sleep:
+    // prevents Linux schedutil PELT P-core clock collapse (4.104 -> 1.260 GHz) after >5 ms sleep.
+    constexpr int64_t sleep_min_est_us = 100000;
+    constexpr int64_t warm_margin_us   = 6000;
+    constexpr int64_t tight_tail_us    = 350;
+    constexpr int64_t subms_spin_us    = 600;
 
     auto is_not_ready = [](int r) -> bool {
         return r == -ETIME || r == -ETIMEDOUT;
     };
-
-    if (wait_mode == 2) {
-        for (;;) {
-            const int r = agx_drm_wait_timeline(s->dev, pt, 0u);
-            if (!is_not_ready(r)) {
-                return r;
-            }
-#if defined(__aarch64__)
-            for (int y = 0; y < 32; ++y) {
-                __asm__ __volatile__("yield" ::: "memory");
-            }
-#endif
-        }
-    }
-
-#if defined(__linux__) && defined(__aarch64__)
-    static const int64_t sleep_min_est_us = []() -> int64_t {
-        const char * v = std::getenv("GGML_AGX_SLEEP_MIN_EST_US");
-        return (v && v[0]) ? std::atoll(v) : 100000;
-    }();
-    static const int64_t warm_margin_us = []() -> int64_t {
-        const char * v = std::getenv("GGML_AGX_WARM_MARGIN_US");
-        return (v && v[0]) ? std::atoll(v) : 6000;
-    }();
-    static const int64_t tight_tail_us = []() -> int64_t {
-        const char * v = std::getenv("GGML_AGX_TIGHT_TAIL_US");
-        return (v && v[0]) ? std::atoll(v) : 350;
-    }();
-    static const int64_t subms_spin_us = []() -> int64_t {
-        const char * v = std::getenv("GGML_AGX_SUBMS_SPIN_US");
-        return (v && v[0]) ? std::atoll(v) : 600;
-    }();
 
     agx_pin_decode_thread_once();
 
@@ -1495,13 +1438,6 @@ static inline void agx_clean_dcache_range(const void * ptr, size_t bytes) {
         return;
     }
 #if defined(__aarch64__)
-    static const bool no_clean = []() {
-        const char * v = std::getenv("GGML_AGX_NO_DC_CVAC");
-        return v && v[0] && v[0] != '0';
-    }();
-    if (no_clean) {
-        return;
-    }
     static const size_t dline = []() -> size_t {
         uint64_t ctr = 0;
         __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
@@ -1734,8 +1670,7 @@ bool agx_cdm_is_empty(const agx_cdm_stream * s) {
 }
 
 bool agx_cdm_replay_enabled() {
-    const char * v = std::getenv("GGML_AGX_NO_REPLAY");
-    return !(v && v[0] && v[0] != '0');
+    return true;
 }
 
 uint64_t agx_cdm_stream_record_gen(const agx_cdm_stream * s) {

@@ -29,3506 +29,7 @@
 // `ggml_backend_graph_compute` call with interval-based RAW hazard tracking
 // (TLA+-verified `AGX_BARRIER_NONE` vs `AGX_BARRIER_STRONG_USC`).
 
-// ----------------------------------------------------------------------------
-// 1. Generic 4D Strided Binary Elementwise Kernel (ADD, SUB, MUL, DIV)
-// ----------------------------------------------------------------------------
-static const char * k_glsl_bin_op = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t a_va;
-    uint64_t b_va;
-    uint64_t d_va;
-    uint     ne0, ne1, ne2, ne3;
-    uint     ne00, ne01, ne02, ne03;
-    uint     ne10, ne11, ne12, ne13;
-    uint     nb00, nb01, nb02, nb03; // in floats (bytes / 4)
-    uint     nb10, nb11, nb12, nb13; // in floats
-    uint     nb0,  nb1,  nb2,  nb3;  // in floats
-    uint     op_kind; // low 8 bits: 0=ADD,1=SUB,2=MUL,3=DIV,4=(a+b)*p0+p1,5=a*sigmoid(b); 0x100=flat vec4; 0x200=3D bcast vec4
-    uint     total;
-    float    p0;
-    float    p1;
-} pc;
-
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if ((pc.op_kind & 0x300u) != 0u) {
-        vec4 a, b;
-        uint out_off4;
-        if ((pc.op_kind & 0x100u) != 0u) {
-            if (idx >= (pc.total >> 2u)) return;
-            a = ConstBufVec4(pc.a_va).v[idx];
-            b = ConstBufVec4(pc.b_va).v[idx];
-            out_off4 = idx;
-        } else {
-            const uint ne0_4 = pc.ne0 >> 2u;
-            const uint i1    = gl_WorkGroupID.y;
-            const uint i2    = gl_WorkGroupID.z;
-            if (idx >= ne0_4 || i1 >= pc.ne1 || i2 >= pc.ne2) return;
-            out_off4 = (i2 * pc.ne1 + i1) * ne0_4 + idx;
-            a = ConstBufVec4(pc.a_va).v[out_off4];
-            const uint bi1 = (pc.ne11 > 1u) ? i1 : 0u;
-            const uint bi2 = (pc.ne12 > 1u) ? i2 : 0u;
-            if (pc.ne10 > 1u) {
-                b = ConstBufVec4(pc.b_va).v[(bi2 * pc.ne11 + bi1) * ne0_4 + idx];
-            } else {
-                b = vec4(ConstBufF32(pc.b_va).v[bi2 * pc.ne11 + bi1]);
-            }
-        }
-        uint op = pc.op_kind & 0xFFu;
-        vec4 r;
-        if      (op == 0u) r = a + b;
-        else if (op == 1u) r = a - b;
-        else if (op == 2u) r = a * b;
-        else if (op == 3u) r = a / b;
-        else if (op == 4u) r = (a + b) * pc.p0 + pc.p1;
-        else               r = a / (vec4(1.0) + exp(-b));
-        BufVec4(pc.d_va).v[out_off4] = r;
-        return;
-    }
-    if (idx >= pc.total) return;
-
-    uint i0 = idx % pc.ne0;
-    uint t1 = idx / pc.ne0;
-    uint i1 = t1 % pc.ne1;
-    uint t2 = t1 / pc.ne1;
-    uint i2 = t2 % pc.ne2;
-    uint i3 = t2 / pc.ne2;
-
-    uint a_idx = (i0 % pc.ne00) * pc.nb00 + (i1 % pc.ne01) * pc.nb01 +
-                 (i2 % pc.ne02) * pc.nb02 + (i3 % pc.ne03) * pc.nb03;
-    uint b_idx = (i0 % pc.ne10) * pc.nb10 + (i1 % pc.ne11) * pc.nb11 +
-                 (i2 % pc.ne12) * pc.nb12 + (i3 % pc.ne13) * pc.nb13;
-    uint d_idx = i0 * pc.nb0 + i1 * pc.nb1 + i2 * pc.nb2 + i3 * pc.nb3;
-
-    float a = ConstBufF32(pc.a_va).v[a_idx];
-    float b = ConstBufF32(pc.b_va).v[b_idx];
-    float r;
-    if      (pc.op_kind == 0u) r = a + b;
-    else if (pc.op_kind == 1u) r = a - b;
-    else if (pc.op_kind == 2u) r = a * b;
-    else if (pc.op_kind == 3u) r = a / b;
-    else if (pc.op_kind == 4u) r = (a + b) * pc.p0 + pc.p1;
-    else                       r = a / (1.0 + exp(-b));
-    BufF32(pc.d_va).v[d_idx] = r;
-}
-)GLSL";
-
-struct bin_op_push {
-    uint64_t a_va, b_va, d_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t ne00, ne01, ne02, ne03;
-    uint32_t ne10, ne11, ne12, ne13;
-    uint32_t nb00, nb01, nb02, nb03;
-    uint32_t nb10, nb11, nb12, nb13;
-    uint32_t nb0, nb1, nb2, nb3;
-    uint32_t op_kind, total;
-    float    p0, p1;
-};
-static_assert(sizeof(bin_op_push) <= AGX_MAX_PUSH_BYTES, "bin_op_push > 256B");
-
-// ----------------------------------------------------------------------------
-// 2. Generic 4D Strided Unary / Scale / Clamp / Fill Kernel
-// ----------------------------------------------------------------------------
-static const char * k_glsl_unary_op = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t a_va;
-    uint64_t d_va;
-    uint     ne0, ne1, ne2, ne3;
-    uint     nb00, nb01, nb02, nb03;
-    uint     nb0,  nb1,  nb2,  nb3;
-    uint     op_kind;
-    uint     total;
-    float    p0;
-    float    p1;
-} pc;
-
-// op_kind codes:
-// 0=SCALE(x*p0+p1), 1=CLAMP(p0,p1), 2=SQR, 3=SQRT, 4=LOG, 5=SIN, 6=COS, 7=FILL(p0),
-// 10=ABS, 11=SGN, 12=NEG, 13=STEP, 14=TANH, 15=ELU, 16=RELU, 17=SIGMOID,
-// 18=GELU, 19=GELU_QUICK, 20=SILU, 21=EXP, 22=EXPM1, 23=SOFTPLUS, 24=GELU_ERF,
-// 25=FLOOR, 26=CEIL, 27=ROUND, 28=TRUNC, 29=HARDSWISH, 30=HARDSIGMOID
-float erf_approx(float x) {
-    float s = (x < 0.0) ? -1.0 : 1.0;
-    float a = abs(x);
-    float t = 1.0 / (1.0 + 0.3275911 * a);
-    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
-    return s * y;
-}
-
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= pc.total) return;
-
-    uint i0 = idx % pc.ne0;
-    uint t1 = idx / pc.ne0;
-    uint i1 = t1 % pc.ne1;
-    uint t2 = t1 / pc.ne1;
-    uint i2 = t2 % pc.ne2;
-    uint i3 = t2 / pc.ne2;
-
-    uint d_idx = i0 * pc.nb0 + i1 * pc.nb1 + i2 * pc.nb2 + i3 * pc.nb3;
-    if (pc.op_kind == 7u) {
-        BufF32(pc.d_va).v[d_idx] = pc.p0;
-        return;
-    }
-    if (pc.op_kind == 8u) {
-        BufF32(pc.d_va).v[d_idx] = pc.p0 + float(idx) * pc.p1;
-        return;
-    }
-
-    uint a_idx = i0 * pc.nb00 + i1 * pc.nb01 + i2 * pc.nb02 + i3 * pc.nb03;
-    float x = ConstBufF32(pc.a_va).v[a_idx];
-    float r = x;
-
-    switch (pc.op_kind) {
-        case 0u:  r = x * pc.p0 + pc.p1; break;
-        case 1u:  r = clamp(x, pc.p0, pc.p1); break;
-        case 2u:  r = x * x; break;
-        case 3u:  r = sqrt(x); break;
-        case 4u:  r = log(x); break;
-        case 5u:  r = sin(x); break;
-        case 6u:  r = cos(x); break;
-        case 10u: r = abs(x); break;
-        case 11u: r = (x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : 0.0); break;
-        case 12u: r = -x; break;
-        case 13u: r = (x > 0.0) ? 1.0 : 0.0; break;
-        case 14u: r = tanh(x); break;
-        case 15u: r = (x > 0.0) ? x : exp(x) - 1.0; break;
-        case 16u: r = max(x, 0.0); break;
-        case 17u: r = 1.0 / (1.0 + exp(-x)); break;
-        case 18u: r = 0.5 * x * (1.0 + tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x))); break;
-        case 19u: r = x / (1.0 + exp(-1.702 * x)); break;
-        case 20u: r = x / (1.0 + exp(-x)); break;
-        case 21u: r = exp(x); break;
-        case 22u: r = exp(x) - 1.0; break;
-        case 23u: {
-            // Exact softplus = max(x, 0) + log1p(exp(-|x|)) without 1+t cancellation
-            // (immune to fast-math folding (1+t)-1 -> t for x in [-16.6, -16.0]).
-            float t = exp(-abs(x));
-            float lp = (t < 0.05)
-                ? (t * (1.0 + t * (-0.5 + t * (0.3333333333 + t * (-0.25 + t * 0.2)))))
-                : log(1.0 + t);
-            r = max(x, 0.0) + lp;
-        } break;
-        case 24u: r = 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865475)); break;
-        case 25u: r = floor(x); break;
-        case 26u: r = ceil(x); break;
-        case 27u: r = roundEven(x); break;
-        case 28u: r = trunc(x); break;
-        case 29u: r = x * clamp(x + 3.0, 0.0, 6.0) / 6.0; break;
-        case 30u: r = clamp(x + 3.0, 0.0, 6.0) / 6.0; break;
-        default:  r = x; break;
-    }
-    BufF32(pc.d_va).v[d_idx] = r;
-}
-)GLSL";
-
-struct unary_op_push {
-    uint64_t a_va, d_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t nb00, nb01, nb02, nb03;
-    uint32_t nb0, nb1, nb2, nb3;
-    uint32_t op_kind, total;
-    float    p0, p1;
-};
-static_assert(sizeof(unary_op_push) <= AGX_MAX_PUSH_BYTES, "unary_op_push > 256B");
-
-// ----------------------------------------------------------------------------
-// 3. Generic Strided Copy / Cast / Contiguous Kernel (F32/F16/BF16/I32)
-// ----------------------------------------------------------------------------
-static const char * k_glsl_cpy_cast = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufU16 { uint16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ConstBufU16 { uint16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufF16 { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ConstBufF16 { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) buffer BufUvec2 { uvec2 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufUvec2 { uvec2 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufUvec4 { uvec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4 v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t src_va;
-    uint64_t dst_va;
-    uint     ne0, ne1, ne2, ne3;         // src logical shape
-    uint     d_ne0, d_ne1, d_ne2, d_ne3; // dst logical shape
-    uint     s_nb0, s_nb1, s_nb2, s_nb3; // byte strides
-    uint     d_nb0, d_nb1, d_nb2, d_nb3; // byte strides
-    uint     src_type; // 0=F32, 1=F16, 2=BF16, 3=I32
-    uint     dst_type; // 0=F32, 1=F16, 2=BF16, 3=I32
-    uint     total;
-    uint     d_is_linear; // 1=linear; 2=flat uvec4 copy; 3=flat F16->F32 vec4; 4=flat F32->F16 vec4
-} pc;
-
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (pc.d_is_linear >= 2u) {
-        if (idx >= (pc.total >> 2u)) return;
-        if (pc.d_is_linear == 2u) {
-            BufUvec4(pc.dst_va).v[idx] = ConstBufUvec4(pc.src_va).v[idx];
-        } else if (pc.d_is_linear == 3u) {
-            uvec2 p = ConstBufUvec2(pc.src_va).v[idx];
-            BufVec4(pc.dst_va).v[idx] = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
-        } else {
-            vec4 v = ConstBufVec4(pc.src_va).v[idx];
-            BufUvec2(pc.dst_va).v[idx] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
-        }
-        return;
-    }
-    if (idx >= pc.total) return;
-
-    uint i0 = idx % pc.ne0;
-    uint t1 = idx / pc.ne0;
-    uint i1 = t1 % pc.ne1;
-    uint t2 = t1 / pc.ne1;
-    uint i2 = t2 % pc.ne2;
-    uint i3 = t2 / pc.ne2;
-
-    uint64_t s_off = uint64_t(i0) * pc.s_nb0 + uint64_t(i1) * pc.s_nb1 +
-                     uint64_t(i2) * pc.s_nb2 + uint64_t(i3) * pc.s_nb3;
-    uint64_t d_off;
-    if (pc.d_is_linear != 0u) {
-        d_off = uint64_t(idx) * uint64_t(pc.d_nb0);
-    } else {
-        uint d0 = idx % pc.d_ne0;
-        uint u1 = idx / pc.d_ne0;
-        uint d1 = u1 % pc.d_ne1;
-        uint u2 = u1 / pc.d_ne1;
-        uint d2 = u2 % pc.d_ne2;
-        uint d3 = u2 / pc.d_ne2;
-        d_off = uint64_t(d0) * pc.d_nb0 + uint64_t(d1) * pc.d_nb1 +
-                uint64_t(d2) * pc.d_nb2 + uint64_t(d3) * pc.d_nb3;
-    }
-
-    // Exact bit-preserving copy when types match (I32/F16/BF16)
-    if (pc.src_type == 3u && pc.dst_type == 3u) {
-        BufI32(pc.dst_va + d_off).v[0] = ConstBufI32(pc.src_va + s_off).v[0];
-        return;
-    }
-    if ((pc.src_type == 1u && pc.dst_type == 1u) || (pc.src_type == 2u && pc.dst_type == 2u)) {
-        BufU16(pc.dst_va + d_off).v[0] = ConstBufU16(pc.src_va + s_off).v[0];
-        return;
-    }
-
-    float val = 0.0;
-    if      (pc.src_type == 0u) val = ConstBufF32(pc.src_va + s_off).v[0];
-    else if (pc.src_type == 1u) val = float(ConstBufF16(pc.src_va + s_off).v[0]);
-    else if (pc.src_type == 2u) val = uintBitsToFloat(uint(ConstBufU16(pc.src_va + s_off).v[0]) << 16u);
-    else                        val = float(ConstBufI32(pc.src_va + s_off).v[0]);
-
-    if      (pc.dst_type == 0u) BufF32(pc.dst_va + d_off).v[0] = val;
-    else if (pc.dst_type == 1u) BufF16(pc.dst_va + d_off).v[0] = float16_t(val);
-    else if (pc.dst_type == 2u) {
-        uint bits = floatBitsToUint(val);
-        uint rbit = 0x7FFFu + ((bits >> 16u) & 1u);
-        BufU16(pc.dst_va + d_off).v[0] = uint16_t((bits + rbit) >> 16u);
-    } else {
-        BufI32(pc.dst_va + d_off).v[0] = int(val);
-    }
-}
-)GLSL";
-
-struct cpy_cast_push {
-    uint64_t src_va, dst_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t d_ne0, d_ne1, d_ne2, d_ne3;
-    uint32_t s_nb0, s_nb1, s_nb2, s_nb3;
-    uint32_t d_nb0, d_nb1, d_nb2, d_nb3;
-    uint32_t src_type, dst_type, total, d_is_linear;
-};
-static_assert(sizeof(cpy_cast_push) <= AGX_MAX_PUSH_BYTES, "cpy_cast_push > 256B");
-
-// ----------------------------------------------------------------------------
-// 4. Generic Row-wise Norms & Reductions (RMS_NORM, NORM, L2_NORM, SUM_ROWS, MEAN, CUMSUM, ARGMAX)
-// ----------------------------------------------------------------------------
-static const char * k_glsl_row_reduce = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_control_flow_attributes : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufI32 { int v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t a_va;
-    uint64_t d_va;
-    uint64_t w_va; // optional 1D [ne0] weight for fused RMS_NORM * w
-    uint     ne0, ne1, ne2, ne3;
-    uint     nb01, nb02, nb03; // floats
-    uint     nb1,  nb2,  nb3;  // floats
-    uint     op_kind; // 0=RMS_NORM, 1=LAYER_NORM, 2=L2_NORM(exact 1/max(||x||,eps)), 3=SUM_ROWS, 4=MEAN, 5=CUMSUM, 6=ARGMAX, 7=ROW_SUM_NORM(x/(sum+eps)*scale)
-    float    eps;
-    float    scale;
-    uint     nb00;    // element stride along dim 0 in floats (0 or 1 = contiguous)
-} pc;
-
-shared float s_red[8];
-shared int   s_idx[8];
-
-float wg_sum(float val, uint sg_id, uint lane_id) {
-    float s = subgroupAdd(val);
-    if (lane_id == 0u) s_red[sg_id] = s;
-    barrier();
-    if (sg_id == 0u) {
-        float v = (lane_id < 8u) ? s_red[lane_id] : 0.0;
-        float t = subgroupAdd(v);
-        if (lane_id == 0u) s_red[0] = t;
-    }
-    barrier();
-    float res = s_red[0];
-    barrier();
-    return res;
-}
-
-void main() {
-    const uint row = gl_WorkGroupID.x;
-    const uint n_rows = pc.ne1 * pc.ne2 * pc.ne3;
-    if (row >= n_rows) return;
-
-    const uint i1 = row % pc.ne1;
-    const uint t2 = row / pc.ne1;
-    const uint i2 = t2 % pc.ne2;
-    const uint i3 = t2 / pc.ne2;
-
-    const uint a_base = i1 * pc.nb01 + i2 * pc.nb02 + i3 * pc.nb03;
-    const uint d_base = i1 * pc.nb1  + i2 * pc.nb2  + i3 * pc.nb3;
-
-    const uint tid     = gl_LocalInvocationID.x;
-    const uint sg_id   = tid >> 5u;
-    const uint lane_id = tid & 31u;
-    const uint D       = pc.ne0;
-
-    if (pc.op_kind == 0u) {
-        // RMS_NORM (with optional fused 1D weight multiply & optional dim-0 stride for CONT(VIEW_3D) absorption)
-        const uint s0 = (pc.nb00 > 1u) ? pc.nb00 : 1u;
-        const bool v4_ok = (s0 == 1u) && ((D & 3u) == 0u) && (((a_base | d_base) & 3u) == 0u) &&
-                           (((pc.a_va | pc.d_va | pc.w_va) & 15ul) == 0ul);
-        if (v4_ok) {
-            const uint D4 = D >> 2u;
-            const uint a4 = a_base >> 2u;
-            const uint d4 = d_base >> 2u;
-            ConstBufVec4 ab = ConstBufVec4(pc.a_va);
-            BufVec4      db = BufVec4(pc.d_va);
-            if (D4 <= 1024u) {
-                vec4 rx[4];
-                float ss = 0.0;
-                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                    uint i = tid + k * 256u;
-                    vec4 x = (i < D4) ? ab.v[a4 + i] : vec4(0.0);
-                    rx[k] = x;
-                    ss += dot(x, x);
-                }
-                float sc = inversesqrt(wg_sum(ss, sg_id, lane_id) / float(D) + pc.eps);
-                if (pc.w_va != 0ul) {
-                    ConstBufVec4 wb = ConstBufVec4(pc.w_va);
-                    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                        uint i = tid + k * 256u;
-                        if (i < D4) db.v[d4 + i] = (rx[k] * sc) * wb.v[i];
-                    }
-                } else {
-                    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                        uint i = tid + k * 256u;
-                        if (i < D4) db.v[d4 + i] = rx[k] * sc;
-                    }
-                }
-                return;
-            }
-            float ss = 0.0;
-            for (uint i = tid; i < D4; i += 256u) {
-                vec4 x = ab.v[a4 + i];
-                ss += dot(x, x);
-            }
-            float sc = inversesqrt(wg_sum(ss, sg_id, lane_id) / float(D) + pc.eps);
-            if (pc.w_va != 0ul) {
-                ConstBufVec4 wb = ConstBufVec4(pc.w_va);
-                for (uint i = tid; i < D4; i += 256u) {
-                    db.v[d4 + i] = (ab.v[a4 + i] * sc) * wb.v[i];
-                }
-            } else {
-                for (uint i = tid; i < D4; i += 256u) {
-                    db.v[d4 + i] = ab.v[a4 + i] * sc;
-                }
-            }
-            return;
-        }
-        float ss = 0.0;
-        if (s0 == 1u) {
-            for (uint i = tid; i < D; i += 256u) {
-                float x = ConstBufF32(pc.a_va).v[a_base + i];
-                ss += x * x;
-            }
-        } else {
-            for (uint i = tid; i < D; i += 256u) {
-                float x = ConstBufF32(pc.a_va).v[a_base + i * s0];
-                ss += x * x;
-            }
-        }
-        float sc = inversesqrt(wg_sum(ss, sg_id, lane_id) / float(D) + pc.eps);
-        if (pc.w_va != 0ul) {
-            if (s0 == 1u) {
-                for (uint i = tid; i < D; i += 256u) {
-                    BufF32(pc.d_va).v[d_base + i] = (ConstBufF32(pc.a_va).v[a_base + i] * sc) * ConstBufF32(pc.w_va).v[i];
-                }
-            } else {
-                for (uint i = tid; i < D; i += 256u) {
-                    BufF32(pc.d_va).v[d_base + i] = (ConstBufF32(pc.a_va).v[a_base + i * s0] * sc) * ConstBufF32(pc.w_va).v[i];
-                }
-            }
-        } else {
-            if (s0 == 1u) {
-                for (uint i = tid; i < D; i += 256u) {
-                    BufF32(pc.d_va).v[d_base + i] = ConstBufF32(pc.a_va).v[a_base + i] * sc;
-                }
-            } else {
-                for (uint i = tid; i < D; i += 256u) {
-                    BufF32(pc.d_va).v[d_base + i] = ConstBufF32(pc.a_va).v[a_base + i * s0] * sc;
-                }
-            }
-        }
-    } else if (pc.op_kind == 1u) {
-        // LAYER_NORM
-        float s = 0.0;
-        for (uint i = tid; i < D; i += 256u) s += ConstBufF32(pc.a_va).v[a_base + i];
-        float mean = wg_sum(s, sg_id, lane_id) / float(D);
-        float ss = 0.0;
-        for (uint i = tid; i < D; i += 256u) {
-            float d = ConstBufF32(pc.a_va).v[a_base + i] - mean;
-            ss += d * d;
-        }
-        float sc = inversesqrt(wg_sum(ss, sg_id, lane_id) / float(D) + pc.eps);
-        for (uint i = tid; i < D; i += 256u) {
-            BufF32(pc.d_va).v[d_base + i] = (ConstBufF32(pc.a_va).v[a_base + i] - mean) * sc;
-        }
-    } else if (pc.op_kind == 2u) {
-        // Exact L2_NORM: x / max(||x||, eps) (no +eps bias when ||x|| == eps!)
-        float ss = 0.0;
-        for (uint i = tid; i < D; i += 256u) {
-            float x = ConstBufF32(pc.a_va).v[a_base + i];
-            ss += x * x;
-        }
-        float sc = 1.0 / max(sqrt(wg_sum(ss, sg_id, lane_id)), pc.eps);
-        for (uint i = tid; i < D; i += 256u) {
-            BufF32(pc.d_va).v[d_base + i] = ConstBufF32(pc.a_va).v[a_base + i] * sc;
-        }
-    } else if (pc.op_kind == 3u || pc.op_kind == 4u) {
-        // SUM_ROWS / MEAN
-        float s = 0.0;
-        for (uint i = tid; i < D; i += 256u) s += ConstBufF32(pc.a_va).v[a_base + i];
-        float tot = wg_sum(s, sg_id, lane_id);
-        if (tid == 0u) {
-            BufF32(pc.d_va).v[d_base] = (pc.op_kind == 4u) ? (tot / float(D)) : tot;
-        }
-    } else if (pc.op_kind == 5u) {
-        // CUMSUM (exact sequential in FP32 on thread 0 — D is small, e.g. 64 in DSpark)
-        if (tid == 0u) {
-            float acc = 0.0;
-            for (uint i = 0u; i < D; ++i) {
-                acc += ConstBufF32(pc.a_va).v[a_base + i];
-                BufF32(pc.d_va).v[d_base + i] = acc;
-            }
-        }
-    } else if (pc.op_kind == 6u) {
-        // ARGMAX (lower index wins ties)
-        float bv = uintBitsToFloat(0xFF800000u);
-        int   bi = 0x7FFFFFFF;
-        for (uint i = tid; i < D; i += 256u) {
-            float v = ConstBufF32(pc.a_va).v[a_base + i];
-            int  ii = int(i);
-            if (v > bv || (v == bv && ii < bi)) { bv = v; bi = ii; }
-        }
-        for (uint off = 16u; off > 0u; off >>= 1u) {
-            float ov = subgroupShuffleXor(bv, off);
-            int   oi = subgroupShuffleXor(bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if (lane_id == 0u) { s_red[sg_id] = bv; s_idx[sg_id] = bi; }
-        barrier();
-        if (sg_id == 0u) {
-            float v = (lane_id < 8u) ? s_red[lane_id] : uintBitsToFloat(0xFF800000u);
-            int   i = (lane_id < 8u) ? s_idx[lane_id] : 0x7FFFFFFF;
-            for (uint off = 16u; off > 0u; off >>= 1u) {
-                float ov = subgroupShuffleXor(v, off);
-                int   oi = subgroupShuffleXor(i, off);
-                if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
-            }
-            if (lane_id == 0u) BufI32(pc.d_va).v[d_base] = i;
-        }
-    } else if (pc.op_kind == 7u) {
-        // ROW_SUM_NORM: out[i] = a[i] * (scale / (sum(a) + eps))
-        float s = 0.0;
-        for (uint i = tid; i < D; i += 256u) s += ConstBufF32(pc.a_va).v[a_base + i];
-        float inv = pc.scale / (wg_sum(s, sg_id, lane_id) + pc.eps);
-        for (uint i = tid; i < D; i += 256u) {
-            BufF32(pc.d_va).v[d_base + i] = ConstBufF32(pc.a_va).v[a_base + i] * inv;
-        }
-    }
-}
-)GLSL";
-
-struct row_reduce_push {
-    uint64_t a_va, d_va, w_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t nb01, nb02, nb03;
-    uint32_t nb1, nb2, nb3;
-    uint32_t op_kind;
-    float    eps;
-    float    scale;
-    uint32_t nb00;
-};
-static_assert(sizeof(row_reduce_push) <= AGX_MAX_PUSH_BYTES, "row_reduce_push > 256B");
-
-// ----------------------------------------------------------------------------
-// 5. Generic Softmax (with optional F16/F32 mask, scale, ALiBi max_bias, sinks)
-// ----------------------------------------------------------------------------
-static const char * k_glsl_softmax = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ConstBufU16 { uint16_t v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t src_va;
-    uint64_t mask_va;
-    uint64_t sinks_va;
-    uint64_t dst_va;
-    uint     ne0, ne1, ne2, ne3;
-    uint     m_ne1, m_ne2, m_ne3;
-    uint     mask_is_f16;
-    float    scale;
-    float    max_bias;
-    float    m0, m1;
-    uint     n_head_log2;
-    uint     pad0;
-} pc;
-
-shared float s_red[8];
-
-float wg_max(float val, uint sg, uint ln) {
-    float m = subgroupMax(val);
-    if (ln == 0u) s_red[sg] = m;
-    barrier();
-    if (sg == 0u) {
-        float v = (ln < 8u) ? s_red[ln] : uintBitsToFloat(0xFF800000u);
-        float t = subgroupMax(v);
-        if (ln == 0u) s_red[0] = t;
-    }
-    barrier();
-    float res = s_red[0];
-    barrier();
-    return res;
-}
-
-float wg_sum(float val, uint sg, uint ln) {
-    float s = subgroupAdd(val);
-    if (ln == 0u) s_red[sg] = s;
-    barrier();
-    if (sg == 0u) {
-        float v = (ln < 8u) ? s_red[ln] : 0.0;
-        float t = subgroupAdd(v);
-        if (ln == 0u) s_red[0] = t;
-    }
-    barrier();
-    float res = s_red[0];
-    barrier();
-    return res;
-}
-
-float load_mask(uint m_base, uint i) {
-    if (pc.mask_va == 0ul) return 0.0;
-    if (pc.mask_is_f16 != 0u) {
-        return unpackHalf2x16(uint(ConstBufU16(pc.mask_va).v[m_base + i])).x;
-    }
-    return ConstBufF32(pc.mask_va).v[m_base + i];
-}
-
-void main() {
-    const uint row = gl_WorkGroupID.x;
-    const uint n_rows = pc.ne1 * pc.ne2 * pc.ne3;
-    if (row >= n_rows) return;
-
-    const uint i1 = row % pc.ne1;
-    const uint t2 = row / pc.ne1;
-    const uint i2 = t2 % pc.ne2;
-    const uint i3 = t2 / pc.ne2;
-
-    const uint base = row * pc.ne0;
-    const uint m_base = ((i3 % pc.m_ne3) * pc.m_ne2 + (i2 % pc.m_ne2)) * pc.m_ne1 * pc.ne0 + (i1 % pc.m_ne1) * pc.ne0;
-
-    float slope = 1.0;
-    if (pc.max_bias > 0.0) {
-        uint h = i2;
-        float b = (h < pc.n_head_log2) ? pc.m0 : pc.m1;
-        uint  e = (h < pc.n_head_log2) ? (h + 1u) : (2u * (h - pc.n_head_log2) + 1u);
-        slope = pow(b, float(e));
-    }
-
-    const uint tid = gl_LocalInvocationID.x;
-    const uint sg  = tid >> 5u;
-    const uint ln  = tid & 31u;
-
-    float maxv = uintBitsToFloat(0xFF800000u);
-    if (pc.sinks_va != 0ul) {
-        maxv = ConstBufF32(pc.sinks_va).v[i2];
-    }
-    for (uint i = tid; i < pc.ne0; i += 256u) {
-        float x = ConstBufF32(pc.src_va).v[base + i] * pc.scale + slope * load_mask(m_base, i);
-        maxv = max(maxv, x);
-    }
-    maxv = wg_max(maxv, sg, ln);
-
-    float sum_e = 0.0;
-    for (uint i = tid; i < pc.ne0; i += 256u) {
-        float x = ConstBufF32(pc.src_va).v[base + i] * pc.scale + slope * load_mask(m_base, i);
-        float e = (x <= -1e30 || maxv <= -1e30) ? 0.0 : exp(x - maxv);
-        BufF32(pc.dst_va).v[base + i] = e;
-        sum_e += e;
-    }
-    sum_e = wg_sum(sum_e, sg, ln);
-    if (pc.sinks_va != 0ul) {
-        float sv = ConstBufF32(pc.sinks_va).v[i2];
-        if (sv > -1e30 && maxv > -1e30) {
-            sum_e += exp(sv - maxv);
-        }
-    }
-    float inv_s = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
-    for (uint i = tid; i < pc.ne0; i += 256u) {
-        BufF32(pc.dst_va).v[base + i] *= inv_s;
-    }
-}
-)GLSL";
-
-struct softmax_push {
-    uint64_t src_va, mask_va, sinks_va, dst_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t m_ne1, m_ne2, m_ne3, mask_is_f16;
-    float    scale, max_bias, m0, m1;
-    uint32_t n_head_log2, pad0;
-};
-static_assert(sizeof(softmax_push) <= AGX_MAX_PUSH_BYTES, "softmax_push > 256B");
-
-// ----------------------------------------------------------------------------
-// 6. Generic GET_ROWS / SET_ROWS / ADD_ID / CONCAT / PAD / REPEAT / SSM_CONV / ROPE / ARGSORT / TOP_K / GLU
-// ----------------------------------------------------------------------------
-static const char * k_glsl_get_rows = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ConstBufU16 { uint16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufUvec2 { uvec2 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ConstBufI8 { int8_t v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t src_va;
-    uint64_t ids_va;
-    uint64_t dst_va;
-    uint     ne0, ne1, ne2, ne3;       // dst shape
-    uint     s_nb1, s_nb2, s_nb3;      // bytes
-    uint     i_nb0, i_nb1, i_nb2;      // bytes
-    uint     d_nb1, d_nb2, d_nb3;      // bytes
-    uint     wtype;                    // 0=F32, 1=F16, 2=BF16, 3=Q8_0_RAW, 4=Q8_0_8BLK, 5=I32
-    uint     pad0;
-} pc;
-
-void main() {
-    uint col = gl_GlobalInvocationID.x;
-    uint r1  = gl_WorkGroupID.y;
-    uint r23 = gl_WorkGroupID.z;
-    if (col >= pc.ne0 || r1 >= pc.ne1 || r23 >= pc.ne2 * pc.ne3) return;
-
-    uint i2 = r23 % pc.ne2;
-    uint i3 = r23 / pc.ne2;
-
-    uint64_t id_off = uint64_t(r1) * pc.i_nb0 + uint64_t(i2) * pc.i_nb1 + uint64_t(i3) * pc.i_nb2;
-    int row_id = ConstBufI32(pc.ids_va + id_off).v[0];
-    uint64_t s_row = pc.src_va + uint64_t(max(row_id, 0)) * pc.s_nb1 + uint64_t(i2) * pc.s_nb2 + uint64_t(i3) * pc.s_nb3;
-    uint64_t d_row = pc.dst_va + uint64_t(r1) * pc.d_nb1 + uint64_t(i2) * pc.d_nb2 + uint64_t(i3) * pc.d_nb3;
-
-    float v = 0.0;
-    if      (pc.wtype == 0u) v = ConstBufF32(s_row).v[col];
-    else if (pc.wtype == 1u) v = unpackHalf2x16(uint(ConstBufU16(s_row).v[col])).x;
-    else if (pc.wtype == 2u) v = uintBitsToFloat(uint(ConstBufU16(s_row).v[col]) << 16u);
-    else if (pc.wtype == 3u) {
-        uint blk = col >> 5u, off = col & 31u;
-        uint64_t bva = s_row + uint64_t(blk) * 34ul;
-        v = unpackHalf2x16(uint(ConstBufU16(bva).v[0])).x * float(ConstBufI8(bva + 2ul).v[off]);
-    } else if (pc.wtype == 4u) {
-        uint ch = col >> 8u, rem = col & 255u, blk = rem >> 5u;
-        uint64_t cva = s_row + uint64_t(ch) * 272ul;
-        v = unpackHalf2x16(uint(ConstBufU16(cva).v[blk])).x * float(ConstBufI8(cva + 16ul).v[rem]);
-    } else {
-        BufF32(d_row).v[col] = intBitsToFloat(ConstBufI32(s_row).v[col]);
-        return;
-    }
-    BufF32(d_row).v[col] = v;
-}
-)GLSL";
-
-struct get_rows_push {
-    uint64_t src_va, ids_va, dst_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t s_nb1, s_nb2, s_nb3;
-    uint32_t i_nb0, i_nb1, i_nb2;
-    uint32_t d_nb1, d_nb2, d_nb3;
-    uint32_t wtype, pad0;
-};
-static_assert(sizeof(get_rows_push) <= AGX_MAX_PUSH_BYTES, "get_rows_push > 256B");
-
-static const char * k_glsl_set_rows = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufI64 { int64_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufF16 { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufU16 { uint16_t v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t src_va;
-    uint64_t ids_va;
-    uint64_t dst_va;
-    uint     ne0, ne1, ne2, ne3; // src shape
-    uint     s_nb1, s_nb2, s_nb3;
-    uint     i_nb0, i_nb1, i_nb2;
-    uint     i_ne1, i_ne2;
-    uint     d_nb1, d_nb2, d_nb3;
-    uint     dst_type;   // 0=F32, 1=F16, 2=Q8_0, 4=F32 vec4, 5=Batched 1..4-col F32 vec4
-    uint     ids_is_i64; // 1=I64, 0=I32
-    uint     n_batch_srcs;
-    uint64_t src1_va;
-    uint64_t src2_va;
-    uint64_t src3_va;
-    uint64_t dst1_va;
-    uint64_t dst2_va;
-    uint64_t dst3_va;
-    uint     s1_nb1;
-    uint     s2_nb1;
-    uint     s3_nb1;
-    uint     pad0;
-} pc;
-
-void main() {
-    if (pc.dst_type == 5u) {
-        uint col4  = gl_GlobalInvocationID.x;
-        uint r1    = gl_WorkGroupID.y;
-        uint ne0_4 = pc.ne0 >> 2u;
-        if (col4 >= ne0_4 || r1 >= pc.ne1) return;
-        uint64_t id_off = uint64_t(r1) * uint64_t(pc.i_nb0);
-        int64_t dst_row = (pc.ids_is_i64 != 0u)
-            ? ConstBufI64(pc.ids_va + id_off).v[0]
-            : int64_t(ConstBufI32(pc.ids_va + id_off).v[0]);
-        if (dst_row < 0l) return;
-        uint64_t d_off = uint64_t(dst_row) * uint64_t(pc.d_nb1);
-        BufVec4(pc.dst_va + d_off).v[col4] =
-            ConstBufVec4(pc.src_va + uint64_t(r1) * uint64_t(pc.s_nb1)).v[col4];
-        if (pc.n_batch_srcs > 1u) {
-            BufVec4(pc.dst1_va + d_off).v[col4] =
-                ConstBufVec4(pc.src1_va + uint64_t(r1) * uint64_t(pc.s1_nb1)).v[col4];
-        }
-        if (pc.n_batch_srcs > 2u) {
-            BufVec4(pc.dst2_va + d_off).v[col4] =
-                ConstBufVec4(pc.src2_va + uint64_t(r1) * uint64_t(pc.s2_nb1)).v[col4];
-        }
-        if (pc.n_batch_srcs > 3u) {
-            BufVec4(pc.dst3_va + d_off).v[col4] =
-                ConstBufVec4(pc.src3_va + uint64_t(r1) * uint64_t(pc.s3_nb1)).v[col4];
-        }
-        return;
-    }
-
-    if (pc.dst_type == 4u) {
-        uint col4  = gl_GlobalInvocationID.x;
-        uint r1    = gl_WorkGroupID.y;
-        uint r23   = gl_WorkGroupID.z;
-        uint ne0_4 = pc.ne0 >> 2u;
-        if (col4 >= ne0_4 || r1 >= pc.ne1 || r23 >= pc.ne2 * pc.ne3) return;
-        uint i2 = r23 % pc.ne2;
-        uint i3 = r23 / pc.ne2;
-        uint64_t id_off = uint64_t(r1) * pc.i_nb0 + uint64_t(i2 % pc.i_ne1) * pc.i_nb1 + uint64_t(i3 % pc.i_ne2) * pc.i_nb2;
-        int64_t dst_row = (pc.ids_is_i64 != 0u)
-            ? ConstBufI64(pc.ids_va + id_off).v[0]
-            : int64_t(ConstBufI32(pc.ids_va + id_off).v[0]);
-        if (dst_row < 0l) return;
-        uint64_t s_row = pc.src_va + uint64_t(r1) * pc.s_nb1 + uint64_t(i2) * pc.s_nb2 + uint64_t(i3) * pc.s_nb3;
-        uint64_t d_row = pc.dst_va + uint64_t(dst_row) * pc.d_nb1 + uint64_t(i2) * pc.d_nb2 + uint64_t(i3) * pc.d_nb3;
-        BufVec4(d_row).v[col4] = ConstBufVec4(s_row).v[col4];
-        return;
-    }
-
-    uint col = gl_GlobalInvocationID.x;
-    uint r1  = gl_WorkGroupID.y;
-    uint r23 = gl_WorkGroupID.z;
-    if (col >= pc.ne0 || r1 >= pc.ne1 || r23 >= pc.ne2 * pc.ne3) return;
-
-    uint i2 = r23 % pc.ne2;
-    uint i3 = r23 / pc.ne2;
-    uint64_t id_off = uint64_t(r1) * pc.i_nb0 + uint64_t(i2 % pc.i_ne1) * pc.i_nb1 + uint64_t(i3 % pc.i_ne2) * pc.i_nb2;
-    int64_t dst_row = (pc.ids_is_i64 != 0u)
-        ? ConstBufI64(pc.ids_va + id_off).v[0]
-        : int64_t(ConstBufI32(pc.ids_va + id_off).v[0]);
-    if (dst_row < 0l) return;
-
-    uint64_t s_row = pc.src_va + uint64_t(r1) * pc.s_nb1 + uint64_t(i2) * pc.s_nb2 + uint64_t(i3) * pc.s_nb3;
-    uint64_t d_row = pc.dst_va + uint64_t(dst_row) * pc.d_nb1 + uint64_t(i2) * pc.d_nb2 + uint64_t(i3) * pc.d_nb3;
-    float val = ConstBufF32(s_row).v[col];
-    if (pc.dst_type == 0u) {
-        BufF32(d_row).v[col] = val;
-    } else if (pc.dst_type == 1u) {
-        BufF16(d_row).v[col] = float16_t(val);
-    } else {
-        // GGML_TYPE_Q8_0: 32-lane subgroup block quantization (ne0 % 32 == 0 => uniform per simdgroup)
-        float amax = subgroupMax(abs(val));
-        float d    = amax * (1.0 / 127.0);
-        float id   = (d != 0.0) ? (1.0 / d) : 0.0;
-        int   q    = clamp(int(round(val * id)), -127, 127);
-        uint  blk  = col >> 5u;
-        uint  lane = col & 31u;
-        uint64_t bva = d_row + uint64_t(blk) * 34ul;
-        if (lane == 0u) {
-            BufF16(bva).v[0] = float16_t(d);
-        }
-        int q_hi = subgroupShuffleXor(q, 1u);
-        if ((lane & 1u) == 0u) {
-            BufU16(bva + 2ul).v[lane >> 1u] =
-                uint16_t((uint(q) & 0xFFu) | ((uint(q_hi) & 0xFFu) << 8u));
-        }
-    }
-}
-)GLSL";
-
-struct set_rows_push {
-    uint64_t src_va, ids_va, dst_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t s_nb1, s_nb2, s_nb3;
-    uint32_t i_nb0, i_nb1, i_nb2;
-    uint32_t i_ne1, i_ne2;
-    uint32_t d_nb1, d_nb2, d_nb3;
-    uint32_t dst_type, ids_is_i64, n_batch_srcs;
-    uint64_t src1_va, src2_va, src3_va;
-    uint64_t dst1_va, dst2_va, dst3_va;
-    uint32_t s1_nb1, s2_nb1, s3_nb1, pad0;
-};
-static_assert(sizeof(set_rows_push) == 160u, "set_rows_push must match 160B GLSL layout");
-static_assert(sizeof(set_rows_push) <= AGX_MAX_PUSH_BYTES, "set_rows_push > 256B");
-
-static const char * k_glsl_concat_pad = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufU32 { uint v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufU32 { uint v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufUvec4 { uvec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4 v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t a_va;
-    uint64_t b_va;
-    uint64_t d_va;
-    uint     ne0, ne1, ne2, ne3; // dst shape
-    uint     a_ne0, a_ne1, a_ne2, a_ne3;
-    uint     a_nb0, a_nb1, a_nb2, a_nb3; // in 32-bit words
-    uint     b_nb0, b_nb1, b_nb2, b_nb3; // in 32-bit words
-    uint     mode; // 0=CONCAT(dim=p0), 1=PAD, 2=REPEAT, 3=fast 3D uvec4 CONCAT dim=1 (0 divides!)
-    uint     p0, p1, p2, p3;
-    uint     total;
-} pc;
-
-void main() {
-    if (pc.mode == 3u) {
-        const uint i0_4  = gl_GlobalInvocationID.x;
-        const uint ne0_4 = pc.ne0 >> 2u;
-        const uint i1    = gl_WorkGroupID.y;
-        const uint i2    = gl_WorkGroupID.z;
-        if (i0_4 >= ne0_4 || i1 >= pc.ne1 || i2 >= pc.ne2) return;
-        const uint d_off4 = (i2 * pc.ne1 + i1) * ne0_4 + i0_4;
-        if (i1 < pc.a_ne1) {
-            BufUvec4(pc.d_va).v[d_off4] = ConstBufUvec4(pc.a_va).v[(i2 * pc.a_ne1 + i1) * ne0_4 + i0_4];
-        } else {
-            const uint b_ne1 = pc.ne1 - pc.a_ne1;
-            BufUvec4(pc.d_va).v[d_off4] = ConstBufUvec4(pc.b_va).v[(i2 * b_ne1 + (i1 - pc.a_ne1)) * ne0_4 + i0_4];
-        }
-        return;
-    }
-
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= pc.total) return;
-
-    uint i0 = idx % pc.ne0;
-    uint t1 = idx / pc.ne0;
-    uint i1 = t1 % pc.ne1;
-    uint t2 = t1 / pc.ne1;
-    uint i2 = t2 % pc.ne2;
-    uint i3 = t2 / pc.ne2;
-
-    if (pc.mode == 0u) {
-        // CONCAT along dim pc.p0
-        uint c[4] = uint[4](i0, i1, i2, i3);
-        uint an[4] = uint[4](pc.a_ne0, pc.a_ne1, pc.a_ne2, pc.a_ne3);
-        if (c[pc.p0] < an[pc.p0]) {
-            uint off = c[0] * pc.a_nb0 + c[1] * pc.a_nb1 + c[2] * pc.a_nb2 + c[3] * pc.a_nb3;
-            BufU32(pc.d_va).v[idx] = ConstBufU32(pc.a_va).v[off];
-        } else {
-            c[pc.p0] -= an[pc.p0];
-            uint off = c[0] * pc.b_nb0 + c[1] * pc.b_nb1 + c[2] * pc.b_nb2 + c[3] * pc.b_nb3;
-            BufU32(pc.d_va).v[idx] = ConstBufU32(pc.b_va).v[off];
-        }
-    } else if (pc.mode == 1u) {
-        // PAD with left-pad (p0,p1,p2,p3)
-        if (i0 >= pc.p0 && i0 < pc.p0 + pc.a_ne0 &&
-            i1 >= pc.p1 && i1 < pc.p1 + pc.a_ne1 &&
-            i2 >= pc.p2 && i2 < pc.p2 + pc.a_ne2 &&
-            i3 >= pc.p3 && i3 < pc.p3 + pc.a_ne3) {
-            uint off = (i0 - pc.p0) * pc.a_nb0 + (i1 - pc.p1) * pc.a_nb1 +
-                       (i2 - pc.p2) * pc.a_nb2 + (i3 - pc.p3) * pc.a_nb3;
-            BufU32(pc.d_va).v[idx] = ConstBufU32(pc.a_va).v[off];
-        } else {
-            BufU32(pc.d_va).v[idx] = 0u;
-        }
-    } else {
-        // REPEAT
-        uint off = (i0 % pc.a_ne0) * pc.a_nb0 + (i1 % pc.a_ne1) * pc.a_nb1 +
-                   (i2 % pc.a_ne2) * pc.a_nb2 + (i3 % pc.a_ne3) * pc.a_nb3;
-        BufU32(pc.d_va).v[idx] = ConstBufU32(pc.a_va).v[off];
-    }
-}
-)GLSL";
-
-struct concat_pad_push {
-    uint64_t a_va, b_va, d_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t a_ne0, a_ne1, a_ne2, a_ne3;
-    uint32_t a_nb0, a_nb1, a_nb2, a_nb3;
-    uint32_t b_nb0, b_nb1, b_nb2, b_nb3;
-    uint32_t mode, p0, p1, p2, p3, total;
-};
-static_assert(sizeof(concat_pad_push) <= AGX_MAX_PUSH_BYTES, "concat_pad_push > 256B");
-
-static const char * k_glsl_ssm_conv = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t src0_va;
-    uint64_t src1_va;
-    uint64_t dst_va;
-    uint64_t res_va;     // optional residual tensor for fused (res + conv) * res_scale + res_bias
-    uint     nb01, nb02; // floats
-    uint     nb11;       // floats
-    uint     d_nb1, d_nb2; // floats
-    uint     nc, nr, n_t, n_s;
-    float    res_scale;
-    float    res_bias;
-} pc;
-
-void main() {
-    uint i1 = gl_GlobalInvocationID.x;
-    uint i2 = gl_GlobalInvocationID.y;
-    uint i3 = gl_WorkGroupID.z;
-    if (i1 >= pc.nr || i2 >= pc.n_t || i3 >= pc.n_s) return;
-
-    uint s0 = i3 * pc.nb02 + i1 * pc.nb01 + i2;
-    uint s1 = i1 * pc.nb11;
-    float sum = 0.0;
-    for (uint i0 = 0u; i0 < pc.nc; ++i0) {
-        sum += ConstBufF32(pc.src0_va).v[s0 + i0] * ConstBufF32(pc.src1_va).v[s1 + i0];
-    }
-    uint d_idx = i3 * pc.d_nb2 + i2 * pc.d_nb1 + i1;
-    if (pc.res_va != 0ul) {
-        sum = (ConstBufF32(pc.res_va).v[d_idx] + sum) * pc.res_scale + pc.res_bias;
-    }
-    BufF32(pc.dst_va).v[d_idx] = sum;
-}
-)GLSL";
-
-struct ssm_conv_push {
-    uint64_t src0_va, src1_va, dst_va, res_va;
-    uint32_t nb01, nb02, nb11, d_nb1, d_nb2;
-    uint32_t nc, nr, n_t, n_s;
-    float    res_scale, res_bias;
-};
-static_assert(sizeof(ssm_conv_push) <= AGX_MAX_PUSH_BYTES, "ssm_conv_push > 256B");
-
-static const char * k_glsl_rope = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t src_va;
-    uint64_t pos_va;
-    uint64_t freq_va;
-    uint64_t dst_va;
-    uint     ne0, ne1, ne2, ne3;
-    uint     s_nb1, s_nb2, s_nb3; // floats
-    uint     d_nb1, d_nb2, d_nb3; // floats
-    uint     n_dims;
-    uint     mode; // bit 1 = NEOX
-    float    theta_scale;
-    float    freq_scale;
-    float    attn_factor;
-    uint     pad0;
-} pc;
-
-void main() {
-    uint pair = gl_GlobalInvocationID.x;
-    uint h    = gl_WorkGroupID.y;
-    uint t3   = gl_WorkGroupID.z;
-    uint half_d = pc.ne0 >> 1u;
-    if (pair >= half_d || h >= pc.ne1 || t3 >= pc.ne2 * pc.ne3) return;
-
-    uint i2 = t3 % pc.ne2;
-    uint i3 = t3 / pc.ne2;
-    uint s_base = h * pc.s_nb1 + i2 * pc.s_nb2 + i3 * pc.s_nb3;
-    uint d_base = h * pc.d_nb1 + i2 * pc.d_nb2 + i3 * pc.d_nb3;
-
-    bool is_neox = (pc.mode & 2u) != 0u;
-    uint i0 = is_neox ? pair : (2u * pair);
-    uint i1 = is_neox ? (pair + (pc.n_dims >> 1u)) : (2u * pair + 1u);
-
-    if (pair * 2u >= pc.n_dims) {
-        if (is_neox) {
-            uint k0 = pair * 2u;
-            BufF32(pc.dst_va).v[d_base + k0]      = ConstBufF32(pc.src_va).v[s_base + k0];
-            BufF32(pc.dst_va).v[d_base + k0 + 1u] = ConstBufF32(pc.src_va).v[s_base + k0 + 1u];
-        } else {
-            BufF32(pc.dst_va).v[d_base + i0] = ConstBufF32(pc.src_va).v[s_base + i0];
-            BufF32(pc.dst_va).v[d_base + i1] = ConstBufF32(pc.src_va).v[s_base + i1];
-        }
-        return;
-    }
-
-    float pos   = float(ConstBufI32(pc.pos_va).v[i2]);
-    float freq  = pow(pc.theta_scale, float(pair)) * pc.freq_scale;
-    if (pc.freq_va != 0ul) {
-        freq /= ConstBufF32(pc.freq_va).v[pair];
-    }
-    float theta = pos * freq;
-    float ct    = cos(theta) * pc.attn_factor;
-    float st    = sin(theta) * pc.attn_factor;
-
-    float x0 = ConstBufF32(pc.src_va).v[s_base + i0];
-    float x1 = ConstBufF32(pc.src_va).v[s_base + i1];
-    BufF32(pc.dst_va).v[d_base + i0] = x0 * ct - x1 * st;
-    BufF32(pc.dst_va).v[d_base + i1] = x0 * st + x1 * ct;
-}
-)GLSL";
-
-struct rope_push {
-    uint64_t src_va, pos_va, freq_va, dst_va;
-    uint32_t ne0, ne1, ne2, ne3;
-    uint32_t s_nb1, s_nb2, s_nb3;
-    uint32_t d_nb1, d_nb2, d_nb3;
-    uint32_t n_dims, mode;
-    float    theta_scale, freq_scale, attn_factor;
-    uint32_t pad0;
-};
-static_assert(sizeof(rope_push) <= AGX_MAX_PUSH_BYTES, "rope_push > 256B");
-
-static const char * k_glsl_topk_argsort = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufI32 { int v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t src_va;
-    uint64_t dst_va;
-    uint     ne0;      // row length
-    uint     k_out;    // top-k count (<= 256)
-    uint     n_rows;
-    uint     desc;     // 1 = descending, 0 = ascending
-} pc;
-
-shared float s_val[512];
-shared int   s_idx[512];
-shared float s_red_v[8];
-shared int   s_red_i[8];
-shared uint  s_cnt;
-
-bool comes_before(float va, int ia, float vb, int ib, bool is_desc) {
-    return is_desc ? (va > vb || (va == vb && ia < ib))
-                   : (va < vb || (va == vb && ia < ib));
-}
-
-// Parallel in-SRAM bitonic sort of s_val[0..n-1] / s_idx[0..n-1] (n = power-of-2 <= 512).
-void bitonic_sort_sram(uint n, uint tid, bool is_desc) {
-    const uint half_n = n >> 1u;
-    for (uint k = 2u; k <= n; k <<= 1u) {
-        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            if (tid < half_n) {
-                uint low_mask = j - 1u;
-                uint lo = ((tid & ~low_mask) << 1u) | (tid & low_mask);
-                uint hi = lo | j;
-                bool asc_dir = ((lo & k) == 0u);
-                float va = s_val[lo];
-                int   ia = s_idx[lo];
-                float vb = s_val[hi];
-                int   ib = s_idx[hi];
-                bool a_before_b = comes_before(va, ia, vb, ib, is_desc);
-                bool need_swap  = asc_dir ? (!a_before_b) : a_before_b;
-                if (need_swap) {
-                    s_val[lo] = vb; s_idx[lo] = ib;
-                    s_val[hi] = va; s_idx[hi] = ia;
-                }
-            }
-            barrier();
-        }
-    }
-}
-
-void main() {
-    const uint row = gl_WorkGroupID.x;
-    const uint tid = gl_LocalInvocationID.x;
-    if (row >= pc.n_rows || pc.k_out == 0u || pc.ne0 == 0u) return;
-
-    const uint s_base   = row * pc.ne0;
-    const uint d_base   = row * pc.k_out;
-    const uint K        = pc.k_out;
-    const bool is_desc  = (pc.desc != 0u);
-    const float sentinel = is_desc ? uintBitsToFloat(0xFF800000u) : uintBitsToFloat(0x7F800000u);
-
-    // Fast Path A: ne0 <= 512 (covers Inkling 2 Mini 128-expert router & ARGSORT)
-    // 1 global read pass + 7-stage parallel bitonic sort in SRAM (~1.5 us vs 2,700 us!)
-    if (pc.ne0 <= 512u) {
-        uint n_pad = 1u;
-        while (n_pad < pc.ne0) n_pad <<= 1u;
-        if (tid < n_pad) {
-            s_val[tid] = (tid < pc.ne0) ? ConstBufF32(pc.src_va).v[s_base + tid] : sentinel;
-            s_idx[tid] = (tid < pc.ne0) ? int(tid) : 0x7FFFFFFF;
-        }
-        if (tid + 256u < n_pad) {
-            uint i2 = tid + 256u;
-            s_val[i2] = (i2 < pc.ne0) ? ConstBufF32(pc.src_va).v[s_base + i2] : sentinel;
-            s_idx[i2] = (i2 < pc.ne0) ? int(i2) : 0x7FFFFFFF;
-        }
-        barrier();
-
-        bitonic_sort_sram(n_pad, tid, is_desc);
-
-        if (tid < K) {
-            BufI32(pc.dst_va).v[d_base + tid] = s_idx[tid];
-        }
-        if (tid + 256u < K) {
-            BufI32(pc.dst_va).v[d_base + tid + 256u] = s_idx[tid + 256u];
-        }
-        return;
-    }
-
-    // Fast Path B: ne0 > 512, k_out <= 256 (e.g. DSpark TOP_K on 200,058 logits)
-    // Pass 1: per-thread local best -> sort 256 distinct winners -> guaranteed threshold `thresh`.
-    float local_best = sentinel;
-    int   local_bi   = 0x7FFFFFFF;
-    for (uint i = tid; i < pc.ne0; i += 256u) {
-        float v = ConstBufF32(pc.src_va).v[s_base + i];
-        if (comes_before(v, int(i), local_best, local_bi, is_desc)) {
-            local_best = v;
-            local_bi   = int(i);
-        }
-    }
-    s_val[tid] = local_best;
-    s_idx[tid] = local_bi;
-    if (tid == 0u) s_cnt = 0u;
-    barrier();
-
-    bitonic_sort_sram(256u, tid, is_desc);
-    float thresh = s_val[min(K - 1u, 255u)];
-    barrier();
-
-    // Pass 2: collect all elements passing `thresh` into s_val[0..511]
-    for (uint i = tid; i < pc.ne0; i += 256u) {
-        float v = ConstBufF32(pc.src_va).v[s_base + i];
-        bool pass = is_desc ? (v >= thresh) : (v <= thresh);
-        if (pass) {
-            uint slot = atomicAdd(s_cnt, 1u);
-            if (slot < 512u) {
-                s_val[slot] = v;
-                s_idx[slot] = int(i);
-            }
-        }
-    }
-    barrier();
-
-    uint total_cands = s_cnt;
-    if (total_cands <= 512u) {
-        if (tid >= total_cands) {
-            s_val[tid] = sentinel;
-            s_idx[tid] = 0x7FFFFFFF;
-        }
-        if (tid + 256u >= total_cands) {
-            s_val[tid + 256u] = sentinel;
-            s_idx[tid + 256u] = 0x7FFFFFFF;
-        }
-        barrier();
-
-        bitonic_sort_sram(512u, tid, is_desc);
-        if (tid < K) {
-            BufI32(pc.dst_va).v[d_base + tid] = s_idx[tid];
-        }
-        return;
-    }
-
-    // Extreme-tie fallback (>512 elements tied at `thresh`):
-    // Exact O(K * N / 256) monotonic (last_v, last_i) selection with zero s_picked[] scan.
-    const uint sg = tid >> 5u;
-    const uint ln = tid & 31u;
-    float last_v  = is_desc ? uintBitsToFloat(0x7F800000u) : uintBitsToFloat(0xFF800000u);
-    int   last_i  = -1;
-
-    for (uint k = 0u; k < K; ++k) {
-        float bv = sentinel;
-        int   bi = 0x7FFFFFFF;
-        for (uint i = tid; i < pc.ne0; i += 256u) {
-            int   ii = int(i);
-            float v  = ConstBufF32(pc.src_va).v[s_base + i];
-            if (k > 0u) {
-                bool already = is_desc ? (v > last_v || (v == last_v && ii <= last_i))
-                                       : (v < last_v || (v == last_v && ii <= last_i));
-                if (already) continue;
-            }
-            if (comes_before(v, ii, bv, bi, is_desc)) {
-                bv = v;
-                bi = ii;
-            }
-        }
-        for (uint off = 16u; off > 0u; off >>= 1u) {
-            float ov = subgroupShuffleXor(bv, off);
-            int   oi = subgroupShuffleXor(bi, off);
-            if (comes_before(ov, oi, bv, bi, is_desc)) { bv = ov; bi = oi; }
-        }
-        if (ln == 0u) { s_red_v[sg] = bv; s_red_i[sg] = bi; }
-        barrier();
-        if (sg == 0u) {
-            float v = (ln < 8u) ? s_red_v[ln] : sentinel;
-            int   i = (ln < 8u) ? s_red_i[ln] : 0x7FFFFFFF;
-            for (uint off = 16u; off > 0u; off >>= 1u) {
-                float ov = subgroupShuffleXor(v, off);
-                int   oi = subgroupShuffleXor(i, off);
-                if (comes_before(ov, oi, v, i, is_desc)) { v = ov; i = oi; }
-            }
-            if (ln == 0u) {
-                s_red_v[0] = v;
-                s_red_i[0] = i;
-                BufI32(pc.dst_va).v[d_base + k] = i;
-            }
-        }
-        barrier();
-        last_v = s_red_v[0];
-        last_i = s_red_i[0];
-        barrier();
-    }
-}
-)GLSL";
-
-struct topk_argsort_push {
-    uint64_t src_va, dst_va;
-    uint32_t ne0, k_out, n_rows, desc;
-};
-static_assert(sizeof(topk_argsort_push) <= AGX_MAX_PUSH_BYTES, "topk_argsort_push > 256B");
-
-static const char * k_glsl_glu = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t g_va;
-    uint64_t u_va;
-    uint64_t d_va;
-    uint     ne0, n_rows;
-    uint     g_nb1, u_nb1, d_nb1; // floats
-    uint     glu_op; // 0=REGLU, 1=GEGLU, 2=SWIGLU, 3=SWIGLU_OAI, 6=SWIGLU_CLAMP
-    uint     swapped;
-    float    alpha, limit;
-} pc;
-
-void main() {
-    uint col = gl_GlobalInvocationID.x;
-    uint row = gl_WorkGroupID.y;
-    if (col >= pc.ne0 || row >= pc.n_rows) return;
-
-    float g = ConstBufF32(pc.g_va).v[row * pc.g_nb1 + col];
-    float u = ConstBufF32(pc.u_va).v[row * pc.u_nb1 + col];
-    if (pc.swapped != 0u) { float tmp = g; g = u; u = tmp; }
-
-    float r = 0.0;
-    if (pc.glu_op == 0u) {
-        r = max(g, 0.0) * u;
-    } else if (pc.glu_op == 1u) {
-        float act = 0.5 * g * (1.0 + tanh(0.7978845608028654 * g * (1.0 + 0.044715 * g * g)));
-        r = act * u;
-    } else if (pc.glu_op == 2u) {
-        r = (g / (1.0 + exp(-g))) * u;
-    } else if (pc.glu_op == 3u) {
-        float cg = min(g, pc.limit);
-        float cu = clamp(u, -pc.limit, pc.limit);
-        r = (cg / (1.0 + exp(-pc.alpha * cg))) * (cu + 1.0);
-    } else if (pc.glu_op == 99u) {
-        // Inkling 2 SiTU: beta*tanh(g/beta)*sigmoid(g) * (lb > 0 ? lb*tanh(u/lb) : u)
-        float act = (pc.alpha * tanh(g / pc.alpha)) * (1.0 / (1.0 + exp(-g)));
-        float lin = (pc.limit > 0.0) ? (pc.limit * tanh(u / pc.limit)) : u;
-        r = act * lin;
-    } else {
-        float cg = min(g, pc.limit);
-        float cu = clamp(u, -pc.limit, pc.limit);
-        r = (cg / (1.0 + exp(-cg))) * cu;
-    }
-    BufF32(pc.d_va).v[row * pc.d_nb1 + col] = r;
-}
-)GLSL";
-
-struct glu_push {
-    uint64_t g_va, u_va, d_va;
-    uint32_t ne0, n_rows, g_nb1, u_nb1, d_nb1;
-    uint32_t glu_op, swapped;
-    float    alpha, limit;
-};
-static_assert(sizeof(glu_push) <= AGX_MAX_PUSH_BYTES, "glu_push > 256B");
-
-static const char * k_glsl_add_id = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t a_va;
-    uint64_t b_va;
-    uint64_t ids_va;
-    uint64_t d_va;
-    uint     ne0, ne1, ne2;
-    uint     a_nb1, a_nb2; // floats
-    uint     b_nb1;        // floats
-    uint     i_nb1;        // ints
-    uint     d_nb1, d_nb2; // floats
-} pc;
-
-void main() {
-    uint i0 = gl_GlobalInvocationID.x;
-    uint i1 = gl_WorkGroupID.y;
-    uint i2 = gl_WorkGroupID.z;
-    if (i0 >= pc.ne0 || i1 >= pc.ne1 || i2 >= pc.ne2) return;
-
-    int eid = ConstBufI32(pc.ids_va).v[i2 * pc.i_nb1 + i1];
-    float a = ConstBufF32(pc.a_va).v[i2 * pc.a_nb2 + i1 * pc.a_nb1 + i0];
-    float b = (eid < 0) ? 0.0 : ConstBufF32(pc.b_va).v[uint(eid) * pc.b_nb1 + i0];
-    BufF32(pc.d_va).v[i2 * pc.d_nb2 + i1 * pc.d_nb1 + i0] = a + b;
-}
-)GLSL";
-
-struct add_id_push {
-    uint64_t a_va, b_va, ids_va, d_va;
-    uint32_t ne0, ne1, ne2;
-    uint32_t a_nb1, a_nb2, b_nb1, i_nb1, d_nb1, d_nb2;
-};
-static_assert(sizeof(add_id_push) <= AGX_MAX_PUSH_BYTES, "add_id_push > 256B");
-
-// Fused Inkling 2 controller residual mix + optional trailing weighted RMSNorm (B < 16 fastpath):
-//   y[i] = (cur[i] - tanh(forget[i]) * cur[i]) + tanh(gain[i]) * msg[i]
-//   if norm_w_va != 0: out[i] = (y[i] * rsqrt(mean(y^2) + eps)) * norm_w[i]
-static const char * k_glsl_ctrl_mix = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_control_flow_attributes : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t cur_va;
-    uint64_t msg_va;
-    uint64_t forget_va;
-    uint64_t gain_va;
-    uint64_t norm_w_va;
-    uint64_t out_va;
-    uint     n_embd;
-    uint     n_tokens;
-    float    eps_norm;
-    uint     mode;    // 0=full(cur-tanh(f)*cur+tanh(g)*msg), 1=forget_only(cur-tanh(f)*cur), 2=gain_only(cur+tanh(g)*msg)
-    uint     cur_nb0; // floats (1 = contiguous, Q = strided CONT(VIEW_3D) absorption)
-    uint     cur_nb1; // floats (n_embd = contiguous, Q*n_embd = strided)
-    uint     msg_nb0; // floats
-    uint     msg_nb1; // floats
-} pc;
-
-shared float s_red[8];
-
-float wg_sum(float val, uint sg, uint ln) {
-    float s = subgroupAdd(val);
-    if (ln == 0u) s_red[sg] = s;
-    barrier();
-    if (sg == 0u) {
-        float v = (ln < 8u) ? s_red[ln] : 0.0;
-        float t = subgroupAdd(v);
-        if (ln == 0u) s_red[0] = t;
-    }
-    barrier();
-    float res = s_red[0];
-    barrier();
-    return res;
-}
-
-void main() {
-    const uint tok = gl_WorkGroupID.x;
-    if (tok >= pc.n_tokens) return;
-
-    const uint tid  = gl_LocalInvocationID.x;
-    const uint sg   = tid >> 5u;
-    const uint ln   = tid & 31u;
-    const uint D    = pc.n_embd;
-    const uint base = tok * D;
-    const uint c_nb0 = (pc.cur_nb0 > 0u) ? pc.cur_nb0 : 1u;
-    const uint c_nb1 = (pc.cur_nb1 > 0u) ? pc.cur_nb1 : D;
-    const uint m_nb0 = (pc.msg_nb0 > 0u) ? pc.msg_nb0 : 1u;
-    const uint m_nb1 = (pc.msg_nb1 > 0u) ? pc.msg_nb1 : D;
-    const uint c_base = tok * c_nb1;
-    const uint m_base = tok * m_nb1;
-
-    const bool v4_c = (c_nb0 == 1u) && ((c_base & 3u) == 0u) && ((pc.cur_va & 15ul) == 0ul);
-    const bool v4_m = (m_nb0 == 1u) && ((m_base & 3u) == 0u) && ((pc.msg_va & 15ul) == 0ul);
-    const bool v4_base = ((D & 3u) == 0u) && ((base & 3u) == 0u) &&
-                         (((pc.out_va | pc.forget_va | pc.gain_va | pc.norm_w_va) & 15ul) == 0ul);
-
-    if (pc.mode == 1u) {
-        if (v4_base && v4_c) {
-            const uint D4 = D >> 2u;
-            const uint b4 = base >> 2u;
-            const uint c4 = c_base >> 2u;
-            ConstBufVec4 cb = ConstBufVec4(pc.cur_va);
-            ConstBufVec4 fb = ConstBufVec4(pc.forget_va);
-            BufVec4      ob = BufVec4(pc.out_va);
-            for (uint i = tid; i < D4; i += 256u) {
-                vec4 c = cb.v[c4 + i];
-                vec4 f = tanh(fb.v[b4 + i]);
-                ob.v[b4 + i] = c - f * c;
-            }
-            return;
-        }
-        for (uint i = tid; i < D; i += 256u) {
-            float c = ConstBufF32(pc.cur_va).v[c_base + i * c_nb0];
-            float f = tanh(ConstBufF32(pc.forget_va).v[base + i]);
-            BufF32(pc.out_va).v[base + i] = c - f * c;
-        }
-        return;
-    }
-
-    if (pc.norm_w_va == 0ul) {
-        if (v4_base && v4_c && v4_m) {
-            const uint D4 = D >> 2u;
-            const uint b4 = base >> 2u;
-            const uint c4 = c_base >> 2u;
-            const uint m4 = m_base >> 2u;
-            ConstBufVec4 cb = ConstBufVec4(pc.cur_va);
-            ConstBufVec4 mb = ConstBufVec4(pc.msg_va);
-            ConstBufVec4 gb = ConstBufVec4(pc.gain_va);
-            ConstBufVec4 fb = ConstBufVec4(pc.forget_va);
-            BufVec4      ob = BufVec4(pc.out_va);
-            for (uint i = tid; i < D4; i += 256u) {
-                vec4 c = cb.v[c4 + i];
-                vec4 m = mb.v[m4 + i];
-                vec4 g = tanh(gb.v[b4 + i]);
-                vec4 y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fb.v[b4 + i]) * c) + g * m);
-                ob.v[b4 + i] = y;
-            }
-            return;
-        }
-        for (uint i = tid; i < D; i += 256u) {
-            float c = ConstBufF32(pc.cur_va).v[c_base + i * c_nb0];
-            float m = ConstBufF32(pc.msg_va).v[m_base + i * m_nb0];
-            float g = tanh(ConstBufF32(pc.gain_va).v[base + i]);
-            float y = (pc.mode == 2u)
-                ? (c + g * m)
-                : ((c - tanh(ConstBufF32(pc.forget_va).v[base + i]) * c) + g * m);
-            BufF32(pc.out_va).v[base + i] = y;
-        }
-        return;
-    }
-
-    if (v4_base && v4_c && v4_m) {
-        const uint D4 = D >> 2u;
-        const uint b4 = base >> 2u;
-        const uint c4 = c_base >> 2u;
-        const uint m4 = m_base >> 2u;
-        ConstBufVec4 cb  = ConstBufVec4(pc.cur_va);
-        ConstBufVec4 mb  = ConstBufVec4(pc.msg_va);
-        ConstBufVec4 gb  = ConstBufVec4(pc.gain_va);
-        ConstBufVec4 fb  = ConstBufVec4(pc.forget_va);
-        ConstBufVec4 nwb = ConstBufVec4(pc.norm_w_va);
-        BufVec4      ob  = BufVec4(pc.out_va);
-        if (D4 <= 1024u) {
-            vec4 ry[4];
-            float ss = 0.0;
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint i = tid + k * 256u;
-                vec4 y = vec4(0.0);
-                if (i < D4) {
-                    vec4 c = cb.v[c4 + i];
-                    vec4 m = mb.v[m4 + i];
-                    vec4 g = tanh(gb.v[b4 + i]);
-                    y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fb.v[b4 + i]) * c) + g * m);
-                }
-                ry[k] = y;
-                ss += dot(y, y);
-            }
-            float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint i = tid + k * 256u;
-                if (i < D4) ob.v[b4 + i] = (ry[k] * sc) * nwb.v[i];
-            }
-            return;
-        }
-        float ss = 0.0;
-        for (uint i = tid; i < D4; i += 256u) {
-            vec4 c = cb.v[c4 + i];
-            vec4 m = mb.v[m4 + i];
-            vec4 g = tanh(gb.v[b4 + i]);
-            vec4 y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fb.v[b4 + i]) * c) + g * m);
-            ob.v[b4 + i] = y;
-            ss += dot(y, y);
-        }
-        float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
-        for (uint i = tid; i < D4; i += 256u) {
-            ob.v[b4 + i] = (ob.v[b4 + i] * sc) * nwb.v[i];
-        }
-        return;
-    }
-
-    ConstBufF32 cbf  = ConstBufF32(pc.cur_va);
-    ConstBufF32 mbf  = ConstBufF32(pc.msg_va);
-    ConstBufF32 gbf  = ConstBufF32(pc.gain_va);
-    ConstBufF32 fbf  = ConstBufF32(pc.forget_va);
-    ConstBufF32 nwbf = ConstBufF32(pc.norm_w_va);
-    BufF32      obf  = BufF32(pc.out_va);
-    if (D <= 2560u) {
-        float ry[10];
-        float ss = 0.0;
-        [[unroll]] for (uint k = 0u; k < 10u; ++k) {
-            uint i = tid + k * 256u;
-            float y = 0.0;
-            if (i < D) {
-                float c = cbf.v[c_base + i * c_nb0];
-                float m = mbf.v[m_base + i * m_nb0];
-                float g = tanh(gbf.v[base + i]);
-                y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fbf.v[base + i]) * c) + g * m);
-            }
-            ry[k] = y;
-            ss += y * y;
-        }
-        float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
-        [[unroll]] for (uint k = 0u; k < 10u; ++k) {
-            uint i = tid + k * 256u;
-            if (i < D) obf.v[base + i] = (ry[k] * sc) * nwbf.v[i];
-        }
-        return;
-    }
-    float ss = 0.0;
-    for (uint i = tid; i < D; i += 256u) {
-        float c = cbf.v[c_base + i * c_nb0];
-        float m = mbf.v[m_base + i * m_nb0];
-        float g = tanh(gbf.v[base + i]);
-        float y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fbf.v[base + i]) * c) + g * m);
-        obf.v[base + i] = y;
-        ss += y * y;
-    }
-    float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
-    for (uint i = tid; i < D; i += 256u) {
-        obf.v[base + i] = (obf.v[base + i] * sc) * nwbf.v[i];
-    }
-}
-)GLSL";
-
-struct ctrl_mix_push {
-    uint64_t cur_va, msg_va, forget_va, gain_va, norm_w_va, out_va;
-    uint32_t n_embd, n_tokens;
-    float    eps_norm;
-    uint32_t mode;
-    uint32_t cur_nb0, cur_nb1, msg_nb0, msg_nb1;
-};
-static_assert(sizeof(ctrl_mix_push) <= AGX_MAX_PUSH_BYTES, "ctrl_mix_push > 256B");
-
-// Fused CONCAT(cur, msg, dim=1) + per-row RMS_NORM(eps) for control() MMA pipeline.
-// Supports strided CONT(VIEW_3D) absorption on cur and msg + vec4 contiguous fastpath.
-// Grid: (2, n_tokens, 1), Local: (256, 1, 1).
-static const char * k_glsl_ctrl_norm_cat = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_control_flow_attributes : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t cur_va;
-    uint64_t msg_va;
-    uint64_t dst_va;
-    uint     n_embd;
-    uint     n_tokens;
-    float    eps;
-    uint     cur_nb0;
-    uint     cur_nb1;
-    uint     msg_nb0;
-    uint     msg_nb1;
-} pc;
-
-shared float s_red[8];
-
-float wg_sum(float val, uint sg, uint ln) {
-    float s = subgroupAdd(val);
-    if (ln == 0u) s_red[sg] = s;
-    barrier();
-    if (sg == 0u) {
-        float v = (ln < 8u) ? s_red[ln] : 0.0;
-        float t = subgroupAdd(v);
-        if (ln == 0u) s_red[0] = t;
-    }
-    barrier();
-    float res = s_red[0];
-    barrier();
-    return res;
-}
-
-void main() {
-    const uint row_id = gl_WorkGroupID.x; // 0 = cur, 1 = msg
-    const uint tok    = gl_WorkGroupID.y;
-    if (row_id >= 2u || tok >= pc.n_tokens) return;
-
-    const uint tid = gl_LocalInvocationID.x;
-    const uint sg  = tid >> 5u;
-    const uint ln  = tid & 31u;
-    const uint D   = pc.n_embd;
-    const uint64_t src_va = (row_id == 0u) ? pc.cur_va : pc.msg_va;
-    const uint raw_nb0 = (row_id == 0u) ? pc.cur_nb0 : pc.msg_nb0;
-    const uint raw_nb1 = (row_id == 0u) ? pc.cur_nb1 : pc.msg_nb1;
-    const uint s_nb0   = (raw_nb0 > 0u) ? raw_nb0 : 1u;
-    const uint s_nb1   = (raw_nb1 > 0u) ? raw_nb1 : D;
-    const uint s_base  = tok * s_nb1;
-    const uint d_base  = (tok * 2u + row_id) * D;
-
-    if (s_nb0 == 1u && ((D & 3u) == 0u) && (((s_base | d_base) & 3u) == 0u) &&
-        (((src_va | pc.dst_va) & 15ul) == 0ul)) {
-        const uint D4 = D >> 2u;
-        const uint s4 = s_base >> 2u;
-        const uint d4 = d_base >> 2u;
-        ConstBufVec4 sb = ConstBufVec4(src_va);
-        BufVec4      db = BufVec4(pc.dst_va);
-        if (D4 <= 1024u) {
-            vec4 rx[4];
-            float ss = 0.0;
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint i = tid + k * 256u;
-                vec4 x = (i < D4) ? sb.v[s4 + i] : vec4(0.0);
-                rx[k] = x;
-                ss += dot(x, x);
-            }
-            float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint i = tid + k * 256u;
-                if (i < D4) db.v[d4 + i] = rx[k] * sc;
-            }
-            return;
-        }
-        float ss = 0.0;
-        for (uint i = tid; i < D4; i += 256u) {
-            vec4 x = sb.v[s4 + i];
-            ss += dot(x, x);
-        }
-        float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps);
-        for (uint i = tid; i < D4; i += 256u) {
-            db.v[d4 + i] = sb.v[s4 + i] * sc;
-        }
-        return;
-    }
-
-    ConstBufF32 sbf = ConstBufF32(src_va);
-    BufF32      dbf = BufF32(pc.dst_va);
-    if (D <= 2560u) {
-        // Single-pass register-cached path: halves DRAM traffic on strided 72 MiB messages!
-        float rx[10];
-        float ss = 0.0;
-        [[unroll]] for (uint k = 0u; k < 10u; ++k) {
-            uint i = tid + k * 256u;
-            float x = (i < D) ? sbf.v[s_base + i * s_nb0] : 0.0;
-            rx[k] = x;
-            ss += x * x;
-        }
-        float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps);
-        [[unroll]] for (uint k = 0u; k < 10u; ++k) {
-            uint i = tid + k * 256u;
-            if (i < D) dbf.v[d_base + i] = rx[k] * sc;
-        }
-        return;
-    }
-
-    float ss = 0.0;
-    for (uint i = tid; i < D; i += 256u) {
-        float x = sbf.v[s_base + i * s_nb0];
-        ss += x * x;
-    }
-    float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps);
-    for (uint i = tid; i < D; i += 256u) {
-        dbf.v[d_base + i] = sbf.v[s_base + i * s_nb0] * sc;
-    }
-}
-)GLSL";
-
-struct ctrl_norm_cat_push {
-    uint64_t cur_va, msg_va, dst_va;
-    uint32_t n_embd, n_tokens;
-    float    eps;
-    uint32_t cur_nb0, cur_nb1, msg_nb0, msg_nb1;
-};
-static_assert(sizeof(ctrl_norm_cat_push) <= AGX_MAX_PUSH_BYTES, "ctrl_norm_cat_push > 256B");
-
-// Fused Inkling 2 `mix()` depth-mix attention (+ optional CONCAT & inline RMS_NORM on extra state):
-//   if extra_va != 0: state S-1 comes from extra_va (optionally RMS-normalized inline with extra_eps),
-//                     while states 0..S-2 come from states_va (eliminating CONCAT + RMS_NORM!).
-//   scores = softmax((states @ queries) * scale)
-//   out[q, d, tok] = sum_s scores[s, q, tok] * states[d, s, tok]
-// Grid: (n_queries, n_tokens, 1), Local: (256, 1, 1), n_states <= 32.
-static const char * k_glsl_mix_attn = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t states_va;
-    uint64_t extra_va;     // optional last state (eliminates CONCAT(blocks, norm_cur, dim=1))
-    uint64_t queries_va;
-    uint64_t out_va;
-    uint64_t out1_va;      // optional Q>=2 separate contiguous [D, M] output
-    uint64_t out2_va;      // optional Q>=3 separate contiguous [D, M] output
-    uint64_t norm_w0_va;   // optional trailing RMS_NORM weight for query 0
-    uint64_t norm_w1_va;   // optional trailing RMS_NORM weight for query 1
-    uint64_t norm_w2_va;   // optional trailing RMS_NORM weight for query 2
-    uint     n_embd;
-    uint     n_states;     // total states (including extra if extra_va != 0)
-    uint     n_queries;
-    uint     n_tokens;
-    uint     q_ne2;
-    uint     extra_do_rms; // 1 = RMS_NORM(extra_va, extra_eps) inline
-    float    scale;
-    float    extra_eps;
-    float    norm_eps;
-    uint     norm_flags;   // bit0: separate [D, M] outs, bit1: trailing RMS_NORM * norm_w
-} pc;
-
-shared float s_w[4][32];
-shared float s_red[8];
-shared float s_extra_inv_rms;
-
-void main() {
-    const uint tok = gl_WorkGroupID.y;
-    if (tok >= pc.n_tokens) return;
-
-    const uint tid = gl_LocalInvocationID.x;
-    const uint sg  = tid >> 5u;
-    const uint ln  = tid & 31u;
-    const uint D   = pc.n_embd;
-    const uint S   = pc.n_states;
-    const uint Q   = pc.n_queries;
-    const bool has_extra = (pc.extra_va != 0ul);
-    const uint S_base = has_extra ? (S - 1u) : S;
-    const bool fused_q4 = (Q <= 4u) && ((D & 3u) == 0u) &&
-                          (((pc.states_va | pc.extra_va | pc.queries_va) & 15ul) == 0ul);
-
-    const uint q_tok  = tok % pc.q_ne2;
-    const uint s_tok  = tok * S_base * D;
-    const uint e_tok  = tok * D;
-
-    if (fused_q4) {
-        // Fast Wave 6/8 multi-query vec4 path: 1 WG computes ALL Q <= 4 queries, reading states ONCE!
-        const uint D4 = D >> 2u;
-        if (has_extra) {
-            if (pc.extra_do_rms != 0u) {
-                ConstBufVec4 eb = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul);
-                float ss = 0.0;
-                for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                    vec4 x = eb.v[i4];
-                    ss += dot(x, x);
-                }
-                float sg_s = subgroupAdd(ss);
-                if (ln == 0u) s_red[sg] = sg_s;
-                barrier();
-                if (sg == 0u) {
-                    float tot = subgroupAdd((ln < 8u) ? s_red[ln] : 0.0);
-                    if (ln == 0u) s_extra_inv_rms = inversesqrt(tot / float(D) + pc.extra_eps);
-                }
-                barrier();
-            } else if (tid == 0u) {
-                s_extra_inv_rms = 1.0;
-            }
-            barrier();
-        }
-
-        const uint64_t q_tok_va = pc.queries_va + uint64_t(q_tok * Q * D) * 4ul;
-        ConstBufVec4 qb = ConstBufVec4(q_tok_va);
-        for (uint s = sg; s < S; s += 8u) {
-            const bool is_ex = has_extra && (s == S_base);
-            ConstBufVec4 xb = is_ex
-                ? ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul)
-                : ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul);
-            vec4 acc = vec4(0.0);
-            for (uint i4 = ln; i4 < D4; i4 += 32u) {
-                vec4 xv = xb.v[i4];
-                acc.x += dot(xv, qb.v[i4]);
-                if (Q >= 2u) acc.y += dot(xv, qb.v[D4 + i4]);
-                if (Q >= 3u) acc.z += dot(xv, qb.v[2u * D4 + i4]);
-                if (Q >= 4u) acc.w += dot(xv, qb.v[3u * D4 + i4]);
-            }
-            float sc = pc.scale * (is_ex ? s_extra_inv_rms : 1.0);
-            float d0 = subgroupAdd(acc.x);
-            float d1 = (Q >= 2u) ? subgroupAdd(acc.y) : 0.0;
-            float d2 = (Q >= 3u) ? subgroupAdd(acc.z) : 0.0;
-            float d3 = (Q >= 4u) ? subgroupAdd(acc.w) : 0.0;
-            if (ln == 0u) {
-                s_w[0][s] = d0 * sc;
-                if (Q >= 2u) s_w[1][s] = d1 * sc;
-                if (Q >= 3u) s_w[2][s] = d2 * sc;
-                if (Q >= 4u) s_w[3][s] = d3 * sc;
-            }
-        }
-        barrier();
-
-        if (sg < Q) {
-            float v  = (ln < S) ? s_w[sg][ln] : uintBitsToFloat(0xFF800000u);
-            float mx = subgroupMax(v);
-            float e  = (ln < S) ? exp(v - mx) : 0.0;
-            float sm = subgroupAdd(e);
-            if (ln < S) {
-                float p = (sm > 0.0) ? (e / sm) : 0.0;
-                if (has_extra && ln == S_base) p *= s_extra_inv_rms;
-                s_w[sg][ln] = p;
-            }
-        }
-        barrier();
-
-        // Wave 8 Fused Trailing `[CONT(VIEW_3D)] -> RMS_NORM -> MUL(norm_w)` Epilogue!
-        if (Q == 1u && (pc.norm_flags & 2u) != 0u) {
-            ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
-            BufVec4      ob0 = BufVec4(pc.out_va + uint64_t(e_tok) * 4ul);
-            if (D4 <= 1024u) {
-                vec4 ro[4];
-                float ss = 0.0;
-                for (uint k = 0u; k < 4u; ++k) {
-                    const uint i4 = tid + k * 256u;
-                    vec4 o0 = vec4(0.0);
-                    if (i4 < D4) {
-                        for (uint s = 0u; s < S_base; ++s) {
-                            o0 += s_w[0][s] * ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
-                        }
-                        if (has_extra) {
-                            o0 += s_w[0][S_base] * ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
-                        }
-                    }
-                    ro[k] = o0;
-                    ss += dot(o0, o0);
-                }
-                float sg_s = subgroupAdd(ss);
-                if (ln == 0u) s_red[sg] = sg_s;
-                barrier();
-                if (sg == 0u) {
-                    float tot = subgroupAdd((ln < 8u) ? s_red[ln] : 0.0);
-                    if (ln == 0u) s_red[0] = inversesqrt(tot / float(D) + pc.norm_eps);
-                }
-                barrier();
-                float inv_rms = s_red[0];
-                for (uint k = 0u; k < 4u; ++k) {
-                    const uint i4 = tid + k * 256u;
-                    if (i4 < D4) {
-                        ob0.v[i4] = (ro[k] * inv_rms) * nw0.v[i4];
-                    }
-                }
-                return;
-            }
-            float ss = 0.0;
-            for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                vec4 o0 = vec4(0.0);
-                for (uint s = 0u; s < S_base; ++s) {
-                    o0 += s_w[0][s] * ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
-                }
-                if (has_extra) {
-                    o0 += s_w[0][S_base] * ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
-                }
-                ob0.v[i4] = o0;
-                ss += dot(o0, o0);
-            }
-            float sg_s = subgroupAdd(ss);
-            if (ln == 0u) s_red[sg] = sg_s;
-            barrier();
-            if (sg == 0u) {
-                float tot = subgroupAdd((ln < 8u) ? s_red[ln] : 0.0);
-                if (ln == 0u) s_red[0] = inversesqrt(tot / float(D) + pc.norm_eps);
-            }
-            barrier();
-            float inv_rms = s_red[0];
-            for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                ob0.v[i4] = (ob0.v[i4] * inv_rms) * nw0.v[i4];
-            }
-            return;
-        }
-
-        if (Q >= 2u && Q <= 3u && (pc.norm_flags & 3u) != 0u) {
-            BufVec4 ob0 = BufVec4(pc.out_va  + uint64_t(e_tok) * 4ul);
-            BufVec4 ob1 = BufVec4(pc.out1_va + uint64_t(e_tok) * 4ul);
-            BufVec4 ob2 = BufVec4(((Q >= 3u) ? pc.out2_va : pc.out_va) + uint64_t(e_tok) * 4ul);
-            if ((pc.norm_flags & 2u) != 0u && D4 <= 768u) {
-                // Wave 12 Single-Pass Register-Cached Q=2..3 Mix+RMS (eliminates 2nd global R+W pass on Full layers!)
-                vec4 ro0[3], ro1[3], ro2[3];
-                float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0;
-                for (uint k = 0u; k < 3u; ++k) {
-                    const uint i4 = tid + k * 256u;
-                    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
-                    if (i4 < D4) {
-                        for (uint s = 0u; s < S_base; ++s) {
-                            vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
-                            o0 += s_w[0][s] * xv;
-                            o1 += s_w[1][s] * xv;
-                            if (Q >= 3u) o2 += s_w[2][s] * xv;
-                        }
-                        if (has_extra) {
-                            vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
-                            o0 += s_w[0][S_base] * xv;
-                            o1 += s_w[1][S_base] * xv;
-                            if (Q >= 3u) o2 += s_w[2][S_base] * xv;
-                        }
-                    }
-                    ro0[k] = o0; ro1[k] = o1; ro2[k] = o2;
-                    ss0 += dot(o0, o0);
-                    ss1 += dot(o1, o1);
-                    if (Q >= 3u) ss2 += dot(o2, o2);
-                }
-                float r0 = subgroupAdd(ss0);
-                float r1 = subgroupAdd(ss1);
-                float r2 = subgroupAdd(ss2);
-                barrier();
-                if (ln == 0u) {
-                    s_w[0][sg] = r0;
-                    s_w[1][sg] = r1;
-                    if (Q >= 3u) s_w[2][sg] = r2;
-                }
-                barrier();
-                if (sg < Q) {
-                    float tot = subgroupAdd((ln < 8u) ? s_w[sg][ln] : 0.0);
-                    if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
-                }
-                barrier();
-                float inv0 = s_red[0];
-                float inv1 = s_red[1];
-                float inv2 = (Q >= 3u) ? s_red[2] : 0.0;
-                ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
-                ConstBufVec4 nw1 = ConstBufVec4(pc.norm_w1_va);
-                ConstBufVec4 nw2 = ConstBufVec4((Q >= 3u) ? pc.norm_w2_va : pc.norm_w0_va);
-                for (uint k = 0u; k < 3u; ++k) {
-                    const uint i4 = tid + k * 256u;
-                    if (i4 < D4) {
-                        ob0.v[i4] = (ro0[k] * inv0) * nw0.v[i4];
-                        ob1.v[i4] = (ro1[k] * inv1) * nw1.v[i4];
-                        if (Q >= 3u) ob2.v[i4] = (ro2[k] * inv2) * nw2.v[i4];
-                    }
-                }
-                return;
-            }
-            float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0;
-            for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
-                for (uint s = 0u; s < S_base; ++s) {
-                    vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
-                    o0 += s_w[0][s] * xv;
-                    o1 += s_w[1][s] * xv;
-                    if (Q >= 3u) o2 += s_w[2][s] * xv;
-                }
-                if (has_extra) {
-                    vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
-                    o0 += s_w[0][S_base] * xv;
-                    o1 += s_w[1][S_base] * xv;
-                    if (Q >= 3u) o2 += s_w[2][S_base] * xv;
-                }
-                ob0.v[i4] = o0;
-                ob1.v[i4] = o1;
-                if (Q >= 3u) ob2.v[i4] = o2;
-                ss0 += dot(o0, o0);
-                ss1 += dot(o1, o1);
-                if (Q >= 3u) ss2 += dot(o2, o2);
-            }
-            if ((pc.norm_flags & 2u) != 0u) {
-                float r0 = subgroupAdd(ss0);
-                float r1 = subgroupAdd(ss1);
-                float r2 = subgroupAdd(ss2);
-                barrier(); // s_w reads complete -> reuse s_w[0..2][0..7] for 3-way RMS reduction!
-                if (ln == 0u) {
-                    s_w[0][sg] = r0;
-                    s_w[1][sg] = r1;
-                    if (Q >= 3u) s_w[2][sg] = r2;
-                }
-                barrier();
-                if (sg < Q) {
-                    float tot = subgroupAdd((ln < 8u) ? s_w[sg][ln] : 0.0);
-                    if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
-                }
-                barrier();
-                float inv0 = s_red[0];
-                float inv1 = s_red[1];
-                float inv2 = (Q >= 3u) ? s_red[2] : 0.0;
-                ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
-                ConstBufVec4 nw1 = ConstBufVec4(pc.norm_w1_va);
-                ConstBufVec4 nw2 = ConstBufVec4((Q >= 3u) ? pc.norm_w2_va : pc.norm_w0_va);
-                for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                    ob0.v[i4] = (ob0.v[i4] * inv0) * nw0.v[i4];
-                    ob1.v[i4] = (ob1.v[i4] * inv1) * nw1.v[i4];
-                    if (Q >= 3u) ob2.v[i4] = (ob2.v[i4] * inv2) * nw2.v[i4];
-                }
-            }
-            return;
-        }
-
-        const uint out_tok = tok * D * Q;
-        BufF32 ob = BufF32(pc.out_va);
-        for (uint i4 = tid; i4 < D4; i4 += 256u) {
-            vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
-            for (uint s = 0u; s < S_base; ++s) {
-                vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
-                o0 += s_w[0][s] * xv;
-                if (Q >= 2u) o1 += s_w[1][s] * xv;
-                if (Q >= 3u) o2 += s_w[2][s] * xv;
-                if (Q >= 4u) o3 += s_w[3][s] * xv;
-            }
-            if (has_extra) {
-                vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
-                o0 += s_w[0][S_base] * xv;
-                if (Q >= 2u) o1 += s_w[1][S_base] * xv;
-                if (Q >= 3u) o2 += s_w[2][S_base] * xv;
-                if (Q >= 4u) o3 += s_w[3][S_base] * xv;
-            }
-            if (Q == 1u && ((pc.out_va & 15ul) == 0ul)) {
-                BufVec4(pc.out_va + uint64_t(out_tok) * 4ul).v[i4] = o0;
-            } else if (Q == 4u && ((pc.out_va & 15ul) == 0ul)) {
-                BufVec4 ob4 = BufVec4(pc.out_va + uint64_t(out_tok) * 4ul);
-                const uint d0 = i4 << 2u;
-                ob4.v[d0 + 0u] = vec4(o0.x, o1.x, o2.x, o3.x);
-                ob4.v[d0 + 1u] = vec4(o0.y, o1.y, o2.y, o3.y);
-                ob4.v[d0 + 2u] = vec4(o0.z, o1.z, o2.z, o3.z);
-                ob4.v[d0 + 3u] = vec4(o0.w, o1.w, o2.w, o3.w);
-            } else {
-                const uint d0 = i4 << 2u;
-                ob.v[out_tok + (d0 + 0u) * Q + 0u] = o0.x;
-                ob.v[out_tok + (d0 + 1u) * Q + 0u] = o0.y;
-                ob.v[out_tok + (d0 + 2u) * Q + 0u] = o0.z;
-                ob.v[out_tok + (d0 + 3u) * Q + 0u] = o0.w;
-                if (Q >= 2u) {
-                    ob.v[out_tok + (d0 + 0u) * Q + 1u] = o1.x;
-                    ob.v[out_tok + (d0 + 1u) * Q + 1u] = o1.y;
-                    ob.v[out_tok + (d0 + 2u) * Q + 1u] = o1.z;
-                    ob.v[out_tok + (d0 + 3u) * Q + 1u] = o1.w;
-                }
-                if (Q >= 3u) {
-                    ob.v[out_tok + (d0 + 0u) * Q + 2u] = o2.x;
-                    ob.v[out_tok + (d0 + 1u) * Q + 2u] = o2.y;
-                    ob.v[out_tok + (d0 + 2u) * Q + 2u] = o2.z;
-                    ob.v[out_tok + (d0 + 3u) * Q + 2u] = o2.w;
-                }
-                if (Q >= 4u) {
-                    ob.v[out_tok + (d0 + 0u) * Q + 3u] = o3.x;
-                    ob.v[out_tok + (d0 + 1u) * Q + 3u] = o3.y;
-                    ob.v[out_tok + (d0 + 2u) * Q + 3u] = o3.z;
-                    ob.v[out_tok + (d0 + 3u) * Q + 3u] = o3.w;
-                }
-            }
-        }
-        return;
-    }
-
-    const uint q = gl_WorkGroupID.x;
-    if (q >= Q) return;
-    const uint q_base = (q_tok * Q + q) * D;
-
-    if (has_extra) {
-        if (pc.extra_do_rms != 0u) {
-            float ss = 0.0;
-            for (uint d = tid; d < D; d += 256u) {
-                float x = ConstBufF32(pc.extra_va).v[e_tok + d];
-                ss += x * x;
-            }
-            float sg_s = subgroupAdd(ss);
-            if (ln == 0u) s_red[sg] = sg_s;
-            barrier();
-            if (sg == 0u) {
-                float v = (ln < 8u) ? s_red[ln] : 0.0;
-                float tot = subgroupAdd(v);
-                if (ln == 0u) s_extra_inv_rms = inversesqrt(tot / float(D) + pc.extra_eps);
-            }
-            barrier();
-        } else if (tid == 0u) {
-            s_extra_inv_rms = 1.0;
-        }
-        barrier();
-    }
-
-    for (uint s = sg; s < S; s += 8u) {
-        float acc = 0.0;
-        if (has_extra && s == S_base) {
-            for (uint d = ln; d < D; d += 32u) {
-                acc += ConstBufF32(pc.extra_va).v[e_tok + d] * ConstBufF32(pc.queries_va).v[q_base + d];
-            }
-            float dot_val = subgroupAdd(acc) * s_extra_inv_rms;
-            if (ln == 0u) s_w[0][s] = dot_val * pc.scale;
-        } else {
-            const uint sb = s_tok + s * D;
-            for (uint d = ln; d < D; d += 32u) {
-                acc += ConstBufF32(pc.states_va).v[sb + d] * ConstBufF32(pc.queries_va).v[q_base + d];
-            }
-            float dot_val = subgroupAdd(acc);
-            if (ln == 0u) s_w[0][s] = dot_val * pc.scale;
-        }
-    }
-    barrier();
-
-    if (sg == 0u) {
-        float v  = (ln < S) ? s_w[0][ln] : uintBitsToFloat(0xFF800000u);
-        float mx = subgroupMax(v);
-        float e  = (ln < S) ? exp(v - mx) : 0.0;
-        float sm = subgroupAdd(e);
-        if (ln < S) {
-            float p = (sm > 0.0) ? (e / sm) : 0.0;
-            if (has_extra && ln == S_base) {
-                p *= s_extra_inv_rms;
-            }
-            s_w[0][ln] = p;
-        }
-    }
-    barrier();
-
-    const uint out_tok = tok * D * Q;
-    for (uint d = tid; d < D; d += 256u) {
-        float acc = 0.0;
-        for (uint s = 0u; s < S_base; ++s) {
-            acc += s_w[0][s] * ConstBufF32(pc.states_va).v[s_tok + s * D + d];
-        }
-        if (has_extra) {
-            acc += s_w[0][S_base] * ConstBufF32(pc.extra_va).v[e_tok + d];
-        }
-        BufF32(pc.out_va).v[out_tok + d * Q + q] = acc;
-    }
-}
-)GLSL";
-
-struct mix_attn_push {
-    uint64_t states_va, extra_va, queries_va, out_va;
-    uint64_t out1_va, out2_va;
-    uint64_t norm_w0_va, norm_w1_va, norm_w2_va;
-    uint32_t n_embd, n_states, n_queries, n_tokens, q_ne2, extra_do_rms;
-    float    scale, extra_eps;
-    float    norm_eps;
-    uint32_t norm_flags;
-};
-static_assert(sizeof(mix_attn_push) <= AGX_MAX_PUSH_BYTES, "mix_attn_push > 256B");
-
-// Fused MoE expert weighted sum: out[tok, d] = sum_{k=0..n_exp-1} experts[tok, k, d] * weights[tok, k]
-// Replaces MUL(experts, weights) + (n_exp-1) serial ADDs with 1 dispatch.
-static const char * k_glsl_moe_wsum = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t exp_va;
-    uint64_t w_va;
-    uint64_t out_va;
-    uint     D;
-    uint     n_exp;
-    uint     n_tokens;
-    uint     pad0;
-} pc;
-
-void main() {
-    const uint d   = gl_GlobalInvocationID.x;
-    const uint tok = gl_WorkGroupID.y;
-    if (d >= pc.D || tok >= pc.n_tokens || pc.n_exp == 0u) return;
-
-    const uint e_base = tok * pc.n_exp * pc.D + d;
-    const uint w_base = tok * pc.n_exp;
-    // Exact sequential MUL + ADD matching unfused ggml_mul + (K-1) ggml_add (no FMA contraction)
-    precise float acc = ConstBufF32(pc.exp_va).v[e_base] * ConstBufF32(pc.w_va).v[w_base];
-    for (uint k = 1u; k < pc.n_exp; ++k) {
-        precise float prod = ConstBufF32(pc.exp_va).v[e_base + k * pc.D] * ConstBufF32(pc.w_va).v[w_base + k];
-        acc = acc + prod;
-    }
-    BufF32(pc.out_va).v[tok * pc.D + d] = acc;
-}
-)GLSL";
-
-struct moe_wsum_push {
-    uint64_t exp_va, w_va, out_va;
-    uint32_t D, n_exp, n_tokens, pad0;
-};
-static_assert(sizeof(moe_wsum_push) <= AGX_MAX_PUSH_BYTES, "moe_wsum_push > 256B");
-
-// ----------------------------------------------------------------------------
-// 7. Wave 3 Fused Kernels:
-//    - k_glsl_prep_norm_fwht_store: [MUL(scale)] -> (L2_CLIP | RMS_NORM) -> [MUL(tau)] -> [FWHT64/128] -> (F32 | SET_ROWS(F32/F16/Q8_0))
-//    - k_glsl_full_shortconv:       CONCAT + CPY(state) + SSM_CONV + [dynamic conv] + ADD + SCALE [+ post ADD]
-//    - k_glsl_router_topk_norm:     SIGMOID + [ADD(bias)] + ARGSORT(DESC) + VIEW(K) + GET_ROWS + NORM(1e-20)
-//    - k_glsl_rel_bias_gather:      PAD + MUL_MAT(Rcur) + SUB(sinks) + CONT(PERM) + GET_ROWS(rel_pos) + CONT(PERM)
-// ----------------------------------------------------------------------------
-static const char * k_glsl_prep_norm_fwht_store = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-#extension GL_EXT_control_flow_attributes : require
-
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufI64 { int64_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufF16 { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufU16 { uint16_t v[]; };
-
-// flags: bit0=L2_CLIP, bit1=RMS_NORM, bit2=FWHT_64, bit3=FWHT_128
-// store_mode: 0=F32_CONT, 1=SET_ROWS_F32, 2=SET_ROWS_F16, 3=SET_ROWS_Q8_0
-layout(push_constant) uniform PushArgs {
-    uint64_t src_va;
-    uint64_t scale_va;   // optional [head_dim, n_head] F32
-    uint64_t tau_va;     // optional [n_tokens] F32
-    uint64_t ids_va;     // optional SET_ROWS indices
-    uint64_t dst_va;
-    uint     head_dim;   // <= 128
-    uint     n_head;
-    uint     n_tokens;
-    uint     flags;
-    uint     store_mode;
-    uint     ids_is_i64;
-    uint     i_nb0;      // bytes
-    uint     d_nb1;      // bytes (SET_ROWS row stride)
-    float    param;      // clip_thresh (L2_CLIP) or eps (RMS_NORM)
-    uint     s_nb1;      // floats
-    uint     s_nb2;      // floats
-} pc;
-
-void main() {
-    const uint lane = gl_LocalInvocationID.x;
-    const uint head = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-    const uint tok  = gl_WorkGroupID.y;
-    if (head >= pc.n_head || tok >= pc.n_tokens) return;
-
-    const uint D = pc.head_dim;
-    const uint s_base = tok * pc.s_nb2 + head * pc.s_nb1;
-
-    float reg[4];
-    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-        const uint d = k * 32u + lane;
-        if (d < D) {
-            float v = ConstBufF32(pc.src_va).v[s_base + d];
-            if (pc.scale_va != 0ul) {
-                v *= ConstBufF32(pc.scale_va).v[head * D + d];
-            }
-            reg[k] = v;
-        } else {
-            reg[k] = 0.0;
-        }
-    }
-
-    if ((pc.flags & 3u) != 0u) {
-        // Match k_glsl_row_reduce's exact 32-lane block reduction order (0..31, 32..63, 64..95, 96..127)
-        float s0 = subgroupAdd(reg[0] * reg[0]);
-        float s1 = (D > 32u) ? subgroupAdd(reg[1] * reg[1]) : 0.0;
-        float s2 = (D > 64u) ? subgroupAdd(reg[2] * reg[2]) : 0.0;
-        float s3 = (D > 96u) ? subgroupAdd(reg[3] * reg[3]) : 0.0;
-        float sum_sq = (s0 + s1) + (s2 + s3);
-        if ((pc.flags & 1u) != 0u) {
-            // Exact ggml L2_NORM(x, t) followed by SCALE(t): (x * (1 / max(||x||, t))) * t
-            float inv_norm = 1.0 / max(sqrt(sum_sq), pc.param);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                precise float t = reg[k] * inv_norm;
-                reg[k] = t * pc.param;
-            }
-        } else {
-            float sc = inversesqrt(sum_sq / float(D) + pc.param);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                reg[k] *= sc;
-            }
-        }
-    }
-
-    if (pc.tau_va != 0ul) {
-        float tv = ConstBufF32(pc.tau_va).v[tok];
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            reg[k] *= tv;
-        }
-    }
-
-    if ((pc.flags & 12u) != 0u) {
-        const bool is_128 = (pc.flags & 8u) != 0u;
-        const float fsc   = is_128 ? 0.08838834764831845 : 0.125;
-        const uint el_w   = (D + 31u) >> 5u;
-
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            if (k < el_w) reg[k] *= fsc;
-        }
-        [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                if (k < el_w) {
-                    float a = reg[k];
-                    float b = subgroupShuffleXor(a, h);
-                    reg[k] = ((lane & h) == 0u) ? (a + b) : (b - a);
-                }
-            }
-        }
-        // Stage h = 32
-        {
-            float a0 = reg[0], a1 = reg[1];
-            reg[0] = a0 + a1;
-            reg[1] = a0 - a1;
-        }
-        if (el_w >= 4u) {
-            float a2 = reg[2], a3 = reg[3];
-            reg[2] = a2 + a3;
-            reg[3] = a2 - a3;
-        }
-        // Stage h = 64 (only for FWHT_128)
-        if (is_128) {
-            float b0 = reg[0], b1 = reg[1], b2 = reg[2], b3 = reg[3];
-            reg[0] = b0 + b2;
-            reg[1] = b1 + b3;
-            reg[2] = b0 - b2;
-            reg[3] = b1 - b3;
-        }
-    }
-
-    if (pc.store_mode == 0u) {
-        const uint d_base = (tok * pc.n_head + head) * D;
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            const uint d = k * 32u + lane;
-            if (d < D) {
-                BufF32(pc.dst_va).v[d_base + d] = reg[k];
-            }
-        }
-    } else {
-        int64_t dst_row = (pc.ids_is_i64 != 0u)
-            ? ConstBufI64(pc.ids_va + uint64_t(tok) * pc.i_nb0).v[0]
-            : int64_t(ConstBufI32(pc.ids_va + uint64_t(tok) * pc.i_nb0).v[0]);
-        if (dst_row < 0l) return;
-
-        uint64_t d_row = pc.dst_va + uint64_t(dst_row) * pc.d_nb1;
-        if (pc.store_mode == 1u) {
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                const uint d = k * 32u + lane;
-                if (d < D) BufF32(d_row).v[head * D + d] = reg[k];
-            }
-        } else if (pc.store_mode == 2u) {
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                const uint d = k * 32u + lane;
-                if (d < D) BufF16(d_row).v[head * D + d] = float16_t(reg[k]);
-            }
-        } else {
-            // GGML_TYPE_Q8_0: each k in [0..D/32-1] is one exact 32-lane block
-            const uint n_blks_head = D >> 5u;
-            const uint blk_base    = head * n_blks_head;
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                if (k < n_blks_head) {
-                    float v    = reg[k];
-                    float amax = subgroupMax(abs(v));
-                    float sc   = amax * (1.0 / 127.0);
-                    float id   = (sc != 0.0) ? (1.0 / sc) : 0.0;
-                    int   q    = clamp(int(round(v * id)), -127, 127);
-                    uint64_t bva = d_row + uint64_t(blk_base + k) * 34ul;
-                    if (lane == 0u) {
-                        BufF16(bva).v[0] = float16_t(sc);
-                    }
-                    int q_hi = subgroupShuffleXor(q, 1u);
-                    if ((lane & 1u) == 0u) {
-                        BufU16(bva + 2ul).v[lane >> 1u] =
-                            uint16_t((uint(q) & 0xFFu) | ((uint(q_hi) & 0xFFu) << 8u));
-                    }
-                }
-            }
-        }
-    }
-}
-)GLSL";
-
-struct prep_norm_fwht_store_push {
-    uint64_t src_va, scale_va, tau_va, ids_va, dst_va;
-    uint32_t head_dim, n_head, n_tokens, flags, store_mode, ids_is_i64, i_nb0, d_nb1;
-    float    param;
-    uint32_t s_nb1, s_nb2;
-};
-static_assert(sizeof(prep_norm_fwht_store_push) <= AGX_MAX_PUSH_BYTES, "prep_norm_fwht_store_push > 256B");
-
-static const char * k_glsl_full_shortconv = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t past_va;      // history view [n_hist, n_ch, n_s]
-    uint64_t cur_va;       // input [n_ch, n_t, n_s] contiguous
-    uint64_t w_va;         // static conv weight [n_conv, n_ch]
-    uint64_t dyn_va;       // optional dynamic taps [n_conv, n_heads, n_t * n_s]
-    uint64_t cell_va;      // optional state store cell [n_hist * n_ch, n_s] or rollback slots
-    uint64_t post_add_va;  // optional trailing residual [n_ch, n_t * n_s]
-    uint64_t dst_va;       // output [n_ch, n_t * n_s]
-    uint     past_nb1;     // floats
-    uint     past_nb2;     // floats
-    uint     w_nb1;        // floats
-    uint     cell_nb1;     // floats (sequence stride)
-    uint     n_conv;
-    uint     n_ch;
-    uint     n_t;
-    uint     n_s;
-    uint     n_heads;
-    uint     head_dim;
-    float    res_scale;
-    float    res_bias;
-    uint     cell_n_slots; // 1 for CPY, Kw for DSpark n_rs_seq > 0 rollback SET_ROWS
-    uint     cell_slot_nb1;// floats (rollback slot stride; 0 for CPY)
-    uint     tile_t;       // >0: vec4 + time-tiled rolling-register fastpath (n_conv==4, !has_dyn)
-    uint     _pad0;
-} pc;
-
-vec4 load_cur_or_past_v4(uint seq, int t_s, uint ch4, uint n_ch4, uint c0) {
-    if (t_s >= 0) {
-        return ConstBufVec4(pc.cur_va).v[(seq * pc.n_t + uint(t_s)) * n_ch4 + ch4];
-    }
-    const uint p_idx = uint(3 + t_s);
-    const uint p_seq = seq * pc.past_nb2;
-    ConstBufF32 pf = ConstBufF32(pc.past_va);
-    return vec4(
-        pf.v[p_seq + (c0 + 0u) * pc.past_nb1 + p_idx],
-        pf.v[p_seq + (c0 + 1u) * pc.past_nb1 + p_idx],
-        pf.v[p_seq + (c0 + 2u) * pc.past_nb1 + p_idx],
-        pf.v[p_seq + (c0 + 3u) * pc.past_nb1 + p_idx]
-    );
-}
-
-void main() {
-    if (pc.tile_t > 0u) {
-        // Wave 12 vec4 + time-tiled rolling-register fastpath (n_conv == 4, !has_dyn, 16B aligned):
-        // Cuts cur DRAM reads 2.91x, weight loads 8x, and writes DSpark rollback slots from registers!
-        const uint ch4   = gl_GlobalInvocationID.x;
-        const uint n_ch4 = pc.n_ch >> 2u;
-        const uint t_beg = gl_WorkGroupID.y * pc.tile_t;
-        const uint seq   = gl_WorkGroupID.z;
-        if (ch4 >= n_ch4 || t_beg >= pc.n_t || seq >= pc.n_s) return;
-
-        const uint c0  = ch4 << 2u;
-        ConstBufF32 wf = ConstBufF32(pc.w_va);
-        const uint w0b = (c0 + 0u) * pc.w_nb1;
-        const uint w1b = (c0 + 1u) * pc.w_nb1;
-        const uint w2b = (c0 + 2u) * pc.w_nb1;
-        const uint w3b = (c0 + 3u) * pc.w_nb1;
-        const vec4 wl3 = vec4(wf.v[w0b + 0u], wf.v[w1b + 0u], wf.v[w2b + 0u], wf.v[w3b + 0u]);
-        const vec4 wl2 = vec4(wf.v[w0b + 1u], wf.v[w1b + 1u], wf.v[w2b + 1u], wf.v[w3b + 1u]);
-        const vec4 wl1 = vec4(wf.v[w0b + 2u], wf.v[w1b + 2u], wf.v[w2b + 2u], wf.v[w3b + 2u]);
-        const vec4 wl0 = vec4(wf.v[w0b + 3u], wf.v[w1b + 3u], wf.v[w2b + 3u], wf.v[w3b + 3u]);
-
-        vec4 xm3 = load_cur_or_past_v4(seq, int(t_beg) - 3, ch4, n_ch4, c0);
-        vec4 xm2 = load_cur_or_past_v4(seq, int(t_beg) - 2, ch4, n_ch4, c0);
-        vec4 xm1 = load_cur_or_past_v4(seq, int(t_beg) - 1, ch4, n_ch4, c0);
-
-        const uint t_end = min(t_beg + pc.tile_t, pc.n_t);
-        ConstBufVec4 curb = ConstBufVec4(pc.cur_va);
-        BufVec4      dstb = BufVec4(pc.dst_va);
-        const bool   has_pa = (pc.post_add_va != 0ul);
-
-        for (uint t = t_beg; t < t_end; ++t) {
-            const uint tok = seq * pc.n_t + t;
-            const uint idx = tok * n_ch4 + ch4;
-            const vec4 x0  = curb.v[idx];
-            const vec4 sum = x0 * wl0 + xm1 * wl1 + xm2 * wl2 + xm3 * wl3;
-            vec4 out_v = (x0 + sum) * pc.res_scale + vec4(pc.res_bias);
-            if (has_pa) {
-                out_v += ConstBufVec4(pc.post_add_va).v[idx];
-            }
-            dstb.v[idx] = out_v;
-
-            const uint rb_k = (pc.n_t - 1u) - t;
-            if (pc.cell_va != 0ul && rb_k < pc.cell_n_slots) {
-                const uint cb = seq * pc.cell_nb1 + rb_k * pc.cell_slot_nb1 + c0 * 3u;
-                BufF32 cb_f = BufF32(pc.cell_va);
-                cb_f.v[cb +  0u] = xm2.x; cb_f.v[cb +  1u] = xm1.x; cb_f.v[cb +  2u] = x0.x;
-                cb_f.v[cb +  3u] = xm2.y; cb_f.v[cb +  4u] = xm1.y; cb_f.v[cb +  5u] = x0.y;
-                cb_f.v[cb +  6u] = xm2.z; cb_f.v[cb +  7u] = xm1.z; cb_f.v[cb +  8u] = x0.z;
-                cb_f.v[cb +  9u] = xm2.w; cb_f.v[cb + 10u] = xm1.w; cb_f.v[cb + 11u] = x0.w;
-            }
-            xm3 = xm2;
-            xm2 = xm1;
-            xm1 = x0;
-        }
-        return;
-    }
-
-    const uint ch  = gl_GlobalInvocationID.x;
-    const uint t   = gl_WorkGroupID.y;
-    const uint seq = gl_WorkGroupID.z;
-    if (ch >= pc.n_ch || t >= pc.n_t || seq >= pc.n_s) return;
-
-    const uint tok     = seq * pc.n_t + t;
-    const uint n_conv  = pc.n_conv;
-    const uint n_hist  = n_conv - 1u;
-    const uint p_base  = seq * pc.past_nb2 + ch * pc.past_nb1;
-    const uint w_base  = ch * pc.w_nb1;
-    const bool has_dyn = (pc.dyn_va != 0ul);
-    uint d_base = 0u;
-    if (has_dyn) {
-        const uint head = ((pc.head_dim & (pc.head_dim - 1u)) == 0u)
-            ? (ch >> findLSB(pc.head_dim))
-            : (ch / pc.head_dim);
-        d_base = (tok * pc.n_heads + head) * n_conv;
-    }
-
-    float x_cur = ConstBufF32(pc.cur_va).v[tok * pc.n_ch + ch];
-    float sum   = 0.0;
-    for (uint lag = 0u; lag < n_conv; ++lag) {
-        float x_lag = (lag == 0u) ? x_cur : (
-            (t >= lag)
-                ? ConstBufF32(pc.cur_va).v[(tok - lag) * pc.n_ch + ch]
-                : ConstBufF32(pc.past_va).v[p_base + (n_hist - (lag - t))]);
-        sum += x_lag * ConstBufF32(pc.w_va).v[w_base + (n_hist - lag)];
-        if (has_dyn) {
-            sum += x_lag * ConstBufF32(pc.dyn_va).v[d_base + lag];
-        }
-    }
-
-    // Update recurrent conv state (last n_hist raw inputs, oldest -> newest; supports DSpark rollback slots!)
-    const uint rb_k = (pc.n_t - 1u) - t;
-    if (pc.cell_va != 0ul && rb_k < pc.cell_n_slots) {
-        float new_h[8];
-        uint lim = min(n_hist, 8u);
-        for (uint s = 0u; s < lim; ++s) {
-            uint lag = (n_hist - 1u) - s;
-            if (t >= lag) {
-                new_h[s] = ConstBufF32(pc.cur_va).v[(tok - lag) * pc.n_ch + ch];
-            } else {
-                new_h[s] = ConstBufF32(pc.past_va).v[p_base + (n_hist - (lag - t))];
-            }
-        }
-        uint c_base = seq * pc.cell_nb1 + rb_k * pc.cell_slot_nb1 + ch * n_hist;
-        for (uint s = 0u; s < lim; ++s) {
-            BufF32(pc.cell_va).v[c_base + s] = new_h[s];
-        }
-    }
-
-    float out_v = (x_cur + sum) * pc.res_scale + pc.res_bias;
-    if (pc.post_add_va != 0ul) {
-        out_v += ConstBufF32(pc.post_add_va).v[tok * pc.n_ch + ch];
-    }
-    BufF32(pc.dst_va).v[tok * pc.n_ch + ch] = out_v;
-}
-)GLSL";
-
-struct full_shortconv_push {
-    uint64_t past_va, cur_va, w_va, dyn_va, cell_va, post_add_va, dst_va;
-    uint32_t past_nb1, past_nb2, w_nb1, cell_nb1;
-    uint32_t n_conv, n_ch, n_t, n_s, n_heads, head_dim;
-    float    res_scale, res_bias;
-    uint32_t cell_n_slots, cell_slot_nb1, tile_t, _pad0;
-};
-static_assert(sizeof(full_shortconv_push) <= AGX_MAX_PUSH_BYTES, "full_shortconv_push > 256B");
-
-// Wave 8 Fused [K_conv / V_conv + L2_CLIP / RMS_NORM + [tau] + [FWHT64/128] + [SET_ROWS(F32/F16/Q8_0)]]!
-// Eliminates 96 dispatches, 48-96 strong_usc barriers, and 1.61 GB F32 DRAM traffic on pp2048!
-static const char * k_glsl_sconv_prep_store = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-#extension GL_EXT_control_flow_attributes : require
-
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufI64 { int64_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufF16 { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufU16 { uint16_t v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t past_va;
-    uint64_t cur_va;
-    uint64_t w_va;
-    uint64_t dyn_va;
-    uint64_t cell_va;
-    uint64_t scale_va;
-    uint64_t tau_va;
-    uint64_t ids_va;
-    uint64_t dst_va;
-    uint     past_nb1;
-    uint     past_nb2;
-    uint     w_nb1;
-    uint     cell_nb1;
-    uint     n_conv;
-    uint     head_dim;
-    uint     n_head;
-    uint     n_t;
-    uint     n_s;
-    uint     dyn_heads;
-    uint     flags;      // bit0=L2_CLIP, bit1=RMS_NORM, bit2=FWHT_64, bit3=FWHT_128
-    uint     store_mode; // 0=F32_CONT, 1=SET_ROWS_F32, 2=SET_ROWS_F16, 3=SET_ROWS_Q8_0
-    uint     ids_is_i64;
-    uint     i_nb0;
-    uint     d_nb1;
-    float    res_scale;
-    float    res_bias;
-    float    param;
-    uint     cell_n_slots;  // 1 for CPY, Kw for DSpark n_rs_seq > 0 rollback SET_ROWS
-    uint     cell_slot_nb1; // floats (rollback slot stride; 0 for CPY)
-} pc;
-
-void main() {
-    const uint lane     = gl_LocalInvocationID.x;
-    const uint head     = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-    const uint tok      = gl_WorkGroupID.y;
-    const uint n_tokens = pc.n_t * pc.n_s;
-    if (head >= pc.n_head || tok >= n_tokens) return;
-
-    const uint D       = pc.head_dim;
-    const uint n_ch    = pc.n_head * D;
-    const uint seq     = (pc.n_s <= 1u) ? 0u  : (tok / pc.n_t);
-    const uint t       = (pc.n_s <= 1u) ? tok : (tok % pc.n_t);
-    const uint n_conv  = pc.n_conv;
-    const uint n_hist  = n_conv - 1u;
-    const bool has_dyn = (pc.dyn_va != 0ul);
-    const uint dyn_dim = has_dyn ? (n_ch / pc.dyn_heads) : n_ch;
-    const bool dyn_hoist = has_dyn && (pc.dyn_heads == pc.n_head) && (n_conv <= 8u);
-    float dyn_w[8];
-    if (dyn_hoist) {
-        const uint d_base_h = (tok * pc.dyn_heads + head) * n_conv;
-        for (uint lag = 0u; lag < n_conv; ++lag) {
-            dyn_w[lag] = ConstBufF32(pc.dyn_va).v[d_base_h + lag];
-        }
-    }
-    const uint rb_k = (pc.n_t - 1u) - t;
-    const bool do_cell_store = (pc.cell_va != 0ul) && (rb_k < pc.cell_n_slots);
-
-    float reg[4];
-    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-        const uint d = k * 32u + lane;
-        if (d < D) {
-            const uint ch     = head * D + d;
-            const uint p_base = seq * pc.past_nb2 + ch * pc.past_nb1;
-            const uint w_base = ch * pc.w_nb1;
-            const uint d_head = (pc.dyn_heads == pc.n_head) ? head : (ch / dyn_dim);
-            const uint d_base = (has_dyn && !dyn_hoist) ? ((tok * pc.dyn_heads + d_head) * n_conv) : 0u;
-
-            float x_cur = ConstBufF32(pc.cur_va).v[tok * n_ch + ch];
-            float sum   = 0.0;
-            for (uint lag = 0u; lag < n_conv; ++lag) {
-                float x_lag = (lag == 0u) ? x_cur : (
-                    (t >= lag)
-                        ? ConstBufF32(pc.cur_va).v[(tok - lag) * n_ch + ch]
-                        : ConstBufF32(pc.past_va).v[p_base + (n_hist - (lag - t))]);
-                float wt = ConstBufF32(pc.w_va).v[w_base + (n_hist - lag)];
-                if (dyn_hoist) {
-                    wt += dyn_w[lag];
-                } else if (has_dyn) {
-                    wt += ConstBufF32(pc.dyn_va).v[d_base + lag];
-                }
-                sum += x_lag * wt;
-            }
-
-            if (do_cell_store) {
-                uint lim    = min(n_hist, 8u);
-                uint c_base = seq * pc.cell_nb1 + rb_k * pc.cell_slot_nb1 + ch * n_hist;
-                for (uint s = 0u; s < lim; ++s) {
-                    uint lag = (n_hist - 1u) - s;
-                    float hv = (t >= lag)
-                        ? ConstBufF32(pc.cur_va).v[(tok - lag) * n_ch + ch]
-                        : ConstBufF32(pc.past_va).v[p_base + (n_hist - (lag - t))];
-                    BufF32(pc.cell_va).v[c_base + s] = hv;
-                }
-            }
-
-            float v = (x_cur + sum) * pc.res_scale + pc.res_bias;
-            if (pc.scale_va != 0ul) {
-                v *= ConstBufF32(pc.scale_va).v[ch];
-            }
-            reg[k] = v;
-        } else {
-            reg[k] = 0.0;
-        }
-    }
-
-    if ((pc.flags & 3u) != 0u) {
-        float s0 = subgroupAdd(reg[0] * reg[0]);
-        float s1 = (D > 32u) ? subgroupAdd(reg[1] * reg[1]) : 0.0;
-        float s2 = (D > 64u) ? subgroupAdd(reg[2] * reg[2]) : 0.0;
-        float s3 = (D > 96u) ? subgroupAdd(reg[3] * reg[3]) : 0.0;
-        float sum_sq = (s0 + s1) + (s2 + s3);
-        if ((pc.flags & 1u) != 0u) {
-            float inv_norm = 1.0 / max(sqrt(sum_sq), pc.param);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                precise float tv = reg[k] * inv_norm;
-                reg[k] = tv * pc.param;
-            }
-        } else {
-            float sc = inversesqrt(sum_sq / float(D) + pc.param);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                reg[k] *= sc;
-            }
-        }
-    }
-
-    if (pc.tau_va != 0ul) {
-        float tv = ConstBufF32(pc.tau_va).v[tok];
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            reg[k] *= tv;
-        }
-    }
-
-    if ((pc.flags & 12u) != 0u) {
-        const bool is_128 = (pc.flags & 8u) != 0u;
-        const float fsc   = is_128 ? 0.08838834764831845 : 0.125;
-        const uint el_w   = (D + 31u) >> 5u;
-
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            if (k < el_w) reg[k] *= fsc;
-        }
-        [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                if (k < el_w) {
-                    float a = reg[k];
-                    float b = subgroupShuffleXor(a, h);
-                    reg[k] = ((lane & h) == 0u) ? (a + b) : (b - a);
-                }
-            }
-        }
-        {
-            float a0 = reg[0], a1 = reg[1];
-            reg[0] = a0 + a1;
-            reg[1] = a0 - a1;
-        }
-        if (el_w >= 4u) {
-            float a2 = reg[2], a3 = reg[3];
-            reg[2] = a2 + a3;
-            reg[3] = a2 - a3;
-        }
-        if (is_128) {
-            float b0 = reg[0], b1 = reg[1], b2 = reg[2], b3 = reg[3];
-            reg[0] = b0 + b2;
-            reg[1] = b1 + b3;
-            reg[2] = b0 - b2;
-            reg[3] = b1 - b3;
-        }
-    }
-
-    if (pc.store_mode == 0u) {
-        const uint d_base = (tok * pc.n_head + head) * D;
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            const uint d = k * 32u + lane;
-            if (d < D) {
-                BufF32(pc.dst_va).v[d_base + d] = reg[k];
-            }
-        }
-    } else {
-        int64_t dst_row = (pc.ids_is_i64 != 0u)
-            ? ConstBufI64(pc.ids_va + uint64_t(tok) * pc.i_nb0).v[0]
-            : int64_t(ConstBufI32(pc.ids_va + uint64_t(tok) * pc.i_nb0).v[0]);
-        if (dst_row < 0l) return;
-
-        uint64_t d_row = pc.dst_va + uint64_t(dst_row) * pc.d_nb1;
-        if (pc.store_mode == 1u) {
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                const uint d = k * 32u + lane;
-                if (d < D) BufF32(d_row).v[head * D + d] = reg[k];
-            }
-        } else if (pc.store_mode == 2u) {
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                const uint d = k * 32u + lane;
-                if (d < D) BufF16(d_row).v[head * D + d] = float16_t(reg[k]);
-            }
-        } else {
-            const uint n_blks_head = D >> 5u;
-            const uint blk_base    = head * n_blks_head;
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                if (k < n_blks_head) {
-                    float v    = reg[k];
-                    float amax = subgroupMax(abs(v));
-                    float sc   = amax * (1.0 / 127.0);
-                    float id   = (sc != 0.0) ? (1.0 / sc) : 0.0;
-                    int   q    = clamp(int(round(v * id)), -127, 127);
-                    uint64_t bva = d_row + uint64_t(blk_base + k) * 34ul;
-                    if (lane == 0u) {
-                        BufF16(bva).v[0] = float16_t(sc);
-                    }
-                    int q_hi = subgroupShuffleXor(q, 1u);
-                    if ((lane & 1u) == 0u) {
-                        BufU16(bva + 2ul).v[lane >> 1u] =
-                            uint16_t((uint(q) & 0xFFu) | ((uint(q_hi) & 0xFFu) << 8u));
-                    }
-                }
-            }
-        }
-    }
-}
-)GLSL";
-
-struct sconv_prep_store_push {
-    uint64_t past_va, cur_va, w_va, dyn_va, cell_va, scale_va, tau_va, ids_va, dst_va;
-    uint32_t past_nb1, past_nb2, w_nb1, cell_nb1;
-    uint32_t n_conv, head_dim, n_head, n_t, n_s, dyn_heads;
-    uint32_t flags, store_mode, ids_is_i64, i_nb0, d_nb1;
-    float    res_scale, res_bias, param;
-    uint32_t cell_n_slots, cell_slot_nb1;
-};
-static_assert(sizeof(sconv_prep_store_push) <= AGX_MAX_PUSH_BYTES, "sconv_prep_store_push > 256B");
-
-// Wave 10/12 Pre-Scan of Exact Active [kv_beg, kv_end) & All-Zero Interior [z_beg, z_end) Mask Tile Bounds
-// Runs ONCE per unique 1-head mask in Wave 0 (2 dispatches total = 0.03 ms for all 48 Inkling 2 layers),
-// with 128-bit uvec4 loads (64 KV/iter) + unlimited-n_kv span_no_holes + all-zero mask skip!
-static const char * k_glsl_fa_mask_bounds = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly  buffer ConstBufF16   { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer ConstBufF32   { float     v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4     v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4  { vec4      v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer BufUvec4W    { uvec4     v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t mask_va;
-    uint64_t bounds_va;
-    uint     n_kv;
-    uint     n_tokens;
-    uint     mask_nb1;
-    uint     is_f16;
-    uint     q_br;
-    uint     disable_zero_mask;
-} pc;
-
-shared uint s_min[4];
-shared uint s_max[4];
-shared uint s_bits[4];
-shared uint s_nz[4];
-
-void main() {
-    const uint q_br   = (pc.q_br > 16u) ? 32u : 16u;
-    const uint q_tile = gl_WorkGroupID.x;
-    const uint q0     = q_tile * q_br;
-    const uint tid    = gl_LocalInvocationID.x;
-    const uint sg     = tid >> 5u;
-    const uint ql0    = tid >> 3u;       // 0..15
-    const uint kl8    = (tid & 7u) * 8u; // 0, 8, 16, 24, 32, 40, 48, 56 (64 KV/iter!)
-
-    uint my_min          = 0xFFFFFFFFu;
-    uint my_max          = 0u;
-    uint total_valid_t64 = 0u;
-    uint z_min           = 0xFFFFFFFFu;
-    uint z_max           = 0u;
-    uint total_zero_t64  = 0u;
-
-    const bool vec_f16  = (pc.is_f16 != 0u) && ((pc.mask_va & 15ul) == 0ul) && ((pc.mask_nb1 & 15u) == 0u);
-    const bool vec_f32  = (pc.is_f16 == 0u) && ((pc.mask_va & 15ul) == 0ul) && ((pc.mask_nb1 & 15u) == 0u);
-    const uint r_passes = (q_br > 16u) ? 2u : 1u;
-
-    // 2048-KV chunks (32 x 64-KV tiles per chunk -> 1 uint32 bitmask, exact up to 1M+ ctx!)
-    for (uint chunk0 = 0u; chunk0 < pc.n_kv; chunk0 += 2048u) {
-        const uint chunk_end = min(chunk0 + 2048u, pc.n_kv);
-        uint my_bits = 0u;
-        uint my_nz   = 0u;
-        for (uint rp = 0u; rp < r_passes; ++rp) {
-            const uint q_row = q0 + ql0 + rp * 16u;
-            if (q_row < pc.n_tokens) {
-                const uint64_t rva = pc.mask_va + uint64_t(q_row) * uint64_t(pc.mask_nb1);
-                for (uint kv0 = chunk0; kv0 < chunk_end; kv0 += 64u) {
-                    const uint rem = pc.n_kv - kv0;
-                    const uint tbit = 1u << ((kv0 - chunk0) >> 6u);
-                    bool ok = false;
-                    bool any_nz = false;
-                    if (rem >= 64u && vec_f16) {
-                        uvec4 p = ConstBufUvec4(rva + uint64_t(kv0 + kl8) * 2ul).v[0];
-                        any_nz = (((p.x | p.y | p.z | p.w) & 0x7FFF7FFFu) != 0u);
-                        if (!any_nz) {
-                            ok = true; // all 8 elements are exact +/-0.0 -> guaranteed > -1e30!
-                        } else {
-                            vec4 m0 = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
-                            vec4 m1 = vec4(unpackHalf2x16(p.z), unpackHalf2x16(p.w));
-                            ok = (m0.x > -1.0e30) || (m0.y > -1.0e30) || (m0.z > -1.0e30) || (m0.w > -1.0e30) ||
-                                 (m1.x > -1.0e30) || (m1.y > -1.0e30) || (m1.z > -1.0e30) || (m1.w > -1.0e30);
-                        }
-                    } else if (rem >= 64u && vec_f32) {
-                        const uint64_t cva = rva + uint64_t(kv0 + kl8) * 4ul;
-                        vec4 m0 = ConstBufVec4(cva).v[0];
-                        vec4 m1 = ConstBufVec4(cva).v[1];
-                        ok = (m0.x > -1.0e30) || (m0.y > -1.0e30) || (m0.z > -1.0e30) || (m0.w > -1.0e30) ||
-                             (m1.x > -1.0e30) || (m1.y > -1.0e30) || (m1.z > -1.0e30) || (m1.w > -1.0e30);
-                        any_nz = any(notEqual(m0, vec4(0.0))) || any(notEqual(m1, vec4(0.0)));
-                    } else {
-                        if (rem < 64u) any_nz = true;
-                        for (uint c = 0u; c < 8u; ++c) {
-                            if (kl8 + c < rem) {
-                                float v = (pc.is_f16 != 0u) ? float(ConstBufF16(rva).v[kv0 + kl8 + c])
-                                                            : ConstBufF32(rva).v[kv0 + kl8 + c];
-                                if (v > -1.0e30) ok = true;
-                                if (v != 0.0) any_nz = true;
-                            }
-                        }
-                    }
-                    if (ok) {
-                        my_min = min(my_min, kv0);
-                        my_max = max(my_max, min(kv0 + 64u, pc.n_kv));
-                        my_bits |= tbit;
-                    }
-                    if (any_nz) {
-                        my_nz |= tbit;
-                    }
-                }
-            }
-        }
-        uint b_or  = subgroupOr(my_bits);
-        uint nz_or = subgroupOr(my_nz);
-        if ((tid & 31u) == 0u) {
-            s_bits[sg] = b_or;
-            s_nz[sg]   = nz_or;
-        }
-        barrier();
-        if (tid == 0u) {
-            uint u_valid = s_bits[0] | s_bits[1] | s_bits[2] | s_bits[3];
-            uint u_nz    = s_nz[0]   | s_nz[1]   | s_nz[2]   | s_nz[3];
-            total_valid_t64 += uint(bitCount(u_valid));
-            uint full_tiles = (chunk_end - chunk0) >> 6u;
-            uint full_mask  = (full_tiles >= 32u) ? 0xFFFFFFFFu : ((1u << full_tiles) - 1u);
-            uint u_zero     = (~u_nz) & full_mask;
-            if (u_zero != 0u) {
-                uint zf = chunk0 + uint(findLSB(u_zero)) * 64u;
-                uint zl = chunk0 + (uint(findMSB(u_zero)) + 1u) * 64u;
-                z_min = min(z_min, zf);
-                z_max = max(z_max, zl);
-                total_zero_t64 += uint(bitCount(u_zero));
-            }
-        }
-        if (chunk_end < pc.n_kv) {
-            barrier();
-        }
-    }
-
-    uint sg_min = subgroupMin(my_min);
-    uint sg_max = subgroupMax(my_max);
-    if ((tid & 31u) == 0u) {
-        s_min[sg] = sg_min;
-        s_max[sg] = sg_max;
-    }
-    barrier();
-
-    if (tid == 0u) {
-        uint gmin  = min(min(s_min[0], s_min[1]), min(s_min[2], s_min[3]));
-        uint gmax  = max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3]));
-        uint z_beg = 0u;
-        uint z_end = 0u;
-        if (gmin >= gmax) {
-            gmin = pc.n_kv;
-            gmax = 0u;
-        } else {
-            const uint span_tiles = ((gmax + 63u) >> 6u) - (gmin >> 6u);
-            if (total_valid_t64 == span_tiles) {
-                gmax |= 0x80000000u; // contiguous active 64-KV span (zero -INF hole tiles!)
-            }
-            if (pc.disable_zero_mask == 0u && z_min < z_max && total_zero_t64 == ((z_max - z_min) >> 6u)) {
-                z_beg = z_min;
-                z_end = z_max;
-            }
-        }
-        BufUvec4W(pc.bounds_va).v[q_tile] = uvec4(gmin, gmax, z_beg, z_end);
-    }
-}
-)GLSL";
-
-struct fa_mask_bounds_push {
-    uint64_t mask_va, bounds_va;
-    uint32_t n_kv, n_tokens, mask_nb1, is_f16, q_br, disable_zero_mask;
-};
-static_assert(sizeof(fa_mask_bounds_push) <= AGX_MAX_PUSH_BYTES, "fa_mask_bounds_push > 256B");
-
-static const char * k_glsl_router_topk_norm = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
-
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufI32 { int v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t logits_va;
-    uint64_t bias_va;
-    uint64_t ids_dst_va;
-    uint64_t w_dst_va;
-    uint     n_exp;
-    uint     k_out;
-    uint     n_tokens;
-    uint     ids_nb1;
-    float    norm_eps;
-    float    w_scale;
-} pc;
-
-shared float s_prob[512];
-shared float s_val[512];
-shared int   s_idx[512];
-
-void main() {
-    const uint tok = gl_WorkGroupID.x;
-    const uint tid = gl_LocalInvocationID.x;
-    if (tok >= pc.n_tokens || pc.n_exp == 0u || pc.k_out == 0u) return;
-
-    const float neg_inf = uintBitsToFloat(0xFF800000u);
-    uint n_pad = 1u;
-    while (n_pad < pc.n_exp) n_pad <<= 1u;
-
-    const uint l_base = tok * pc.n_exp;
-    if (tid < n_pad) {
-        if (tid < pc.n_exp) {
-            float p = 1.0 / (1.0 + exp(-ConstBufF32(pc.logits_va).v[l_base + tid]));
-            float s = (pc.bias_va != 0ul) ? (p + ConstBufF32(pc.bias_va).v[tid]) : p;
-            s_prob[tid] = p;
-            s_val[tid]  = s;
-            s_idx[tid]  = int(tid);
-        } else {
-            s_prob[tid] = 0.0;
-            s_val[tid]  = neg_inf;
-            s_idx[tid]  = 0x7FFFFFFF;
-        }
-    }
-    if (tid + 256u < n_pad) {
-        uint e2 = tid + 256u;
-        if (e2 < pc.n_exp) {
-            float p = 1.0 / (1.0 + exp(-ConstBufF32(pc.logits_va).v[l_base + e2]));
-            float s = (pc.bias_va != 0ul) ? (p + ConstBufF32(pc.bias_va).v[e2]) : p;
-            s_prob[e2] = p;
-            s_val[e2]  = s;
-            s_idx[e2]  = int(e2);
-        } else {
-            s_prob[e2] = 0.0;
-            s_val[e2]  = neg_inf;
-            s_idx[e2]  = 0x7FFFFFFF;
-        }
-    }
-    barrier();
-
-    const uint half_n = n_pad >> 1u;
-    for (uint k = 2u; k <= n_pad; k <<= 1u) {
-        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            if (tid < half_n) {
-                uint low_mask = j - 1u;
-                uint lo = ((tid & ~low_mask) << 1u) | (tid & low_mask);
-                uint hi = lo | j;
-                bool asc_dir = ((lo & k) == 0u);
-                float va = s_val[lo]; int ia = s_idx[lo];
-                float vb = s_val[hi]; int ib = s_idx[hi];
-                bool a_before_b = (va > vb || (va == vb && ia < ib));
-                if (asc_dir ? (!a_before_b) : a_before_b) {
-                    s_val[lo] = vb; s_idx[lo] = ib;
-                    s_val[hi] = va; s_idx[hi] = ia;
-                }
-            }
-            barrier();
-        }
-    }
-
-    if (tid < 32u) {
-        int   eid = (tid < pc.k_out) ? s_idx[tid] : 0;
-        float p   = (tid < pc.k_out) ? s_prob[uint(eid)] : 0.0;
-        float sp  = subgroupAdd(p);
-        float inv = pc.w_scale / (sp + pc.norm_eps);
-        if (tid < pc.k_out) {
-            BufI32(pc.ids_dst_va).v[tok * pc.ids_nb1 + tid] = eid;
-            BufF32(pc.w_dst_va).v[tok * pc.k_out + tid]     = p * inv;
-        }
-    }
-}
-)GLSL";
-
-struct router_topk_norm_push {
-    uint64_t logits_va, bias_va, ids_dst_va, w_dst_va;
-    uint32_t n_exp, k_out, n_tokens, ids_nb1;
-    float    norm_eps, w_scale;
-};
-static_assert(sizeof(router_topk_norm_push) <= AGX_MAX_PUSH_BYTES, "router_topk_norm_push > 256B");
-
-static const char * k_glsl_rel_bias_gather = R"GLSL(
-#version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_EXT_shader_16bit_storage : require
-
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer BufF16 { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) buffer BufUvec2W { uvec2 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufI32 { int v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufIvec4 { ivec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ConstBufU16 { uint16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ConstBufF16 { float16_t v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufUvec2 { uvec2 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ConstBufI8 { int8_t v[]; };
-
-layout(push_constant) uniform PushArgs {
-    uint64_t rcur_va;
-    uint64_t bias_va;
-    uint64_t sinks_va;
-    uint64_t rel_pos_va;
-    uint64_t mask_va;    // optional [n_kv, n_t, mask_ne2, mask_ne3] F16/F32
-    uint64_t dst_va;
-    uint64_t bounds_va;  // optional Wave-0 uvec2[n_q_tiles] active [kv_beg, kv_end) bounds!
-    uint     n_rel;
-    uint     n_extent;
-    uint     n_kv;
-    uint     n_head;
-    uint     n_t;
-    uint     n_stream;
-    uint     bias_wtype; // 0=F32, 1=F16, 2=BF16, 3=Q8_0_RAW
-    uint     bias_nb1;   // bytes
-    uint     rpos_nb0;   // bytes
-    uint     rpos_nb1;   // bytes
-    uint     mask_ne2;   // 1 or n_head
-    uint     mask_ne3;   // 1 or n_stream
-    uint     flags;      // bit0=mask_is_f16, bit1=dst_is_f16, bit2=vec4_f16_fastpath
-    uint     pad0;
-} pc;
-
-shared float s_r[64];
-shared vec4  s_r4[16];
-shared float s_sink;
-
-float eval_rel_dot(int dist) {
-    if (dist < 0 || uint(dist) >= pc.n_extent) return 0.0;
-    uint64_t row_va = pc.bias_va + uint64_t(dist) * uint64_t(pc.bias_nb1);
-    const bool vec4_ok = ((pc.n_rel & 3u) == 0u) && ((row_va & 7ul) == 0ul);
-    float acc = 0.0;
-    if (pc.bias_wtype == 0u) {
-        if (vec4_ok && ((row_va & 15ul) == 0ul)) {
-            const uint n4 = pc.n_rel >> 2u;
-            ConstBufVec4 rb = ConstBufVec4(row_va);
-            for (uint g = 0u; g < n4; ++g) {
-                acc += dot(rb.v[g], s_r4[g]);
-            }
-        } else {
-            for (uint k = 0u; k < pc.n_rel; ++k) {
-                acc += ConstBufF32(row_va).v[k] * s_r[k];
-            }
-        }
-    } else if (pc.bias_wtype == 1u) {
-        if (vec4_ok) {
-            const uint n4 = pc.n_rel >> 2u;
-            ConstBufUvec2 rb = ConstBufUvec2(row_va);
-            for (uint g = 0u; g < n4; ++g) {
-                uvec2 p = rb.v[g];
-                acc += dot(vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y)), s_r4[g]);
-            }
-        } else {
-            for (uint k = 0u; k < pc.n_rel; ++k) {
-                acc += unpackHalf2x16(uint(ConstBufU16(row_va).v[k])).x * s_r[k];
-            }
-        }
-    } else if (pc.bias_wtype == 2u) {
-        if (vec4_ok) {
-            const uint n4 = pc.n_rel >> 2u;
-            ConstBufUvec2 rb = ConstBufUvec2(row_va);
-            for (uint g = 0u; g < n4; ++g) {
-                uvec2 p = rb.v[g];
-                vec4 w = vec4(
-                    uintBitsToFloat((p.x & 0xFFFFu) << 16u),
-                    uintBitsToFloat(p.x & 0xFFFF0000u),
-                    uintBitsToFloat((p.y & 0xFFFFu) << 16u),
-                    uintBitsToFloat(p.y & 0xFFFF0000u));
-                acc += dot(w, s_r4[g]);
-            }
-        } else {
-            for (uint k = 0u; k < pc.n_rel; ++k) {
-                acc += uintBitsToFloat(uint(ConstBufU16(row_va).v[k]) << 16u) * s_r[k];
-            }
-        }
-    } else {
-        uint n_blks = pc.n_rel >> 5u;
-        for (uint b = 0u; b < n_blks; ++b) {
-            uint64_t bva = row_va + uint64_t(b) * 34ul;
-            float d = unpackHalf2x16(uint(ConstBufU16(bva).v[0])).x;
-            float p = 0.0;
-            uint bk = b << 5u;
-            for (uint j = 0u; j < 32u; ++j) {
-                p += float(ConstBufI8(bva + 2ul).v[j]) * s_r[bk + j];
-            }
-            acc += d * p;
-        }
-    }
-    return acc;
-}
-
-void main() {
-    const uint tid   = gl_LocalInvocationID.x;
-    const uint kv    = gl_GlobalInvocationID.x;
-    const uint h     = gl_WorkGroupID.y;
-    const uint tok   = gl_WorkGroupID.z;
-    const uint n_tok = pc.n_t * pc.n_stream;
-    if (h >= pc.n_head || tok >= n_tok) return;
-
-    // Uniform WG early-exit when entire 512-KV / 128-KV WG falls outside PASS_MODE=3's [kv_beg, kv_end)
-    // (eliminates 9.22 GB of dead 0xFC00FC00u DRAM writes + ~700K WG barriers across 40 SWA + 8 Full layers!)
-    uint bnd_beg = 0u;
-    uint bnd_end = pc.n_kv;
-    if (pc.bounds_va != 0ul) {
-        uvec4 bnd = ConstBufUvec4(pc.bounds_va).v[tok >> 4u];
-        bnd_beg = bnd.x;
-        bnd_end = bnd.y & 0x7FFFFFFFu;
-        const uint wg_span = ((pc.flags & 4u) != 0u) ? 512u : 128u;
-        const uint wg_kv0  = gl_WorkGroupID.x * wg_span;
-        if (bnd_beg >= bnd_end || wg_kv0 + wg_span <= bnd_beg || wg_kv0 >= bnd_end) {
-            return;
-        }
-    }
-
-    const uint r_base = (tok * pc.n_head + h) * pc.n_rel;
-    if (tid < pc.n_rel) {
-        s_r[tid] = ConstBufF32(pc.rcur_va).v[r_base + tid];
-    }
-    if (tid < (pc.n_rel >> 2u)) {
-        const uint rb = r_base + (tid << 2u);
-        ConstBufF32 rcf = ConstBufF32(pc.rcur_va);
-        s_r4[tid] = vec4(rcf.v[rb], rcf.v[rb + 1u], rcf.v[rb + 2u], rcf.v[rb + 3u]);
-    }
-    if (tid == 0u) {
-        s_sink = ConstBufF32(pc.sinks_va).v[tok * pc.n_head + h];
-    }
-    barrier();
-
-    const uint m = (pc.n_stream == 1u) ? tok : (tok % pc.n_t);
-    const uint s = (pc.n_stream == 1u) ? 0u  : (tok / pc.n_t);
-
-    if ((pc.flags & 4u) != 0u) {
-        const uint n_kv4 = pc.n_kv >> 2u;
-        if (kv >= n_kv4 || (kv << 2u) + 4u <= bnd_beg || (kv << 2u) >= bnd_end) return;
-        const uint out4 = (((s * pc.n_head + h) * pc.n_t + m) * n_kv4) + kv;
-        const uint hm = (pc.mask_ne2 > 1u) ? h : 0u;
-        const uint sm = (pc.mask_ne3 > 1u) ? s : 0u;
-        const uint m4 = (((sm * pc.mask_ne2 + hm) * pc.n_t + m) * n_kv4) + kv;
-        vec4 mv;
-        if ((pc.flags & 1u) != 0u) {
-            uvec2 mp = ConstBufUvec2(pc.mask_va).v[m4];
-            mv = vec4(unpackHalf2x16(mp.x), unpackHalf2x16(mp.y));
-        } else {
-            mv = ConstBufVec4(pc.mask_va).v[m4];
-        }
-        if (mv.x < -1.0e30 && mv.y < -1.0e30 && mv.z < -1.0e30 && mv.w < -1.0e30) {
-            BufUvec2W(pc.dst_va).v[out4] = uvec2(0xFC00FC00u, 0xFC00FC00u);
-            return;
-        }
-        ivec4 d4 = ConstBufIvec4(pc.rel_pos_va + uint64_t(tok) * pc.rpos_nb1).v[kv];
-        vec4 ov = mv;
-        for (uint j = 0u; j < 4u; ++j) {
-            float m_j = mv[j];
-            if (m_j >= -1.0e30) {
-                ov[j] = (eval_rel_dot(d4[j]) - s_sink) + m_j;
-            }
-        }
-        BufUvec2W(pc.dst_va).v[out4] = uvec2(packHalf2x16(ov.xy), packHalf2x16(ov.zw));
-        return;
-    }
-
-    if (kv >= pc.n_kv || kv < bnd_beg || kv >= bnd_end) return;
-
-    const uint out_idx = ((s * pc.n_head + h) * pc.n_t + m) * pc.n_kv + kv;
-    const bool dst_f16 = (pc.flags & 2u) != 0u;
-
-    float mask_v = 0.0;
-    if (pc.mask_va != 0ul) {
-        const uint hm = (pc.mask_ne2 > 1u) ? h : 0u;
-        const uint sm = (pc.mask_ne3 > 1u) ? s : 0u;
-        const uint m_idx = ((sm * pc.mask_ne2 + hm) * pc.n_t + m) * pc.n_kv + kv;
-        mask_v = ((pc.flags & 1u) != 0u)
-            ? float(ConstBufF16(pc.mask_va).v[m_idx])
-            : ConstBufF32(pc.mask_va).v[m_idx];
-        // Exact -inf early exit: finite + (-inf) == -inf (skips 50%-62.5% of causal/SWA matrix!)
-        if (mask_v < -1.0e30) {
-            if (dst_f16) BufF16(pc.dst_va).v[out_idx] = float16_t(mask_v);
-            else         BufF32(pc.dst_va).v[out_idx] = mask_v;
-            return;
-        }
-    }
-
-    int dist = (pc.rpos_nb0 == 4u)
-        ? ConstBufI32(pc.rel_pos_va + uint64_t(tok) * pc.rpos_nb1).v[kv]
-        : ConstBufI32(pc.rel_pos_va + uint64_t(tok) * pc.rpos_nb1 + uint64_t(kv) * pc.rpos_nb0).v[0];
-    float acc = eval_rel_dot(dist);
-
-    float out_v = (acc - s_sink) + mask_v;
-    if (dst_f16) BufF16(pc.dst_va).v[out_idx] = float16_t(out_v);
-    else         BufF32(pc.dst_va).v[out_idx] = out_v;
-}
-)GLSL";
-
-struct rel_bias_gather_push {
-    uint64_t rcur_va, bias_va, sinks_va, rel_pos_va, mask_va, dst_va, bounds_va;
-    uint32_t n_rel, n_extent, n_kv, n_head, n_t, n_stream, bias_wtype, bias_nb1, rpos_nb0, rpos_nb1;
-    uint32_t mask_ne2, mask_ne3, flags, pad0;
-};
-static_assert(sizeof(rel_bias_gather_push) <= AGX_MAX_PUSH_BYTES, "rel_bias_gather_push > 256B");
+#include "agx-graph-shaders.h"
 
 // ============================================================================
 // Graph Executor State & Lazy Kernel Compilation
@@ -3675,7 +176,6 @@ enum agx_exec_kind : uint8_t {
     ITEM_PREP_STORE,
     ITEM_GLU,
     ITEM_SOFTCAP,
-    ITEM_CTRL_SRAM,
     ITEM_CTRL_NORM_CAT,
     ITEM_CTRL_MIX,
     ITEM_ROW_REDUCE,
@@ -3723,10 +223,9 @@ struct agx_exec_item {
     bool                 uses_alias_scratch = false;
     alignas(8) uint8_t   push[160]          = {};
     uint32_t             push_bytes         = 0;
-    agx_ctrl_gate_desc   ctrl_desc          = {};
     uint64_t             va0 = 0, va1 = 0;
-    uint32_t             u0 = 0, u1 = 0, u2 = 0;
-    float                f0 = 0.0f, f1 = 0.0f;
+    uint32_t             u0 = 0, u1 = 0;
+    float                f0 = 0.0f;
     agx_dspark_w4_item_args dspark_w4       = {};
     agx_moe_stage_args      moe_args        = {};
     agx_ggml_flash_attn_epi fa_epi          = {};
@@ -3827,7 +326,7 @@ static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
         st->k_sconv_prep_store     = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_sconv_prep_store_w12", k_glsl_sconv_prep_store,     opts);
         st->k_router_topk_norm     = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_router_topk_norm",     k_glsl_router_topk_norm,     opts);
         st->k_rel_bias_gather      = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_rel_bias_gather_w12",  k_glsl_rel_bias_gather,      opts);
-        st->k_fa_mask_bounds       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_fa_mask_bounds_w12",   k_glsl_fa_mask_bounds,       opts);
+        st->k_fa_mask_bounds       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_fa_mask_bounds_w13",   k_glsl_fa_mask_bounds,       opts);
         st->initialized            = (st->k_bin_op && st->k_unary_op && st->k_cpy_cast && st->k_row_reduce &&
                                       st->k_softmax && st->k_get_rows && st->k_set_rows && st->k_concat_pad &&
                                       st->k_ssm_conv && st->k_rope && st->k_topk_argsort && st->k_glu &&
@@ -4101,10 +600,6 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
     if (!ctx || !ctx->drm || !ctx->compiler || !cgraph || cgraph->n_nodes < 16) {
         return;
     }
-    const char * no_pre = std::getenv("GGML_AGX_NO_PRECOMPILE");
-    if (no_pre && std::atoi(no_pre) != 0) {
-        return;
-    }
 
     // Wave 11: Detect Inkling-2 target and DSpark draft/inject graphs even when n_nodes < 256
     // (e.g. 3-layer DSpark draft context has ~90-150 nodes during graph_reserve()), so BOTH
@@ -4224,9 +719,7 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
             }
         }
 
-        const char * no_pre_w4 = std::getenv("GGML_AGX_NO_PRECOMPILE_W4");
-        const bool   pre_w4    = !(no_pre_w4 && std::atoi(no_pre_w4) != 0);
-        if (pre_w4 && (has_inkling2 || has_dspark)) {
+        if (has_inkling2 || has_dspark) {
             agx_inkling2_engine * eng = agx_graph_exec_get_inkling2(ctx);
             if (eng) {
                 agx_inkling2_precompile_w4(eng);
@@ -4248,12 +741,10 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
         st->fa_bounds_cap_B = st->fa_bounds_bo ? k_fa_bounds_pool_B : 0u;
     }
 
-    const bool no_fusion    = (std::getenv("GGML_AGX_NO_FUSION")    != nullptr && std::atoi(std::getenv("GGML_AGX_NO_FUSION"))    != 0);
-    const bool no_redirect  = (std::getenv("GGML_AGX_NO_REDIRECT")  != nullptr && std::atoi(std::getenv("GGML_AGX_NO_REDIRECT"))  != 0);
-    const bool no_ctrl_pipe = (std::getenv("GGML_AGX_NO_CTRL_PIPE") != nullptr && std::atoi(std::getenv("GGML_AGX_NO_CTRL_PIPE")) != 0);
-    const bool ctrl_sram    = (std::getenv("GGML_AGX_CTRL_SRAM")    != nullptr && std::atoi(std::getenv("GGML_AGX_CTRL_SRAM"))    != 0);
+    const bool no_fusion = (std::getenv("GGML_AGX_NO_FUSION") != nullptr &&
+                            std::atoi(std::getenv("GGML_AGX_NO_FUSION")) != 0);
 
-    if (!no_fusion && !no_redirect) {
+    if (!no_fusion) {
         size_t max_redir_elem_B = 0u;
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const struct ggml_tensor * nd = cgraph->nodes[i];
@@ -4280,7 +771,7 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
         }
     }
 
-    if (!no_fusion && !no_ctrl_pipe && !ctrl_sram) {
+    if (!no_fusion) {
         std::vector<const struct ggml_tensor *> exec_nd;
         exec_nd.reserve((size_t) cgraph->n_nodes);
         for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -4539,44 +1030,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 std::getenv("GGML_AGX_FORCE_BARRIER")[0] == '1');
     const bool no_fusion     = (std::getenv("GGML_AGX_NO_FUSION") != nullptr &&
                                 std::getenv("GGML_AGX_NO_FUSION")[0] == '1');
-    const bool no_wave_sched  = (std::getenv("GGML_AGX_NO_WAVE_SCHED") != nullptr &&
-                                 std::getenv("GGML_AGX_NO_WAVE_SCHED")[0] == '1');
-    const bool ctrl_use_sram  = (std::getenv("GGML_AGX_CTRL_SRAM") != nullptr &&
-                                 std::getenv("GGML_AGX_CTRL_SRAM")[0] == '1');
-    const bool no_fuse_fa_epi     = (std::getenv("GGML_AGX_NO_FUSE_FA_EPI") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_FUSE_FA_EPI")[0] == '1');
-    const bool no_fuse_mix_rms    = (std::getenv("GGML_AGX_NO_FUSE_MIX_RMS") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_FUSE_MIX_RMS")[0] == '1');
-    const bool no_fuse_sconv_prep = (std::getenv("GGML_AGX_NO_FUSE_SCONV_PREP") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_FUSE_SCONV_PREP")[0] == '1');
-    const bool no_fa_bounds       = (std::getenv("GGML_AGX_NO_FA_BOUNDS") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_FA_BOUNDS")[0] == '1');
-    const bool no_rel_skip        = (std::getenv("GGML_AGX_NO_REL_SKIP") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_REL_SKIP")[0] == '1');
-    const bool no_redirect        = (std::getenv("GGML_AGX_NO_REDIRECT") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_REDIRECT")[0] == '1');
-    const bool no_ctrl_pipe       = (std::getenv("GGML_AGX_NO_CTRL_PIPE") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_CTRL_PIPE")[0] == '1');
-    const bool no_weak_war        = (std::getenv("GGML_AGX_NO_WEAK_WAR") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_WEAK_WAR")[0] == '1');
-    const bool no_batch_set_rows  = (std::getenv("GGML_AGX_NO_BATCH_SET_ROWS") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_BATCH_SET_ROWS")[0] == '1');
-    const bool no_inline_rel      = (std::getenv("GGML_AGX_NO_INLINE_REL") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_INLINE_REL")[0] == '1');
-    const bool no_fuse_rs_rb      = (std::getenv("GGML_AGX_NO_FUSE_RS_ROLLBACK") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_FUSE_RS_ROLLBACK")[0] == '1');
-    const bool no_shortconv_vec4  = (std::getenv("GGML_AGX_NO_SHORTCONV_VEC4") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_SHORTCONV_VEC4")[0] == '1');
-    const bool no_fa_zero_mask    = (std::getenv("GGML_AGX_NO_FA_ZERO_MASK") != nullptr &&
-                                     std::getenv("GGML_AGX_NO_FA_ZERO_MASK")[0] == '1');
-    const bool print_stats    = (std::getenv("GGML_AGX_STATS") != nullptr &&
-                                 std::getenv("GGML_AGX_STATS")[0] == '1');
-    uint32_t fusion_mask     = no_fusion ? 0u : 0xFFFFFFFFu;
-    if (!no_fusion) {
-        if (const char * fm = std::getenv("GGML_AGX_FUSION_MASK")) {
-            fusion_mask = (uint32_t) std::strtoul(fm, nullptr, 0);
-        }
-    }
+    const bool print_stats   = (std::getenv("GGML_AGX_STATS") != nullptr &&
+                                std::getenv("GGML_AGX_STATS")[0] == '1');
 
     auto va_disjoint = [](const struct ggml_tensor * a, const struct ggml_tensor * b) -> bool {
         if (!a || !b) return true;
@@ -4725,12 +1180,6 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     auto read_scale_params = [](const struct ggml_tensor * sc_node, float * s, float * b) {
         std::memcpy(s, sc_node->op_params, sizeof(float));
         std::memcpy(b, (const char *) sc_node->op_params + 4, sizeof(float));
-    };
-
-    auto is_ctrl_wtype_ok = [](const struct ggml_tensor * w) -> bool {
-        if (!w || !ggml_is_contiguous(w) || agx_tensor_gpu_va(w) == 0) return false;
-        return w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 ||
-               w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_Q8_0;
     };
 
     // ------------------------------------------------------------------------
@@ -4918,7 +1367,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     size_t redir_slot_cap_B = 0u;
     std::vector<uint8_t> redir_slot_locked[k_redir_slots];
     size_t redir_rr = 0u;
-    if (!no_fusion && !no_redirect && n_exec >= 16u) {
+    if (!no_fusion && n_exec >= 16u) {
         size_t max_redir_elem_B = 0u;
         for (size_t e = 0; e < n_exec; ++e) {
             const struct ggml_tensor * nd = cgraph->nodes[st->exec_nodes[e]];
@@ -4953,7 +1402,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                       agx_va_range * out_r, int * out_slot = nullptr) -> bool {
         *out_r = { 0, 0 };
         if (out_slot) *out_slot = -1;
-        if (no_redirect || !st->redirect_tmp_bo || need_B == 0u || need_B > redir_slot_cap_B ||
+        if (!st->redirect_tmp_bo || need_B == 0u || need_B > redir_slot_cap_B ||
             e_lo > e_hi || e_hi >= n_exec) {
             return false;
         }
@@ -4991,7 +1440,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     constexpr size_t k_ctrl_pipe_banks = 3u;
     size_t ctrl_n1_B = 0u, ctrl_n2_B = 0u, ctrl_n3_B = 0u, ctrl_n7_B = 0u, ctrl_bank_B = 0u;
     size_t ctrl_pipe_rr = 0u;
-    if (!no_fusion && !no_ctrl_pipe && !(ctrl_use_sram) && n_exec >= 32u) {
+    if (!no_fusion && n_exec >= 32u) {
         size_t n_ctrl_cand = 0u;
         size_t m1 = 0u, m2 = 0u, m3 = 0u, m7 = 0u;
         for (size_t e = 0; e + 10u < n_exec; ++e) {
@@ -5068,7 +1517,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                       agx_va_range * out_r) -> bool {
         *out_va = 0ull;
         *out_r  = { 0, 0 };
-        if (no_fa_bounds || !bm || tensor_prod_idx(bm) >= 0) return false;
+        if (!bm || tensor_prod_idx(bm) >= 0) return false;
         if (bm->ne[0] < (int64_t) n_kv_u || bm->ne[1] < (int64_t) n_tok_u || bm->ne[2] != 1 || bm->ne[3] != 1) return false;
         if ((bm->type != GGML_TYPE_F16 && bm->type != GGML_TYPE_F32) || bm->nb[0] != ggml_type_size(bm->type)) return false;
         const uint64_t bm_va   = agx_tensor_gpu_va(bm);
@@ -5106,7 +1555,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         bpc.mask_nb1          = m_nb1_u;
         bpc.is_f16            = is_f16;
         bpc.q_br              = br_u;
-        bpc.disable_zero_mask = no_fa_zero_mask ? 1u : 0u;
+        bpc._pad0             = 0u;
 
         agx_exec_item bit{};
         bit.kind          = ITEM_FA_MASK_BOUNDS;
@@ -5128,7 +1577,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     // Wave 4 Fusion 12: DSpark Markov Head Tail Fusion (~320 ops -> 21 high-BW dispatches!)
     // Matches src/models/dspark.cpp:build_dspark_markov_head (RNN + Top-64 CDF draw + softcap)
     // ------------------------------------------------------------------------
-    if ((fusion_mask & (1u << 13)) && n_exec >= 64u) {
+    if (!no_fusion && n_exec >= 64u) {
         const struct ggml_tensor * w1_t = nullptr, * w2_t = nullptr, * w2_s_t = nullptr, * w2_b_t = nullptr;
         const struct ggml_tensor * jp_t = nullptr, * jp_b_t = nullptr;
         const struct ggml_tensor * base_t = nullptr, * hid_t = nullptr;
@@ -5289,7 +1738,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // Fusion 1 (Wave 3 Upgraded): Q/K/V/R Prep + FWHT + SET_ROWS(F32/F16/Q8_0)
         //   [MUL(clip_scale)] -> (L2_NORM+SCALE | RMS_NORM) -> [MUL(tau)] -> [FWHT64/128] -> [SET_ROWS]
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 0)) &&
+        if (!no_fusion &&
             (node->op == GGML_OP_MUL || node->op == GGML_OP_L2_NORM || node->op == GGML_OP_RMS_NORM)) {
             int32_t fset[8];
             int fset_n = 0;
@@ -5494,7 +1943,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // --------------------------------------------------------------------
         // Fusion 2: Inkling 2 MoE SiTU Activation (9-op DAG -> 1 k_glu dispatch)
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 1)) && node->op == GGML_OP_SCALE && e + 8u < n_exec) {
+        if (!no_fusion && node->op == GGML_OP_SCALE && e + 8u < n_exec) {
             struct ggml_tensor * n1 = cgraph->nodes[st->exec_nodes[e + 1u]];
             struct ggml_tensor * n2 = cgraph->nodes[st->exec_nodes[e + 2u]];
             struct ggml_tensor * n3 = cgraph->nodes[st->exec_nodes[e + 3u]];
@@ -5578,7 +2027,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // --------------------------------------------------------------------
         // Fusion 3: Inkling 2 Logit Softcap (`SCALE(1/c) -> TANH -> SCALE(c)`)
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 2)) && node->op == GGML_OP_SCALE && e + 2u < n_exec &&
+        if (!no_fusion && node->op == GGML_OP_SCALE && e + 2u < n_exec &&
             !consumed[e + 1u] && !consumed[e + 2u]) {
             struct ggml_tensor * u_node  = cgraph->nodes[st->exec_nodes[e + 1u]];
             struct ggml_tensor * s2_node = cgraph->nodes[st->exec_nodes[e + 2u]];
@@ -5616,7 +2065,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         //   + backward CONT(VIEW_3D) absorption on cur/msg
         //   + wave-schedulable B<16 sub-items so Q/K/V controllers run in lockstep waves!
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 3)) && node->op == GGML_OP_CONCAT && e + 10u < n_exec &&
+        if (!no_fusion && node->op == GGML_OP_CONCAT && e + 10u < n_exec &&
             ggml_get_op_params_i32(node, 0) == 1) {
             bool any_c = false;
             for (size_t k = 1u; k <= 10u; ++k) if (consumed[e + k]) any_c = true;
@@ -5703,12 +2152,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             }
                         }
 
-                        // Wave 7: Prefer wave-schedulable 8x8 MMA + CONT(VIEW_3D)-absorbing pipeline for ALL M!
-                        // (At M=512..2048, scalar 1-WG/core ITEM_CTRL_SRAM burned 232 GFLOPs without MMA and left
-                        //  168 strided CONT(VIEW_3D) copies unfused; set GGML_AGX_CTRL_SRAM=1 to A/B legacy SRAM path.)
-                        bool ctrl_emitted = false;
-                        if (!(ctrl_use_sram && n_tokens >= 16) &&
-                            agx_tensor_gpu_va(n1) != 0 && agx_tensor_gpu_va(n2) != 0 &&
+                        // Wave-schedulable 8x8 MMA + CONT(VIEW_3D)-absorbing controller pipeline
+                        if (agx_tensor_gpu_va(n1) != 0 && agx_tensor_gpu_va(n2) != 0 &&
                             agx_tensor_gpu_va(n3) != 0 && agx_tensor_gpu_va(n6) != 0 &&
                             agx_tensor_gpu_va(n7) != 0 &&
                             agx_gemm_supports_mul_mat(n2) && agx_gemm_supports_mul_mat(n3) &&
@@ -5782,7 +2227,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             const size_t n3_bytes = ggml_nbytes(n3);
                             const size_t n7_bytes = ggml_nbytes(n7);
                             const bool can_ctrl_pipe =
-                                !no_ctrl_pipe && st->ctrl_pipe_bo != nullptr && ctrl_bank_B > 0u &&
+                                st->ctrl_pipe_bo != nullptr && ctrl_bank_B > 0u &&
                                 n1_bytes > 0u && n1_bytes <= ctrl_n1_B &&
                                 n2_bytes > 0u && n2_bytes <= ctrl_n2_B &&
                                 n3_bytes > 0u && n3_bytes <= ctrl_n3_B &&
@@ -5792,7 +2237,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 n3->src[1] && ggml_is_contiguous(n3->src[1]) && n3->src[1]->view_offs == 0 &&
                                 n7->src[1] && ggml_is_contiguous(n7->src[1]) && n7->src[1]->view_offs == 0;
 
-                            bool can_redir_n7 = !no_redirect && st->redirect_tmp_bo &&
+                            bool can_redir_n7 = st->redirect_tmp_bo &&
                                                 n7_bytes > 0u && n7_bytes <= redir_slot_cap_B &&
                                                 st->use_map.get(n7) == 1u && can_gemm_redirect(n7);
                             if (can_redir_n7) {
@@ -6140,48 +2585,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 for (size_t k = 0; k <= advance; ++k) consumed[e + k] = 1u;
                                 st->stats.fused_ctrl_gate_hits++;
                                 g_ctrl++;
-                                ctrl_emitted = true;
+                                continue;
                             }
-                        }
-                        if (ctrl_emitted) continue;
-
-                        if (va_same_or_disjoint(final_dst, cur) && va_same_or_disjoint(final_dst, msg) &&
-                            is_ctrl_wtype_ok(w_down) && is_ctrl_wtype_ok(w_forget) && is_ctrl_wtype_ok(w_gain)) {
-                            int32_t fset[13];
-                            for (size_t k = 0; k <= advance; ++k) fset[k] = (int32_t) (e + k);
-                            agx_exec_item it{};
-                            it.kind          = ITEM_CTRL_SRAM;
-                            it.nodes_covered = (uint32_t) (advance + 1u);
-                            it.ctrl_desc.cur_va         = agx_tensor_gpu_va(cur);
-                            it.ctrl_desc.msg_va         = agx_tensor_gpu_va(msg);
-                            it.ctrl_desc.down_va        = agx_tensor_gpu_va(w_down);
-                            it.ctrl_desc.gain_va        = agx_tensor_gpu_va(w_gain);
-                            it.ctrl_desc.forget_va      = agx_tensor_gpu_va(w_forget);
-                            it.ctrl_desc.norm_w_va      = norm_w ? agx_tensor_gpu_va(norm_w) : 0ull;
-                            it.ctrl_desc.out_va         = agx_tensor_gpu_va(final_dst);
-                            it.ctrl_desc.down_wtype     = agx_inkling2_tensor_wtype(w_down,   &it.ctrl_desc.down_row_bytes);
-                            it.ctrl_desc.gain_wtype     = agx_inkling2_tensor_wtype(w_gain,   &it.ctrl_desc.gain_row_bytes);
-                            it.ctrl_desc.forget_wtype   = agx_inkling2_tensor_wtype(w_forget, &it.ctrl_desc.forget_row_bytes);
-                            it.ctrl_desc.cur_stride_f32 = (uint32_t) n_embd;
-                            it.ctrl_desc.msg_stride_f32 = (uint32_t) n_embd;
-                            it.ctrl_desc.msg_offset_f32 = 0u;
-                            it.ctrl_desc.out_stride_f32 = (uint32_t) n_embd;
-                            it.u0 = (uint32_t) n_embd;
-                            it.u1 = (uint32_t) rank;
-                            it.u2 = (uint32_t) n_tokens;
-                            it.f0 = eps_ctrl;
-                            it.f1 = eps_norm;
-                            it.add_read(tensor_va_range(cur));
-                            it.add_read(tensor_va_range(msg));
-                            it.add_read(tensor_va_range(w_down));
-                            it.add_read(tensor_va_range(w_forget));
-                            it.add_read(tensor_va_range(w_gain));
-                            if (norm_w) it.add_read(tensor_va_range(norm_w));
-                            it.add_write(tensor_va_range(final_dst));
-                            commit_single_item((int32_t) e, fset, (int) (advance + 1u), it);
-                            st->stats.fused_ctrl_gate_hits++;
-                            g_ctrl++;
-                            continue;
                         }
                     }
                 }
@@ -6191,7 +2596,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // --------------------------------------------------------------------
         // Fusion 5 (Wave 3 Upgraded): Weighted RMSNorm (`[CONT(VIEW_3D)] -> RMS_NORM -> MUL(1D w)`)
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 4)) && node->op == GGML_OP_RMS_NORM && e + 1u < n_exec && !consumed[e + 1u]) {
+        if (!no_fusion && node->op == GGML_OP_RMS_NORM && e + 1u < n_exec && !consumed[e + 1u]) {
             struct ggml_tensor * mul_node = cgraph->nodes[st->exec_nodes[e + 1u]];
             if (mul_node->op == GGML_OP_MUL && mul_node->type == GGML_TYPE_F32 &&
                 mul_node->nb[0] == sizeof(float) && agx_tensor_gpu_va(mul_node) != 0) {
@@ -6270,7 +2675,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // --------------------------------------------------------------------
         // Fusion 6: Residual + Scale (`ADD -> SCALE`)
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 5)) && node->op == GGML_OP_ADD && e + 1u < n_exec && !consumed[e + 1u]) {
+        if (!no_fusion && node->op == GGML_OP_ADD && e + 1u < n_exec && !consumed[e + 1u]) {
             struct ggml_tensor * sc_node = cgraph->nodes[st->exec_nodes[e + 1u]];
             if (sc_node->op == GGML_OP_SCALE && chain_uses_exact(sc_node->src[0], node) &&
                 ggml_are_same_shape(node, sc_node) && agx_tensor_gpu_va(sc_node) != 0) {
@@ -6321,7 +2726,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // Fusion 11A (Wave 3 NEW): Full MoE Router
         //   SIGMOID -> [ADD(bias)] -> ARGSORT(DESC) -> VIEW(K) -> GET_ROWS -> SUM_ROWS -> SCALE_BIAS -> DIV [+ SCALE]
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 11)) &&
+        if (!no_fusion &&
             node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
             node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
             ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
@@ -6470,7 +2875,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // --------------------------------------------------------------------
         // Fusion 7: Sigmoid Gate (`SIGMOID(b) -> MUL(a, sig_b)`)
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 6)) && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+        if (!no_fusion && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
             e + 1u < n_exec && !consumed[e + 1u]) {
             struct ggml_tensor * mul_node = cgraph->nodes[st->exec_nodes[e + 1u]];
             if (mul_node->op == GGML_OP_MUL && mul_node->type == GGML_TYPE_F32 &&
@@ -6529,7 +2934,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         //   - Skips to-be-absorbed `e_rep`/`e_cnt`/`e_cat` in `can_absorb_prev` & supports `alias_tmp_bo`
         //     trampoline when `mm2` aliases `base_states`/`extra_t` at block boundaries (`mix=120/120`!)
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 7)) && node->op == GGML_OP_MUL_MAT) {
+        if (!no_fusion && node->op == GGML_OP_MUL_MAT) {
             struct ggml_tensor * mm1 = node;
             struct ggml_tensor * sm  = next_single_use_compute(mm1, false);
             struct ggml_tensor * mm2 = (sm && sm->op == GGML_OP_SOFT_MAX && !sm->src[1] && !sm->src[2])
@@ -6703,7 +3108,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         int32_t extra_fset[9];
                         int     n_extra_fset = 0;
 
-                        if (!no_fuse_mix_rms && (fusion_mask & (1u << 4)) && q4_in_ok &&
+                        if (q4_in_ok &&
                             (mm2->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && e_mm2 > (int32_t) e) {
                             if (Q_mix == 1 && st->use_map.get(mm2) == 1u) {
                                 struct ggml_tensor * u0 = st->first_use.get(mm2);
@@ -6939,7 +3344,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         //   Collapsed into ONE `agx_moe_dispatch_fused_situ_down` call!
         //   Eliminates ~150+ ms/ubatch of unfused scale2/SiTU/wsum DRAM traffic on pp512/pp2048!
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 14)) && node->op == GGML_OP_MUL_MAT_ID &&
+        if (!no_fusion && node->op == GGML_OP_MUL_MAT_ID &&
             (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && node->type == GGML_TYPE_F32 &&
             ggml_is_contiguous(node) && agx_moe_supports_mul_mat_id(node)) {
             struct ggml_tensor * mm_gu = node;
@@ -7300,7 +3705,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // --------------------------------------------------------------------
         // Fusion 9: MoE Expert Weighted Sum (`MUL(experts, weights) + (K-1)x ADD(view_k)`)
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 8)) && node->op == GGML_OP_MUL && node->type == GGML_TYPE_F32 &&
+        if (!no_fusion && node->op == GGML_OP_MUL && node->type == GGML_TYPE_F32 &&
             (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_is_contiguous(node) && node->ne[3] == 1) {
             const struct ggml_tensor * exp_t = node->src[0];
             const struct ggml_tensor * w_t   = node->src[1];
@@ -7379,7 +3784,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // --------------------------------------------------------------------
         // Fusion 10A (Wave 3 NEW): Full Static/Dynamic ShortConv + History Concat + State Store + Res + Scale [+ Post-Add]
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 9)) && node->op == GGML_OP_CONCAT && ggml_get_op_params_i32(node, 0) == 0 &&
+        if (!no_fusion && node->op == GGML_OP_CONCAT && ggml_get_op_params_i32(node, 0) == 0 &&
             (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && node->ne[3] == 1 &&
             node->src[0] && node->src[1] && node->src[0]->type == GGML_TYPE_F32 &&
             node->src[0]->nb[0] == sizeof(float) && node->src[0]->ne[0] >= 1 && node->src[0]->ne[0] <= 8 &&
@@ -7419,7 +3824,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         st->use_map.get(cand->src[0]) == 1u && st->use_map.get(cand) == 0u &&
                         (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
                         cpy_n = cand;
-                    } else if (!no_fuse_rs_rb && !cpy_n && !cell_sr_n &&
+                    } else if (!cpy_n && !cell_sr_n &&
                                cand->op == GGML_OP_SET_ROWS && cand->type == GGML_TYPE_F32 &&
                                cand->src[0] && cand->src[1] &&
                                cand->src[0]->op == GGML_OP_VIEW && cand->src[0]->view_src == node &&
@@ -7588,8 +3993,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             const struct ggml_tensor * w = ssm_n->src[1];
 
                             // Wave 8 High-ROI Fusion 1: Fuse [K_conv / V_conv + L2_CLIP / RMS_NORM + [tau] + [FWHT] + [SET_ROWS]]!
-                            if (!no_fuse_sconv_prep && (fusion_mask & (1u << 0))) {
-                                if (struct ggml_tensor * u0 = next_single_use_compute(sc_res, false)) {
+                            if (struct ggml_tensor * u0 = next_single_use_compute(sc_res, false)) {
                                     const struct ggml_tensor * clip_sc_t = nullptr;
                                     struct ggml_tensor *       norm_n    = nullptr;
                                     struct ggml_tensor *       tail_n    = nullptr;
@@ -7817,7 +4221,6 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                             }
                                         }
                                     }
-                                }
                             }
 
                             struct ggml_tensor * final_dst = sc_res;
@@ -7874,7 +4277,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 if (anc >= 0) {
                                     bool use_sconv_alias = sconv_alias_dst;
                                     agx_va_range cur_redir_r = { 0, 0 };
-                                    if (use_sconv_alias && !no_redirect && st->redirect_tmp_bo &&
+                                    if (use_sconv_alias && st->redirect_tmp_bo &&
                                         va_disjoint(past, final_dst) && va_disjoint(dyn_t, final_dst) &&
                                         va_same_or_disjoint(post_add_t, final_dst) && !dyn_ok &&
                                         (cur->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
@@ -7951,7 +4354,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         read_scale_params(sc_res, &pc.res_scale, &pc.res_bias);
                                         pc.cell_n_slots  = cpy_n ? 1u : (cell_sr_n ? (uint32_t) cell_sr_kw : 0u);
                                         pc.cell_slot_nb1 = cell_sr_n ? (uint32_t) (cell_sr_n->nb[1] / 4u) : 0u;
-                                        const bool use_vec4_tile = !no_shortconv_vec4 && !dyn_ok &&
+                                        const bool use_vec4_tile = !dyn_ok &&
                                             n_conv == 4 && (n_ch & 3) == 0 && n_t >= 32 &&
                                             (((pc.cur_va | (use_sconv_alias ? 0ull : pc.dst_va) | pc.post_add_va) & 15ull) == 0ull);
                                         pc.tile_t        = use_vec4_tile ? 8u : 0u;
@@ -7992,7 +4395,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // Fusion 10B (Fallback when state store is SET_ROWS, e.g. DSpark n_rs_seq > 0):
         //   `SSM_CONV -> ADD(res, out) -> SCALE(s, b)`
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 9)) && node->op == GGML_OP_SSM_CONV && e + 2u < n_exec &&
+        if (!no_fusion && node->op == GGML_OP_SSM_CONV && e + 2u < n_exec &&
             !consumed[e + 1u] && !consumed[e + 2u]) {
             struct ggml_tensor * add_n = cgraph->nodes[st->exec_nodes[e + 1u]];
             struct ggml_tensor * sc_n  = cgraph->nodes[st->exec_nodes[e + 2u]];
@@ -8048,7 +4451,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         // --------------------------------------------------------------------
         // Fusion 11 (Fallback): MoE Router Weights Norm (`SUM_ROWS -> SCALE_BIAS(1, eps) -> DIV [-> SCALE]`)
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 10)) && node->op == GGML_OP_SUM_ROWS && e + 2u < n_exec &&
+        if (!no_fusion && node->op == GGML_OP_SUM_ROWS && e + 2u < n_exec &&
             !consumed[e + 1u] && !consumed[e + 2u]) {
             struct ggml_tensor * sb_n  = cgraph->nodes[st->exec_nodes[e + 1u]];
             struct ggml_tensor * div_n = cgraph->nodes[st->exec_nodes[e + 2u]];
@@ -8117,7 +4520,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         //   Supports `alias_tmp_bo` trampoline (both inline and pre-saved at e_mm/e_sub) so
         //   48/48 layers fuse even at `-ub 2048` where 192-384 MiB output reuses rcur/sinks!
         // --------------------------------------------------------------------
-        if ((fusion_mask & (1u << 12)) && node->op == GGML_OP_PAD && node->src[0] &&
+        if (!no_fusion && node->op == GGML_OP_PAD && node->src[0] &&
             ggml_get_op_params_i32(node, 0) == 0 && ggml_get_op_params_i32(node, 2) == 0 &&
             ggml_get_op_params_i32(node, 4) == 0 && ggml_get_op_params_i32(node, 6) == 0 &&
             node->ne[0] == node->src[0]->ne[0] && node->ne[1] == node->src[0]->ne[1] + 1 &&
@@ -8363,7 +4766,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                                                   ((pc.mask_va & (mask_is_f16 ? 7ull : 15ull)) == 0ull);
                                             uint64_t     rel_bounds_va = 0ull;
                                             agx_va_range rel_bounds_r  = { 0, 0 };
-                                            if (!no_rel_skip && mask_t && n_stream == 1 && n_all < 8 &&
+                                            if (mask_t && n_stream == 1 && n_all < 8 &&
                                                 st->use_map.get(final_dst) == 1u &&
                                                 (final_dst->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
                                                 struct ggml_tensor * fa_u = st->first_use.get(final_dst);
@@ -8476,7 +4879,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             // Check if PASS_MODE=3 prefill fastpath can use 1-head base mask [kv_beg, kv_end) bounds!
             agx_va_range bounds_r  = { 0, 0 };
             uint64_t     bounds_va = 0ull;
-            if (!no_fa_bounds && D == 128 && N >= 32 && k->ne[1] >= 128 && B == 1 &&
+            if (D == 128 && N >= 32 && k->ne[1] >= 128 && B == 1 &&
                 k->type != GGML_TYPE_F32 && v->type != GGML_TYPE_F32 && mask != nullptr) {
                 const uint32_t fa_q_br = agx_kv_hybrid_prefill_br_for_tokens((uint32_t) N);
                 for (const auto & rm : rel_mask_map) {
@@ -8505,7 +4908,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             bool                       did_fwht  = false;
             bool                       did_qgate = false;
 
-            if (!no_fuse_fa_epi && (fusion_mask & (1u << 6)) &&
+            if (!no_fusion &&
                 node->ne[0] == D && node->ne[1] == Hq && node->ne[2] == N && node->ne[3] == B) {
                 if (struct ggml_tensor * uf = next_single_use_compute(epi_tail, false)) {
                     if (uf->op == GGML_OP_MUL_MAT &&
@@ -8571,7 +4974,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             uint32_t                   inl_wtype  = 0u;
             bool                       inl_ok_epi = false;
             bool                       inl_ok_raw = false;
-            if (!no_inline_rel && !no_fusion && rel_table && rel_pos && B == 1 &&
+            if (!no_fusion && rel_table && rel_pos && B == 1 &&
                 agx_kv_hybrid_will_use_prefill_br32(node)) {
                 float fa_max_bias = 0.0f, fa_softcap = 0.0f;
                 std::memcpy(&fa_max_bias, (const float *) node->op_params + 1, sizeof(float));
@@ -8711,7 +5114,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 // Rescues missed faepi when (a) `tail_n` (`um`) reused `Qcur`/`kq_b`/`rel_table`/`Rcur` freed VA
                 // (`!fa_base_va_ok`, 36/48 visits!) via `out_redir_r` + `wo` `ITEM_GEMM_REDIRECT(va1=out_redir_r.beg)`,
                 // and/or (b) `wqkv_gate` (`eqg > e`) reused freed VA via `qg_redir_r`!
-                if (!fa_committed && with_epi && !no_redirect && st->redirect_tmp_bo &&
+                if (!fa_committed && with_epi && st->redirect_tmp_bo &&
                     agx_tensor_gpu_va(tail_n) != 0ull) {
                     const int32_t eqg_cand = (did_qgate && e_abs_sig < 0 && cur_qg &&
                                               st->use_map.get(cur_qg) == 1u && can_gemm_redirect(cur_qg))
@@ -8899,7 +5302,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         //   Collapses DSpark build_layer_inp_dev()'s 4 consecutive strided F32 SET_ROWS
         //   (4 scalar dispatches + 3 STRONG_USC barriers) into 1 vectorized vec4 dispatch!
         // --------------------------------------------------------------------
-        if (!no_batch_set_rows && (fusion_mask & (1u << 15)) &&
+        if (!no_fusion &&
             node->op == GGML_OP_SET_ROWS && node->type == GGML_TYPE_F32 &&
             node->src[0] && node->src[1] && node->src[0]->type == GGML_TYPE_F32 &&
             node->ne[2] == 1 && node->ne[3] == 1 &&
@@ -9055,12 +5458,11 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     // Phase B: Exact VA-Dependency Wave Scheduler (RAW + WAR + WAW + Scratch!)
     //   Preserves 100% of ggml_gallocr VA reuse while batching independent ops
     //   into waves -> 1 STRONG_USC barrier per wave instead of per node!
-    //   Toggleable via GGML_AGX_NO_WAVE_SCHED=1 for instant A/B verification.
     // ------------------------------------------------------------------------
     std::vector<uint32_t> sched_order(n_items);
     uint32_t num_waves = 0u;
 
-    if (no_wave_sched || force_barrier || n_items <= 2u) {
+    if (force_barrier || n_items <= 2u) {
         for (size_t u = 0; u < n_items; ++u) sched_order[u] = (uint32_t) u;
         num_waves = (uint32_t) n_items;
     } else {
@@ -9234,21 +5636,12 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             used_attn_scratch  = false;
             used_alias_scratch = false;
         } else if (need_weak_war && has_dispatched) {
-            if (no_weak_war) {
-                agx_cdm_barrier_usc(stream);
-                dirty_vas.clear();
-                read_vas.clear();
-                used_moe_scratch   = false;
-                used_attn_scratch  = false;
-                used_alias_scratch = false;
-            } else {
-                // Pure WAR hazard (zero RAW / WAW / scratch conflict): 0x60000160 WFI ordering-only
-                // barrier ensures all prior readers finish before this write; dirty_vas & scratch
-                // stay intact so every future RAW/WAW still receives a full STRONG_USC cache flush!
-                agx_cdm_barrier_wfi(stream);
-                read_vas.clear();
-                g_wfi_bar++;
-            }
+            // Pure WAR hazard (zero RAW / WAW / scratch conflict): 0x60000160 WFI ordering-only
+            // barrier ensures all prior readers finish before this write; dirty_vas & scratch
+            // stay intact so every future RAW/WAW still receives a full STRONG_USC cache flush!
+            agx_cdm_barrier_wfi(stream);
+            read_vas.clear();
+            g_wfi_bar++;
         } else if (has_dispatched) {
             st->stats.barriers_elided++;
         }
@@ -9283,12 +5676,6 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 auto * eng = agx_graph_exec_get_inkling2(ctx);
                 ok = eng && agx_inkling2_dispatch_softcap_argmax(eng, stream, it.va0, it.va1, 0ull,
                                                                  it.u0, it.u0, it.u1, it.f0, false, AGX_BARRIER_NONE);
-            } break;
-
-            case ITEM_CTRL_SRAM: {
-                auto * eng = agx_graph_exec_get_inkling2(ctx);
-                ok = eng && agx_inkling2_dispatch_ctrl_gates(eng, stream, &it.ctrl_desc, 1u,
-                                                             it.u0, it.u1, it.u2, it.f0, it.f1, AGX_BARRIER_NONE);
             } break;
 
             case ITEM_CTRL_NORM_CAT:
@@ -9720,7 +6107,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         pc.i_ne1      = (uint32_t) ids->ne[1]; pc.i_ne2 = (uint32_t) ids->ne[2];
                         pc.d_nb1      = (uint32_t) node->nb[1]; pc.d_nb2 = (uint32_t) node->nb[2]; pc.d_nb3 = (uint32_t) node->nb[3];
                         pc.ids_is_i64 = (ids->type == GGML_TYPE_I64) ? 1u : 0u;
-                        const bool sr_vec4_ok = (!no_batch_set_rows && node->type == GGML_TYPE_F32 &&
+                        const bool sr_vec4_ok = (node->type == GGML_TYPE_F32 &&
                                                  (pc.ne0 & 3u) == 0u &&
                                                  ((pc.src_va | pc.dst_va) & 15ull) == 0ull &&
                                                  ((pc.s_nb1 | pc.s_nb2 | pc.s_nb3 | pc.d_nb1 | pc.d_nb2 | pc.d_nb3) & 15u) == 0u);
@@ -9960,50 +6347,6 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         st->stats.total_gpu_ns += gpu_ns;
     }
 
-    const char * nomk_dump = std::getenv("GGML_AGX_NOMK_DUMP");
-    static bool  did_nomk_dump = false;
-    if (nomk_dump && nomk_dump[0] && nomk_dump[0] != '0' && !did_nomk_dump && cgraph->n_nodes > 512) {
-        // Trigger on first M=1 decode graph (skip prefill where result_output->ne[1] > 1 or token_embd ne[1] > 1)
-        bool is_m1 = false;
-        for (int i = 0; i < cgraph->n_nodes; ++i) {
-            const struct ggml_tensor * nd = cgraph->nodes[i];
-            if (nd && nd->op == GGML_OP_GET_ROWS && nd->src[0] &&
-                std::strcmp(nd->src[0]->name, "token_embd.weight") == 0 && nd->ne[1] == 1) {
-                is_m1 = true;
-                break;
-            }
-        }
-        if (is_m1) {
-            did_nomk_dump = true;
-            const char * wanted[] = {
-                "Qcur-0", "kqv_out-0", "attn_out-0", "ffn_inp-0",
-                "ffn_moe_topk-0", "ffn_moe_weights_scaled-0", "ffn_out-0",
-                "l_out-0", "l_out-1", "l_out-5", "l_out-6", "l_out-17",
-                "l_out-24", "l_out-35", "l_out-36", "l_out-47", "l_out-23", "result_norm"
-            };
-            for (int i = 0; i < cgraph->n_nodes; ++i) {
-                const struct ggml_tensor * nd = cgraph->nodes[i];
-                if (!nd || !nd->data || !nd->name[0]) continue;
-                for (const char * wn : wanted) {
-                    if (std::strcmp(nd->name, wn) != 0) continue;
-                    const size_t ne = (size_t) ggml_nelements(nd);
-                    if (nd->type == GGML_TYPE_I32 && ne >= 8) {
-                        const int32_t * ip = static_cast<const int32_t *>(nd->data);
-                        std::fprintf(stderr, "[NOMK DUMP] %-24s [%d %d %d %d %d %d %d %d]\n",
-                                     nd->name, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
-                    } else if (nd->type == GGML_TYPE_F32 && ne > 0) {
-                        const float * fp = static_cast<const float *>(nd->data);
-                        double ss = 0.0;
-                        for (size_t k = 0; k < ne; ++k) ss += (double) fp[k] * (double) fp[k];
-                        std::fprintf(stderr, "[NOMK DUMP] %-24s n=%-5zu l2=%10.5f v=[%9.5f %9.5f %9.5f %9.5f]\n",
-                                     nd->name, ne, std::sqrt(ss), fp[0], ne > 1 ? fp[1] : 0.0f,
-                                     ne > 2 ? fp[2] : 0.0f, ne > 3 ? fp[3] : 0.0f);
-                    }
-                }
-            }
-        }
-    }
-
     if (print_stats && n_exec >= 64u) {
         agx_cdm_stats cdm_after{};
         agx_cdm_get_stats(stream, &cdm_after);
@@ -10014,7 +6357,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         std::fprintf(stderr,
                      "[ggml-agx STATS] nodes=%d exec=%zu items=%zu waves=%u wave_sched=%d dispatches=%llu submits=%llu usc_bar=%llu wfi_bar=%llu elided=%llu "
                      "cpu_enc=%.2fms gpu=%.2fms fusions(prep=%llu sconv=%llu rel=%llu rtr=%llu cont=%llu rms=%llu situ=%llu ctrl=%llu mix=%llu moe=%llu wsum=%llu ssm=%llu mnorm=%llu clip=%llu sc=%llu addsc=%llu sigm=%llu sprep=%llu faepi=%llu mrms=%llu relb=%llu covlp=%llu redir=%llu cpipe=%llu srb=%llu inlrel=%llu rsrb=%llu)\n",
-                     cgraph->n_nodes, n_exec, n_items, num_waves, no_wave_sched ? 0 : 1,
+                     cgraph->n_nodes, n_exec, n_items, num_waves, (force_barrier || n_items <= 2u) ? 0 : 1,
                      (unsigned long long) d_disp, (unsigned long long) d_sub,
                      (unsigned long long) d_usc, (unsigned long long) g_wfi_bar, (unsigned long long) d_elide,
                      (double) cpu_encode_ns * 1e-6, (double) gpu_ns * 1e-6,

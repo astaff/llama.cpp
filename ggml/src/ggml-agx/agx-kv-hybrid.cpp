@@ -422,21 +422,7 @@ static const agx_kernel * get_full_prefill_m8_kernel(agx_kv_hybrid_pool * pool,
 }
 
 uint32_t agx_kv_hybrid_prefill_br_for_tokens(uint32_t n_tokens) {
-    static const int forced_br = []() {
-        const char * e = std::getenv("GGML_AGX_FA_BR");
-        return (e && *e) ? std::atoi(e) : 0;
-    }();
-    static const uint32_t br32_min_m = []() {
-        const char * e = std::getenv("GGML_AGX_FA_BR32_MIN_M");
-        if (e && *e) {
-            int v = std::atoi(e);
-            if (v > 0) return static_cast<uint32_t>(v);
-        }
-        return 256u;
-    }();
-    if (forced_br == 16) return 16u;
-    if (forced_br == 32) return 32u;
-    return (n_tokens >= br32_min_m) ? 32u : 16u;
+    return (n_tokens >= 256u) ? 32u : 16u;
 }
 
 bool agx_kv_hybrid_precompile_ext_dtype(agx_kv_hybrid_pool * pool,
@@ -865,23 +851,7 @@ static uint32_t choose_flash_decode_splits(uint32_t n_kv, uint32_t n_head_q, uin
 }
 
 static uint32_t compute_pf4_splits(uint32_t n_kv_v, uint32_t n_hq_v, uint32_t n_hkv_v, uint32_t n_tok_v) {
-    static const uint32_t pf4_split_min_kv = []() {
-        const char * e = std::getenv("GGML_AGX_PF4_SPLIT_MIN_KV");
-        if (e && *e) {
-            int v = std::atoi(e);
-            if (v > 0) return static_cast<uint32_t>(v);
-        }
-        return 128u;
-    }();
-    static const uint32_t pf4_max_splits_env = []() {
-        const char * e = std::getenv("GGML_AGX_PF4_MAX_SPLITS");
-        if (e && *e) {
-            int v = std::atoi(e);
-            if (v > 0) return std::min<uint32_t>(static_cast<uint32_t>(v), AGX_KV_MAX_SPLITS);
-        }
-        return 0u;
-    }();
-    if (n_kv_v < pf4_split_min_kv) {
+    if (n_kv_v < 128u) {
         return 1u;
     }
     const uint32_t gqa       = (n_hkv_v > 0u) ? std::max<uint32_t>(1u, n_hq_v / n_hkv_v) : 1u;
@@ -904,12 +874,46 @@ static uint32_t compute_pf4_splits(uint32_t n_kv_v, uint32_t n_hq_v, uint32_t n_
         target_wgs = 360u; // 3.0 full waves (45 splits @ Hkv=8)
     }
     uint32_t sp = (base_wgs >= target_wgs) ? 1u : ((target_wgs + base_wgs - 1u) / base_wgs);
-    if (pf4_max_splits_env > 0u) {
-        sp = std::min<uint32_t>(sp, pf4_max_splits_env);
-    }
     sp = std::min<uint32_t>(sp, max_by_kv);
     sp = std::min<uint32_t>(sp, AGX_KV_MAX_SPLITS);
     return std::max<uint32_t>(1u, sp);
+}
+
+static bool dispatch_splitk_p1_p2(agx_kv_hybrid_pool * pool,
+                                  agx_cdm_stream *     stream,
+                                  const agx_kernel *   k_p1,
+                                  uint32_t             gx_p1,
+                                  uint32_t             gy_p1,
+                                  uint32_t             p2_tot_tok,
+                                  uint32_t             n_splits,
+                                  uint32_t             n_head_q,
+                                  uint32_t             head_dim,
+                                  agx_push_full_attn & pc,
+                                  agx_barrier_mode     post_barrier) {
+    pc.n_splits = n_splits;
+    if (n_splits == 1u) {
+        pc.partial_va = 0ull;
+        return agx_cdm_dispatch(stream, k_p1, gx_p1, gy_p1, 1u, &pc, sizeof(pc), post_barrier);
+    }
+    if (!ensure_split_partial_bo(pool, p2_tot_tok, n_head_q, n_splits)) {
+        return false;
+    }
+    const agx_kernel * k_p2 = get_full_phase2_kernel(pool, head_dim);
+    if (!k_p2) {
+        return false;
+    }
+    pc.partial_va = pool->split_partial_bo->gpu_va;
+    // Protect shared pool->split_partial_bo across consecutive split-K calls in the same CDM stream!
+    if (!agx_cdm_is_empty(stream)) {
+        agx_cdm_barrier_usc(stream);
+    }
+    if (!agx_cdm_dispatch(stream, k_p1, gx_p1, gy_p1, n_splits, &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+        return false;
+    }
+    const agx_barrier_mode p2_bar = (post_barrier == AGX_BARRIER_NONE)
+        ? AGX_BARRIER_STRONG_USC
+        : post_barrier;
+    return agx_cdm_dispatch(stream, k_p2, n_head_q, p2_tot_tok, 1u, &pc, sizeof(pc), p2_bar);
 }
 
 static uint32_t choose_gqa3_decode_splits(uint32_t n_kv, uint32_t n_head_kv, uint32_t total_tokens) {
@@ -1011,16 +1015,11 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
         pc.ext_mask_ne2  = args.ext_mask_ne2 ? args.ext_mask_ne2 : 1u;
     }
 
-    static const bool disable_p3 = []() {
-        const char * e = std::getenv("GGML_AGX_FA_P3_DISABLE");
-        return e && std::atoi(e) != 0;
-    }();
-
-    // Wave 10 Lean 8-SG Zero-K/V-SRAM Coopmat Prefill fastpath:
-    //   - M >= 256 (default): PF_BR=32, Bc=64 (16.00 KiB SRAM = 2 WGs/core, 2.0x fewer KV reads!)
-    //   - 16 <= M < 256:      PF_BR=16, Bc=64 (10.50 KiB SRAM = 3 WGs/core = 24 SGs/core!)
+    // Wave 10/12 Lean 8-SG Zero-K/V-SRAM Coopmat Prefill fastpath:
+    //   - M >= 256:      PF_BR=32, Bc=64 (16.00 KiB SRAM = 2 WGs/core, 2.0x fewer KV reads, optional inline BF16 MMA RelBias)
+    //   - 16 <= M < 256: PF_BR=16, Bc=64 (10.50 KiB SRAM = 3 WGs/core = 24 SGs/core)
     //   - Zero split_partial_bo allocation!
-    if (!disable_p3 && !is_paged && args.head_dim == 128u && args.n_tokens >= 16u && args.n_kv >= 32u &&
+    if (!is_paged && args.head_dim == 128u && args.n_tokens >= 16u && args.n_kv >= 32u &&
         k_dt != AGX_KV_F32 && v_dt != AGX_KV_F32 &&
         k_dt != AGX_KV_Q8_0_PLANAR && v_dt != AGX_KV_Q8_0_PLANAR &&
         (args.flags & (AGX_ATTN_FLAG_CAUSAL | AGX_ATTN_FLAG_HAS_REL_TABLE)) == 0u) {
@@ -1051,7 +1050,7 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
         }
     }
 
-    // Wave 10 GQA-Grouped Zero-K/V-SRAM 8-SG Split-K Coopmat fastpath (M=2..15 DSpark Verify!):
+    // Wave 10 GQA-Grouped Zero-K/V-SRAM 8-SG Split-K Coopmat fastpath (M=2..15 DSpark Verify):
     // Packs all gqa Q-heads into ONE WG per h_kv -> 3.0x KV DRAM reduction, 24 ActSGs/core, 8x fewer barriers!
     const uint32_t gqa_ratio = (args.n_head_kv > 0u) ? (args.n_head_q / args.n_head_kv) : 1u;
     if (!is_paged && args.head_dim == 128u && args.n_tokens >= 2u && args.n_tokens < 16u &&
@@ -1060,79 +1059,26 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
         k_dt != AGX_KV_F32 && v_dt != AGX_KV_F32 &&
         k_dt != AGX_KV_Q8_0_PLANAR && v_dt != AGX_KV_Q8_0_PLANAR &&
         (args.flags & (AGX_ATTN_FLAG_CAUSAL | AGX_ATTN_FLAG_HAS_REL_TABLE)) == 0u) {
-        const agx_kernel * k_pf4 = get_full_prefill_m8_kernel(pool, k_dt, v_dt);
-        if (k_pf4) {
+        if (const agx_kernel * k_pf4 = get_full_prefill_m8_kernel(pool, k_dt, v_dt)) {
             const uint32_t m_wg       = std::max<uint32_t>(1u, 16u / gqa_ratio);
             const uint32_t grid_y     = (args.n_tokens + m_wg - 1u) / m_wg;
             const uint32_t pf4_splits = compute_pf4_splits(args.n_kv, args.n_head_q, args.n_head_kv, args.n_tokens);
-            if (pf4_splits == 1u) {
-                pc.n_splits   = 1u;
-                pc.partial_va = 0;
-                return agx_cdm_dispatch(stream, k_pf4, args.n_head_kv, grid_y, 1u,
-                                        &pc, sizeof(pc), post_barrier);
-            }
-            if (!ensure_split_partial_bo(pool, args.n_tokens, args.n_head_q, pf4_splits)) {
-                return false;
-            }
-            const agx_kernel * k_p2_m8 = get_full_phase2_kernel(pool, args.head_dim);
-            if (!k_p2_m8) {
-                return false;
-            }
-            pc.n_splits   = pf4_splits;
-            pc.partial_va = pool->split_partial_bo->gpu_va;
-            if (!agx_cdm_is_empty(stream)) {
-                agx_cdm_barrier_usc(stream);
-            }
-            if (!agx_cdm_dispatch(stream, k_pf4, args.n_head_kv, grid_y, pf4_splits,
-                                  &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
-                return false;
-            }
-            const agx_barrier_mode p2_bar = (post_barrier == AGX_BARRIER_NONE)
-                ? AGX_BARRIER_STRONG_USC
-                : post_barrier;
-            return agx_cdm_dispatch(stream, k_p2_m8, args.n_head_q, args.n_tokens, 1u,
-                                    &pc, sizeof(pc), p2_bar);
+            return dispatch_splitk_p1_p2(pool, stream, k_pf4, args.n_head_kv, grid_y,
+                                         args.n_tokens, pf4_splits, args.n_head_q, args.head_dim,
+                                         pc, post_barrier);
         }
     }
 
     // Wave 10 GQA=3 Grouped Split-K Flash-Decode fastpath (M=1 long-ctx: 3.0x KV DRAM reduction!)
-    static const bool disable_gqa_decode = []() {
-        const char * e = std::getenv("GGML_AGX_NO_GQA_DECODE");
-        return e && std::atoi(e) != 0;
-    }();
-    if (!disable_gqa_decode && !is_paged && args.head_dim == 128u &&
+    if (!is_paged && args.head_dim == 128u &&
         args.n_head_kv > 0u && args.n_head_q == args.n_head_kv * 3u &&
         args.n_kv >= 512u && pc.ext_mask_ne2 <= 1u &&
         (pc.flags & (AGX_ATTN_FLAG_ALIBI | AGX_ATTN_FLAG_HAS_REL_TABLE)) == 0u) {
-        const agx_kernel * k_g3 = get_full_phase1_gqa3_kernel(pool, k_dt, v_dt);
-        if (k_g3) {
+        if (const agx_kernel * k_g3 = get_full_phase1_gqa3_kernel(pool, k_dt, v_dt)) {
             const uint32_t g3_splits = choose_gqa3_decode_splits(args.n_kv, args.n_head_kv, args.n_tokens);
-            pc.n_splits = g3_splits;
-            if (g3_splits == 1u) {
-                pc.partial_va = 0;
-                return agx_cdm_dispatch(stream, k_g3, args.n_head_kv, args.n_tokens, 1u,
-                                        &pc, sizeof(pc), post_barrier);
-            }
-            if (!ensure_split_partial_bo(pool, args.n_tokens, args.n_head_q, g3_splits)) {
-                return false;
-            }
-            const agx_kernel * k_p2_g3 = get_full_phase2_kernel(pool, args.head_dim);
-            if (!k_p2_g3) {
-                return false;
-            }
-            pc.partial_va = pool->split_partial_bo->gpu_va;
-            if (!agx_cdm_is_empty(stream)) {
-                agx_cdm_barrier_usc(stream);
-            }
-            if (!agx_cdm_dispatch(stream, k_g3, args.n_head_kv, args.n_tokens, g3_splits,
-                                  &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
-                return false;
-            }
-            const agx_barrier_mode p2_bar = (post_barrier == AGX_BARRIER_NONE)
-                ? AGX_BARRIER_STRONG_USC
-                : post_barrier;
-            return agx_cdm_dispatch(stream, k_p2_g3, args.n_head_q, args.n_tokens, 1u,
-                                    &pc, sizeof(pc), p2_bar);
+            return dispatch_splitk_p1_p2(pool, stream, k_g3, args.n_head_kv, args.n_tokens,
+                                         args.n_tokens, g3_splits, args.n_head_q, args.head_dim,
+                                         pc, post_barrier);
         }
     }
 
@@ -1142,39 +1088,9 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
     }
 
     const uint32_t n_splits = choose_flash_decode_splits(args.n_kv, args.n_head_q, args.n_tokens);
-    pc.n_splits = n_splits;
-    if (n_splits == 1u) {
-        return agx_cdm_dispatch(stream, k_p1, args.n_head_q, args.n_tokens, 1u,
-                                &pc, sizeof(pc), post_barrier);
-    }
-
-    if (!ensure_split_partial_bo(pool, args.n_tokens, args.n_head_q, n_splits)) {
-        return false;
-    }
-    pc.partial_va = pool->split_partial_bo->gpu_va;
-
-    const agx_kernel * k_p2 = get_full_phase2_kernel(pool, args.head_dim);
-    if (!k_p2) {
-        return false;
-    }
-
-    // Protect shared pool->split_partial_bo across consecutive split-K calls in the same CDM stream!
-    if (!agx_cdm_is_empty(stream)) {
-        agx_cdm_barrier_usc(stream);
-    }
-
-    // Phase 1: Split-K across all 40 cores -> SLC-pinned partial scratch
-    if (!agx_cdm_dispatch(stream, k_p1, args.n_head_q, args.n_tokens, n_splits,
-                          &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
-        return false;
-    }
-
-    // Phase 2: Reduction + single-application sink + FWHT64 + sigmoid(Qgate)
-    const agx_barrier_mode p2_bar = (post_barrier == AGX_BARRIER_NONE)
-        ? AGX_BARRIER_STRONG_USC
-        : post_barrier;
-    return agx_cdm_dispatch(stream, k_p2, args.n_head_q, args.n_tokens, 1u,
-                            &pc, sizeof(pc), p2_bar);
+    return dispatch_splitk_p1_p2(pool, stream, k_p1, args.n_head_q, args.n_tokens,
+                                 args.n_tokens, n_splits, args.n_head_q, args.head_dim,
+                                 pc, post_barrier);
 }
 
 bool agx_kv_hybrid_dispatch_attn(agx_kv_hybrid_pool *        pool,
@@ -1301,13 +1217,6 @@ bool agx_kv_hybrid_will_use_prefill_br32(const struct ggml_tensor * dst) {
     if (!agx_kv_hybrid_supports_ggml_flash_attn(dst)) {
         return false;
     }
-    static const bool disable_p3 = []() {
-        const char * e = std::getenv("GGML_AGX_FA_P3_DISABLE");
-        return e && std::atoi(e) != 0;
-    }();
-    if (disable_p3) {
-        return false;
-    }
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
@@ -1343,19 +1252,7 @@ bool agx_kv_hybrid_ggml_flash_attn_uses_scratch(const struct ggml_tensor * dst) 
     const uint32_t n_head_q  = static_cast<uint32_t>(q->ne[2]);
     const uint32_t n_head_kv = static_cast<uint32_t>(k->ne[2]);
     const uint32_t n_batch   = static_cast<uint32_t>(q->ne[3]);
-    static const bool disable_p3 = []() {
-        const char * e = std::getenv("GGML_AGX_FA_P3_DISABLE");
-        return e && std::atoi(e) != 0;
-    }();
-    static const bool disable_batched_b = []() {
-        const char * e = std::getenv("GGML_AGX_NO_BATCHED_FA");
-        return e && std::atoi(e) != 0;
-    }();
-    static const bool disable_gqa_decode = []() {
-        const char * e = std::getenv("GGML_AGX_NO_GQA_DECODE");
-        return e && std::atoi(e) != 0;
-    }();
-    if (!disable_p3 && head_dim == 128u && n_tokens >= 16u && n_kv >= 32u &&
+    if (head_dim == 128u && n_tokens >= 16u && n_kv >= 32u &&
         k_dt != AGX_KV_F32 && v_dt != AGX_KV_F32 &&
         k_dt != AGX_KV_Q8_0_PLANAR && v_dt != AGX_KV_Q8_0_PLANAR) {
         return false; // PASS_MODE=3 single-pass coopmat prefill never uses split_partial_bo
@@ -1367,11 +1264,11 @@ bool agx_kv_hybrid_ggml_flash_attn_uses_scratch(const struct ggml_tensor * dst) 
         k_dt != AGX_KV_Q8_0_PLANAR && v_dt != AGX_KV_Q8_0_PLANAR) {
         return compute_pf4_splits(n_kv, n_head_q, n_head_kv, n_tokens) > 1u;
     }
-    if (!disable_gqa_decode && n_batch == 1u && head_dim == 128u &&
+    if (n_batch == 1u && head_dim == 128u &&
         n_head_kv > 0u && n_head_q == n_head_kv * 3u && n_kv >= 512u) {
         return choose_gqa3_decode_splits(n_kv, n_head_kv, n_tokens) > 1u;
     }
-    const uint32_t total_tok = (!disable_batched_b && n_batch > 1u) ? (n_tokens * n_batch) : n_tokens;
+    const uint32_t total_tok = (n_batch > 1u) ? (n_tokens * n_batch) : n_tokens;
     return choose_flash_decode_splits(n_kv, n_head_q, total_tok) > 1u;
 }
 
@@ -1426,17 +1323,13 @@ bool agx_kv_hybrid_dispatch_ggml_flash_attn_ext(agx_kv_hybrid_pool *            
 
     // Wave 10 Native Batched B > 1 PASS_MODE=0/1 Fastpath (Batch 8x @ 1k..8k: 192 WGs in ONE pass,
     // 48 dispatches & 48 barriers instead of 768 — 16x reduction, 0 Phase-2, 0 split_partial_bo!)
-    static const bool disable_batched_b = []() {
-        const char * e = std::getenv("GGML_AGX_NO_BATCHED_FA");
-        return e && std::atoi(e) != 0;
-    }();
     const bool p0_shape = (q->ne[1] == 1 || q->ne[0] == 64 ||
                            k_dt == AGX_KV_F32 || v_dt == AGX_KV_F32 || k->ne[1] < 32);
     const bool strides_u32 =
         q->nb[3] <= 0xFFFFFFFFull && k->nb[3] <= 0xFFFFFFFFull && v->nb[3] <= 0xFFFFFFFFull &&
         out_nb3  <= 0xFFFFFFFFull && (!mask || mask->nb[3] <= 0xFFFFFFFFull) &&
         (!epi || !epi->q_gate_va || epi->q_gate_nb3 <= 0xFFFFFFFFull);
-    if (B > 1 && !disable_batched_b && p0_shape && strides_u32) {
+    if (B > 1 && p0_shape && strides_u32) {
         const uint32_t n_tok_b  = static_cast<uint32_t>(q->ne[1]);
         const uint32_t n_kv_u   = static_cast<uint32_t>(k->ne[1]);
         const uint32_t n_hq_u   = static_cast<uint32_t>(q->ne[2]);
@@ -1521,27 +1414,8 @@ bool agx_kv_hybrid_dispatch_ggml_flash_attn_ext(agx_kv_hybrid_pool *            
         }
         pc.flags = flags;
 
-        if (n_splits == 1u) {
-            return agx_cdm_dispatch(stream, k_p1, n_hq_u, tot_tok, 1u, &pc, sizeof(pc), post_barrier);
-        }
-        if (!ensure_split_partial_bo(pool, tot_tok, n_hq_u, n_splits)) {
-            return false;
-        }
-        const agx_kernel * k_p2 = get_full_phase2_kernel(pool, hdim_u);
-        if (!k_p2) {
-            return false;
-        }
-        pc.partial_va = pool->split_partial_bo->gpu_va;
-        if (!agx_cdm_is_empty(stream)) {
-            agx_cdm_barrier_usc(stream);
-        }
-        if (!agx_cdm_dispatch(stream, k_p1, n_hq_u, tot_tok, n_splits, &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
-            return false;
-        }
-        const agx_barrier_mode p2_bar = (post_barrier == AGX_BARRIER_NONE)
-            ? AGX_BARRIER_STRONG_USC
-            : post_barrier;
-        return agx_cdm_dispatch(stream, k_p2, n_hq_u, tot_tok, 1u, &pc, sizeof(pc), p2_bar);
+        return dispatch_splitk_p1_p2(pool, stream, k_p1, n_hq_u, tot_tok, tot_tok,
+                                     n_splits, n_hq_u, hdim_u, pc, post_barrier);
     }
 
     for (int64_t b = 0; b < B; ++b) {
