@@ -105,6 +105,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer Bu
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly  buffer BufF16V4  { f16vec4   d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly  buffer BufVec4R { vec4      d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer BufVec4W { vec4      d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly  buffer BufUvec4 { uvec4     d[]; };
 
 // Flags matching agx_attn_flags in agx-kv-hybrid.h
 const uint FLAG_CAUSAL            = 1u << 0;
@@ -126,6 +127,7 @@ const uint FLAG_Q_F16             = 1u << 15;
 const uint FLAG_OUT_F16           = 1u << 16;
 const uint FLAG_KV_BOUNDS         = 1u << 17;
 const uint FLAG_BANDED_REL_BIAS   = 1u << 18;
+const uint FLAG_INLINE_REL_BIAS   = 1u << 19;
 
 // Common E4M3FN & FWHT64 helpers
 float decode_e4m3_byte(uint b) {
@@ -971,12 +973,31 @@ f16vec2 pf_e4m3_pair_to_f16x2(uint16_t b2) {
 
 #if PF_BR == 32
 
+#ifndef INLINE_REL_MODE
+#define INLINE_REL_MODE 0
+#endif
+
 #define PF_Q_TILES  4u
 #define PF_SM_ROWS  4u
 
 // Exact 16,384 B TG-SRAM -> 2 WGs/core = 16 active simdgroups/core on AGX3B!
 shared uint sh_q[HEAD_DIM * 16u]; // 8,192 B: packed f16vec2(Q[2*qp, d], Q[2*qp+1, d]), col_sw = qp ^ ((d&6)<<1)
-shared uint sh_buf[32u * 64u];    // 8,192 B: unified S (FP32) / P (f16x2 in 0..31) + eM (32+rl) / FWHT64 epilogue
+shared uint sh_buf[32u * 64u];    // 8,192 B: unified RelBias MMA / S (FP32) / P (f16x2 in 0..31) + eM (32+rl) / FWHT64 epilogue
+
+#if INLINE_REL_MODE == 1
+float eval_inline_rel_dot(uint q_row, uint h_q, uint d_idx) {
+    const uint n_rel = pc.page_v_off_B;
+    const uint64_t rva = pc.pos_kv_va + uint64_t(q_row * pc.n_head_q + h_q) * uint64_t(n_rel) * 4ul;
+    const uint64_t bva = pc.rel_table_va + uint64_t(d_idx) * uint64_t(pc.page_vs_off_B);
+    float acc = 0.0f;
+    [[dont_unroll]] for (uint r = 0u; r < n_rel; r += 2u) {
+        uint pk = BufU32(bva).d[r >> 1u];
+        vec2 bv = vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
+        acc += BufF32(rva).d[r + 0u] * bv.x + BufF32(rva).d[r + 1u] * bv.y;
+    }
+    return acc;
+}
+#endif
 
 void main() {
     const uint h_q    = gl_WorkGroupID.x;
@@ -1043,8 +1064,12 @@ void main() {
         sh_q[(d4 + 3u) * 16u + sw_b] = packFloat2x16(f16vec2(qv0.w, qv1.w));
     }
 
-    const bool has_banded = (pc.flags & FLAG_BANDED_REL_BIAS) != 0u &&
-                            (pc.rel_table_va != 0ul) && (pc.rel_pos_pack_va != 0ul);
+    const bool has_banded     = (pc.flags & FLAG_BANDED_REL_BIAS) != 0u &&
+                                (pc.rel_table_va != 0ul) && (pc.rel_pos_pack_va != 0ul);
+#if INLINE_REL_MODE == 1
+    const bool has_inline_rel = has_banded && ((pc.flags & FLAG_INLINE_REL_BIAS) != 0u) &&
+                                (pc.pos_kv_va != 0ul) && (pc.page_v_off_B >= 4u) && (pc.page_v_off_B <= 32u);
+#endif
     if (has_banded && sg == 0u) {
         const bool tok_ok = (q0 + lane < pc.n_tokens);
         const int p = tok_ok ? BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q0 + lane] : -1073741824;
@@ -1059,11 +1084,15 @@ void main() {
     uint kv_beg = 0u;
     uint kv_end = pc.n_kv;
     bool span_no_holes = false;
+    uint z_tiles = 0u; // low16 = z_beg >> 6, high16 = z_end >> 6 (saves 2 half-GPRs!)
     if ((pc.flags & FLAG_KV_BOUNDS) != 0u && pc.partial_va != 0ul) {
-        uvec2 b = BufUvec2(pc.partial_va).d[q_tile];
+        uvec4 b = BufUvec4(pc.partial_va).d[q_tile];
         kv_beg = b.x & ~63u;
         span_no_holes = (b.y & 0x80000000u) != 0u;
         kv_end = min(pc.n_kv, b.y & 0x7FFFFFFFu);
+        if (b.z < b.w && (b.w >> 6u) <= 0xFFFFu) {
+            z_tiles = ((b.z >> 6u) & 0xFFFFu) | (((b.w >> 6u) & 0xFFFFu) << 16u);
+        }
     }
 
     barrier();
@@ -1090,14 +1119,13 @@ void main() {
     const bool has_mask_f16 = (pc.flags & FLAG_HAS_MASK_F16) != 0u && (pc.kq_mask_va != 0ul);
     const bool has_mask_f32 = (pc.flags & FLAG_HAS_MASK_F32) != 0u && (pc.kq_mask_va != 0ul);
     const bool has_mask     = has_mask_f16 || has_mask_f32;
+#if INLINE_REL_MODE == 0
     const bool has_softcap  = (pc.flags & FLAG_SOFTCAP) != 0u && (pc.logit_softcap != 0.0f);
     const float slope_v     = compute_alibi_slope(h_q);
+#endif
     const uint mask_h       = (pc.ext_mask_ne2 > 1u) ? (h_q % pc.ext_mask_ne2) : 0u;
     const uint kv_last      = (pc.n_kv > 0u) ? (pc.n_kv - 1u) : 0u;
-    const uint d_sg_base    = sg * 16u;
     const uint q_c0         = (cm_c >> 1u) ^ q_sw;       // q_c(m) == q_c0 ^ (m * 4u)
-    const uint p_sw         = cm_r << 2u;                // (rl & 7u) << 2u for rl = m*8 + cm_r
-    const uint s_sw0        = ((cm_c + 0u) & 6u) << 2u;  // Phase 1 S store swizzle (32/32 banks!)
     bool prev_sh_live       = false;
 
     for (uint kv0 = kv_beg; kv0 < kv_end; kv0 += PF_BC) {
@@ -1139,11 +1167,157 @@ void main() {
             }
         }
 
-        // Phase 1: S^T = K * Q^T (Zero K SRAM! 16 MMAs per 4 global K loads -> 2x AI vs Br=16!)
+        // Banded relative-position bounds for this 32x64 tile (WG-uniform)
+        bool need_p2_rel = false;
+#if INLINE_REL_MODE == 1
+        bool use_inline_mma = false;
+        int d_lo = 0;
+        int d_hi = -1;
+        if (has_banded) {
+            const int rel_lim = int(min(pc.n_rel_extent, pc.rel_table_len));
+            if (rel_lim > 0) {
+                const uint b64 = kv0 >> 6u;
+                const int tmin = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b64 * 2u + 0u];
+                const int tmax = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b64 * 2u + 1u];
+                if ((q_pmax >= tmin) && (q_pmin < tmax + rel_lim)) {
+                    d_lo = max(0, q_pmin - tmax);
+                    d_hi = min(rel_lim - 1, q_pmax - tmin);
+                    if (d_lo <= d_hi) {
+                        use_inline_mma = has_inline_rel && (d_hi - d_lo < 96);
+                        need_p2_rel    = !use_inline_mma;
+                    }
+                }
+            }
+        }
+
+        // Load Rcur into sh_buf[0..511] BEFORE SfMat[4] becomes live (keeps peak GPRs <= 96!)
+        if (use_inline_mma) {
+            if (prev_sh_live) {
+                barrier();
+                prev_sh_live = false;
+            }
+            const uint n_rel = pc.page_v_off_B;
+            if (tid < 128u) {
+                const uint qp_i = tid >> 3u;        // 0..15
+                const uint r_c4 = (tid & 7u) << 2u; // 0, 4, ..., 28
+                f16vec4 rv0 = f16vec4(float16_t(0.0));
+                f16vec4 rv1 = f16vec4(float16_t(0.0));
+                if (r_c4 < n_rel) {
+                    const uint ql0 = qp_i * 2u;
+                    if (q0 + ql0 < pc.n_tokens) {
+                        const uint64_t rva = pc.pos_kv_va
+                            + uint64_t((q0 + ql0) * pc.n_head_q + h_q) * uint64_t(n_rel) * 4ul;
+                        BufF32 rb = BufF32(rva);
+                        vec4 rf = vec4(rb.d[r_c4 + 0u], rb.d[r_c4 + 1u], rb.d[r_c4 + 2u], rb.d[r_c4 + 3u]);
+                        rv0 = f16vec4(clamp(rf, vec4(-65504.0f), vec4(65504.0f)));
+                    }
+                    if (q0 + ql0 + 1u < pc.n_tokens) {
+                        const uint64_t rva = pc.pos_kv_va
+                            + uint64_t((q0 + ql0 + 1u) * pc.n_head_q + h_q) * uint64_t(n_rel) * 4ul;
+                        BufF32 rb = BufF32(rva);
+                        vec4 rf = vec4(rb.d[r_c4 + 0u], rb.d[r_c4 + 1u], rb.d[r_c4 + 2u], rb.d[r_c4 + 3u]);
+                        rv1 = f16vec4(clamp(rf, vec4(-65504.0f), vec4(65504.0f)));
+                    }
+                }
+                const uint sw_a = qp_i ^ ((r_c4 & 4u) << 1u);
+                const uint sw_b = sw_a ^ 4u;
+                sh_buf[(r_c4 + 0u) * 16u + sw_a] = packFloat2x16(f16vec2(rv0.x, rv1.x));
+                sh_buf[(r_c4 + 1u) * 16u + sw_a] = packFloat2x16(f16vec2(rv0.y, rv1.y));
+                sh_buf[(r_c4 + 2u) * 16u + sw_b] = packFloat2x16(f16vec2(rv0.z, rv1.z));
+                sh_buf[(r_c4 + 3u) * 16u + sw_b] = packFloat2x16(f16vec2(rv0.w, rv1.w));
+            }
+            barrier();
+        }
+#else
+        if (has_banded) {
+            const uint b64 = kv0 >> 6u;
+            const int tmin = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b64 * 2u + 0u];
+            const int tmax = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b64 * 2u + 1u];
+            need_p2_rel = (q_pmax >= tmin) && (q_pmin < tmax + int(pc.n_rel_extent));
+        }
+#endif
+
+        // Phase 1: S^T = [S_rel^T +] K * Q^T (Zero K SRAM! 16 MMAs per 4 global K loads -> 2x AI vs Br=16!)
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> SfMat[PF_Q_TILES];
         [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
             SfMat[m] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
         }
+
+#if INLINE_REL_MODE == 1
+        // Wave 12 Tile-Local 2-Pass Exact-FP32 8x8 MMA Inline RelBias (BF16 RelBias[48x32] x Rcur[32x32]^T):
+        if (use_inline_mma) {
+            const uint n_rel    = pc.page_v_off_B;
+            const uint n_passes = (d_hi - d_lo >= 48) ? 2u : 1u;
+            [[dont_unroll]] for (uint pass = 0u; pass < n_passes; ++pass) {
+                if (pass != 0u) {
+                    barrier(); // wait for pass 0 sh_buf[512..2047] reads
+                }
+                const int d_base = d_lo + int(pass * 48u);
+                const uint r_sg_d = sg >> 2u;
+                const uint r_sg_q = sg & 3u;
+                const uint r_qcol = q_c0 ^ (r_sg_q * 4u);
+
+                [[dont_unroll]] for (uint dt = 0u; dt < 3u; ++dt) {
+                    const uint d_loc = r_sg_d * 24u + dt * 8u + cm_r;
+                    const uint d_idx = uint(d_base) + d_loc;
+                    const bool d_ok  = d_idx <= uint(d_hi);
+                    const uint64_t bva = pc.rel_table_va + uint64_t(d_idx) * uint64_t(pc.page_vs_off_B);
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> RbAcc =
+                        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+                    [[dont_unroll]] for (uint r8 = 0u; r8 < n_rel; r8 += 8u) {
+                        f16vec2 rqp = unpackFloat2x16(sh_buf[(r8 + cm_r) * 16u + r_qcol]);
+                        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Rm;
+                        Rm[0] = rqp.x; Rm[1] = rqp.y;
+
+                        const uint col = r8 + cm_c;
+                        f16vec2 bv = f16vec2(float16_t(0.0));
+                        if (d_ok && col < n_rel) {
+                            uint pk = BufU32(bva).d[col >> 1u];
+                            vec2 bf = vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u),
+                                           uintBitsToFloat(pk & 0xFFFF0000u));
+                            bv = f16vec2(clamp(bf, vec2(-65504.0f), vec2(65504.0f)));
+                        }
+                        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Bm;
+                        Bm[0] = bv.x; Bm[1] = bv.y;
+                        RbAcc = coopMatMulAdd(Bm, Rm, RbAcc);
+                    }
+
+                    const uint sw_rb = ((d_loc & 6u) << 2u) | (d_loc & 1u);
+                    const uint q_cb  = r_sg_q * 8u + cm_c;
+                    sh_buf[512u + d_loc * 32u + ((q_cb + 0u) ^ sw_rb)] = floatBitsToUint(RbAcc[0]);
+                    sh_buf[512u + d_loc * 32u + ((q_cb + 1u) ^ sw_rb)] = floatBitsToUint(RbAcc[1]);
+                }
+                barrier();
+
+                const uint kv_idx_r = kv0 + sg * 8u + cm_r;
+                if (kv_idx_r < pc.n_kv) {
+                    const int kp_k = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv_idx_r];
+                    [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+                        const uint ql0 = m * 8u + cm_c;
+                        if (q0 + ql0 < pc.n_tokens) {
+                            const int d0 = BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q0 + ql0] - kp_k;
+                            if (d0 >= d_base && d0 < d_base + 48 && d0 <= d_hi) {
+                                const uint dl = uint(d0 - d_base);
+                                const uint sw = ((dl & 6u) << 2u) | (dl & 1u);
+                                SfMat[m][0] = uintBitsToFloat(sh_buf[512u + dl * 32u + (ql0 ^ sw)]);
+                            }
+                        }
+                        const uint ql1 = ql0 + 1u;
+                        if (q0 + ql1 < pc.n_tokens) {
+                            const int d1 = BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q0 + ql1] - kp_k;
+                            if (d1 >= d_base && d1 < d_base + 48 && d1 <= d_hi) {
+                                const uint dl = uint(d1 - d_base);
+                                const uint sw = ((dl & 6u) << 2u) | (dl & 1u);
+                                SfMat[m][1] = uintBitsToFloat(sh_buf[512u + dl * 32u + (ql1 ^ sw)]);
+                            }
+                        }
+                    }
+                }
+            }
+            prev_sh_live = true;
+        }
+#endif
 
         const uint k_row = min(kv0 + sg * 8u + cm_r, kv_last);
         const uint64_t k_rva = pc.k_or_pt_va
@@ -1226,7 +1400,7 @@ void main() {
             barrier();
         }
 
-        const uint kv_loc_sw = (sg * 8u + cm_r) ^ s_sw0; // 32/32 distinct banks (0 conflicts!)
+        const uint kv_loc_sw = (sg * 8u + cm_r) ^ ((cm_c & 6u) << 2u); // 32/32 distinct banks (0 conflicts!)
         [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
             sh_buf[(m * 8u + cm_c + 0u) * 64u + kv_loc_sw] = floatBitsToUint(SfMat[m][0]);
             sh_buf[(m * 8u + cm_c + 1u) * 64u + kv_loc_sw] = floatBitsToUint(SfMat[m][1]);
@@ -1235,24 +1409,19 @@ void main() {
         barrier(); // Phase 1 -> Phase 2: sh_buf scores ready!
 
         // Phase 2: Fused Softcap + Mask + Banded Rel-Bias + Online Softmax -> sh_buf (P in 0..31, eM in 32+rl)
-        bool tile_has_rel = false;
         int kp0 = -1073741824;
         int kp1 = -1073741824;
-        if (has_banded) {
-            const uint b64 = kv0 >> 6u;
-            const int tmin = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b64 * 2u + 0u];
-            const int tmax = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b64 * 2u + 1u];
-            tile_has_rel = (q_pmax >= tmin) && (q_pmin < tmax + int(pc.n_rel_extent));
-            if (tile_has_rel) {
-                if (kv0 + lane < pc.n_kv)       kp0 = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv0 + lane];
-                if (kv0 + lane + 32u < pc.n_kv) kp1 = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv0 + lane + 32u];
-            }
+        if (need_p2_rel) {
+            if (kv0 + lane < pc.n_kv)       kp0 = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv0 + lane];
+            if (kv0 + lane + 32u < pc.n_kv) kp1 = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv0 + lane + 32u];
         }
 
         const uint c0 = kv0 + lane;
         const uint c1 = kv0 + lane + 32u;
         const bool ok0 = c0 < pc.n_kv;
         const bool ok1 = c1 < pc.n_kv;
+        const uint b64_cur = kv0 >> 6u;
+        const bool tile_mask_zero = (z_tiles != 0u) && (b64_cur >= (z_tiles & 0xFFFFu)) && (b64_cur < (z_tiles >> 16u));
         const uint64_t mask_h_va = pc.kq_mask_va + uint64_t(mask_h) * uint64_t(pc.ext_mask_nb2);
 
         [[dont_unroll]] for (uint r = 0u; r < PF_SM_ROWS; ++r) {
@@ -1262,35 +1431,51 @@ void main() {
             float s0 = ok0 ? uintBitsToFloat(sh_buf[rl * 64u + (lane ^ sw_s)])         : -3.402823466e+38f;
             float s1 = ok1 ? uintBitsToFloat(sh_buf[rl * 64u + ((lane + 32u) ^ sw_s)]) : -3.402823466e+38f;
 
+#if INLINE_REL_MODE == 0
             if (has_softcap) {
                 if (ok0) s0 = pc.logit_softcap * tanh(s0);
                 if (ok1) s1 = pc.logit_softcap * tanh(s1);
             }
+#endif
 
             if (q_row < pc.n_tokens) {
-                if (has_mask) {
+                if (has_mask && !tile_mask_zero) {
                     const uint64_t mva = mask_h_va + uint64_t(q_row) * uint64_t(pc.ext_mask_nb1);
                     if (ok0) {
                         float mv = has_mask_f16 ? float(BufF16(mva).d[c0]) : BufF32(mva).d[c0];
+#if INLINE_REL_MODE == 1
+                        s0 += mv;
+#else
                         s0 += slope_v * mv;
+#endif
                     }
                     if (ok1) {
                         float mv = has_mask_f16 ? float(BufF16(mva).d[c1]) : BufF32(mva).d[c1];
+#if INLINE_REL_MODE == 1
+                        s1 += mv;
+#else
                         s1 += slope_v * mv;
+#endif
                     }
                 }
-                if (tile_has_rel) {
+                if (need_p2_rel) {
+                    const int rel_lim2 = int(min(pc.n_rel_extent, pc.rel_table_len));
                     const int qp = BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q_row];
-                    const uint64_t rt_base = pc.rel_table_va
-                        + uint64_t(q_row * pc.n_head_q + h_q) * uint64_t(pc.rel_table_len) * 4ul;
                     const int d0 = qp - kp0;
                     const int d1 = qp - kp1;
-                    if (ok0 && d0 >= 0 && uint(d0) < pc.n_rel_extent && uint(d0) < pc.rel_table_len) {
+#if INLINE_REL_MODE == 1
+                    if (ok0 && d0 >= 0 && d0 < rel_lim2) s0 += eval_inline_rel_dot(q_row, h_q, uint(d0));
+                    if (ok1 && d1 >= 0 && d1 < rel_lim2) s1 += eval_inline_rel_dot(q_row, h_q, uint(d1));
+#else
+                    const uint64_t rt_base = pc.rel_table_va
+                        + uint64_t(q_row * pc.n_head_q + h_q) * uint64_t(pc.rel_table_len) * 4ul;
+                    if (ok0 && d0 >= 0 && d0 < rel_lim2) {
                         s0 += BufF32(rt_base).d[uint(d0)];
                     }
-                    if (ok1 && d1 >= 0 && uint(d1) < pc.n_rel_extent && uint(d1) < pc.rel_table_len) {
+                    if (ok1 && d1 >= 0 && d1 < rel_lim2) {
                         s1 += BufF32(rt_base).d[uint(d1)];
                     }
+#endif
                 }
             } else {
                 s0 = -3.402823466e+38f;
@@ -1334,6 +1519,8 @@ void main() {
             OfMat[m][1][0] *= eM; OfMat[m][1][1] *= eM;
         }
 
+        const uint d_sg_base = sg * 16u;
+        const uint p_sw      = cm_r << 2u;
         const uint64_t v_head_va = pc.v_va + uint64_t(h_kv) * uint64_t(pc.ext_v_nb2);
         [[dont_unroll]] for (uint k16 = 0u; k16 < PF_BC; k16 += 16u) {
             const uint vr0_raw = kv0 + k16 + 0u + cm_r;
@@ -1443,6 +1630,7 @@ void main() {
     const bool out_f16  = (pc.flags & FLAG_OUT_F16) != 0u;
 
     if (!do_fwht) {
+        const uint d_sg_base = sg * 16u;
         [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
             const uint q_row = q0 + m * 8u + cm_r;
             if (q_row < pc.n_tokens) {
@@ -1601,11 +1789,15 @@ void main() {
     uint kv_beg = 0u;
     uint kv_end = pc.n_kv;
     bool span_no_holes = false;
+    uint z_tiles = 0u; // low16 = z_beg >> 6, high16 = z_end >> 6 (saves 2 half-GPRs!)
     if ((pc.flags & FLAG_KV_BOUNDS) != 0u && pc.partial_va != 0ul) {
-        uvec2 b = BufUvec2(pc.partial_va).d[q_tile];
+        uvec4 b = BufUvec4(pc.partial_va).d[q_tile];
         kv_beg = b.x & ~63u;
         span_no_holes = (b.y & 0x80000000u) != 0u;
         kv_end = min(pc.n_kv, b.y & 0x7FFFFFFFu);
+        if (b.z < b.w && (b.w >> 6u) <= 0xFFFFu) {
+            z_tiles = ((b.z >> 6u) & 0xFFFFu) | (((b.w >> 6u) & 0xFFFFu) << 16u);
+        }
     }
 
     barrier();
@@ -1784,6 +1976,8 @@ void main() {
         const uint c1 = kv0 + lane + 32u;
         const bool ok0 = c0 < pc.n_kv;
         const bool ok1 = c1 < pc.n_kv;
+        const uint b64_cur = kv0 >> 6u;
+        const bool tile_mask_zero = (z_tiles != 0u) && (b64_cur >= (z_tiles & 0xFFFFu)) && (b64_cur < (z_tiles >> 16u));
         const uint64_t mask_h_va = pc.kq_mask_va + uint64_t(mask_h) * uint64_t(pc.ext_mask_nb2);
 
         [[dont_unroll]] for (uint r = 0u; r < PF_SM_ROWS; ++r) {
@@ -1798,7 +1992,7 @@ void main() {
             }
 
             if (q_row < pc.n_tokens) {
-                if (has_mask) {
+                if (has_mask && !tile_mask_zero) {
                     const uint64_t mva = mask_h_va + uint64_t(q_row) * uint64_t(pc.ext_mask_nb1);
                     if (ok0) {
                         float mv = has_mask_f16 ? float(BufF16(mva).d[c0]) : BufF32(mva).d[c0];

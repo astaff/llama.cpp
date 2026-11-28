@@ -265,9 +265,10 @@ struct agx_kv_hybrid_pool {
     const agx_kernel * k_full_phase1[2][5][5]    = {}; // [head_slot][k_dt][v_dt]
     const agx_kernel * k_full_phase1_gqa3[5][5]  = {}; // D128 GQA=3 grouped decode [k_dt][v_dt] (3.0x KV DRAM win!)
     const agx_kernel * k_full_phase2[2]          = {}; // [head_slot]
-    const agx_kernel * k_full_prefill[5][5]      = {}; // D128 Br=16 Bc=64 coopmat prefill [k_dt][v_dt]
-    const agx_kernel * k_full_prefill_br32[5][5] = {}; // D128 Br=32 Bc=64 coopmat prefill [k_dt][v_dt] (Wave 10 32k PP!)
-    const agx_kernel * k_full_prefill_m8[5][5]   = {}; // D128 GQA-grouped 8-SG Zero-K/V-SRAM split-K verify [k_dt][v_dt]
+    const agx_kernel * k_full_prefill[5][5]          = {}; // D128 Br=16 Bc=64 coopmat prefill [k_dt][v_dt]
+    const agx_kernel * k_full_prefill_br32[5][5]     = {}; // D128 Br=32 Bc=64 coopmat prefill [k_dt][v_dt] (Wave 10/12 PP!)
+    const agx_kernel * k_full_prefill_br32_inl[5][5] = {}; // D128 Br=32 Bc=64 + BF16 inline MMA rel-bias [k_dt][v_dt] (Wave 12!)
+    const agx_kernel * k_full_prefill_m8[5][5]       = {}; // D128 GQA-grouped 8-SG Zero-K/V-SRAM split-K verify [k_dt][v_dt]
     const agx_kernel * k_kv_append[3]            = {}; // F8_E4M3, Q8_0_PLANAR, F16
 };
 
@@ -363,26 +364,32 @@ static const agx_kernel * get_full_phase2_kernel(agx_kv_hybrid_pool * pool, uint
 static const agx_kernel * get_full_prefill_kernel(agx_kv_hybrid_pool * pool,
                                                   agx_kv_dtype         k_dt,
                                                   agx_kv_dtype         v_dt,
-                                                  uint32_t             pf_br) {
+                                                  uint32_t             pf_br,
+                                                  bool                 inline_rel = false) {
     const uint32_t ik = static_cast<uint32_t>(k_dt);
     const uint32_t iv = static_cast<uint32_t>(v_dt);
     if (ik >= 5u || iv >= 5u || (pf_br != 16u && pf_br != 32u)) {
         return nullptr;
     }
-    const agx_kernel *& slot = (pf_br == 32u)
-        ? pool->k_full_prefill_br32[ik][iv]
-        : pool->k_full_prefill[ik][iv];
+    const bool use_inl = (pf_br == 32u) && inline_rel;
+    const agx_kernel *& slot = use_inl
+        ? pool->k_full_prefill_br32_inl[ik][iv]
+        : ((pf_br == 32u) ? pool->k_full_prefill_br32[ik][iv] : pool->k_full_prefill[ik][iv]);
     if (!slot && pool->compiler) {
         agx_compile_opts opts;
         opts.defines.push_back("PASS_MODE=3");
         opts.defines.push_back("PF_BR=" + std::to_string(pf_br));
+        if (use_inl) {
+            opts.defines.push_back("INLINE_REL_MODE=1");
+        }
         opts.defines.push_back("HEAD_DIM=128");
         opts.defines.push_back("KV_DTYPE_K=" + std::to_string(ik));
         opts.defines.push_back("KV_DTYPE_V=" + std::to_string(iv));
         opts.defines.push_back("N_SG=8");
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
-        const std::string name = "fused_full_flash_prefill_w10_br" + std::to_string(pf_br)
+        const std::string name = "fused_full_flash_prefill_w12_br" + std::to_string(pf_br)
+                               + (use_inl ? "_inl" : "")
                                + "_d128_k" + std::to_string(ik) + "_v" + std::to_string(iv);
         slot = agx_compiler_compile_file(
             pool->compiler, name.c_str(), "fused_full_flash_decode.comp", opts);
@@ -446,8 +453,9 @@ bool agx_kv_hybrid_precompile_ext_dtype(agx_kv_hybrid_pool * pool,
         ok &= (get_full_phase1_gqa3_kernel(pool, k_dt, v_dt) != nullptr);
         if (k_dt != AGX_KV_F32 && v_dt != AGX_KV_F32 &&
             k_dt != AGX_KV_Q8_0_PLANAR && v_dt != AGX_KV_Q8_0_PLANAR) {
-            ok &= (get_full_prefill_kernel(pool, k_dt, v_dt, 16u) != nullptr);
-            ok &= (get_full_prefill_kernel(pool, k_dt, v_dt, 32u) != nullptr);
+            ok &= (get_full_prefill_kernel(pool, k_dt, v_dt, 16u, false) != nullptr);
+            ok &= (get_full_prefill_kernel(pool, k_dt, v_dt, 32u, false) != nullptr);
+            ok &= (get_full_prefill_kernel(pool, k_dt, v_dt, 32u, true)  != nullptr);
             ok &= (get_full_prefill_m8_kernel(pool, k_dt, v_dt) != nullptr);
         }
     }
@@ -1017,10 +1025,26 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
         k_dt != AGX_KV_Q8_0_PLANAR && v_dt != AGX_KV_Q8_0_PLANAR &&
         (args.flags & (AGX_ATTN_FLAG_CAUSAL | AGX_ATTN_FLAG_HAS_REL_TABLE)) == 0u) {
         const uint32_t pf_br = agx_kv_hybrid_prefill_br_for_tokens(args.n_tokens);
-        const agx_kernel * k_pf = get_full_prefill_kernel(pool, k_dt, v_dt, pf_br);
+        const bool want_inl = (pf_br == 32u) && ((args.flags & AGX_ATTN_FLAG_INLINE_REL_BIAS) != 0u) &&
+                              args.inline_bias_wtype == 2u && args.logit_softcap == 0.0f && args.max_bias == 0.0f &&
+                              args.inline_rel_bias_va != 0ull && args.inline_rcur_va != 0ull &&
+                              args.inline_n_rel >= 4u && args.inline_n_rel <= 32u;
+        const agx_kernel * k_pf = get_full_prefill_kernel(pool, k_dt, v_dt, pf_br, want_inl);
+        if (want_inl && !k_pf) {
+            return false;
+        }
         if (k_pf) {
             pc.n_splits   = 1u;
             pc.partial_va = ((args.flags & AGX_ATTN_FLAG_KV_BOUNDS) != 0u) ? args.kv_bounds_va : 0ull;
+            if (want_inl) {
+                pc.rel_table_va  = args.inline_rel_bias_va;
+                pc.pos_kv_va     = args.inline_rcur_va;
+                pc.page_v_off_B  = args.inline_n_rel;
+                pc.page_ks_off_B = args.inline_bias_wtype;
+                pc.page_vs_off_B = args.inline_bias_nb1;
+            } else {
+                pc.flags &= ~AGX_ATTN_FLAG_INLINE_REL_BIAS;
+            }
             const uint32_t grid_y = (args.n_tokens + pf_br - 1u) / pf_br;
             return agx_cdm_dispatch(stream, k_pf, args.n_head_q, grid_y, 1u,
                                     &pc, sizeof(pc), post_barrier);
@@ -1273,6 +1297,35 @@ bool agx_kv_hybrid_supports_ggml_flash_attn(const struct ggml_tensor * dst) {
     return true;
 }
 
+bool agx_kv_hybrid_will_use_prefill_br32(const struct ggml_tensor * dst) {
+    if (!agx_kv_hybrid_supports_ggml_flash_attn(dst)) {
+        return false;
+    }
+    static const bool disable_p3 = []() {
+        const char * e = std::getenv("GGML_AGX_FA_P3_DISABLE");
+        return e && std::atoi(e) != 0;
+    }();
+    if (disable_p3) {
+        return false;
+    }
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    agx_kv_dtype k_dt = AGX_KV_F32;
+    agx_kv_dtype v_dt = AGX_KV_F32;
+    if (!ggml_type_to_ext_kv(k->type, &k_dt) || !ggml_type_to_ext_kv(v->type, &v_dt)) {
+        return false;
+    }
+    const uint32_t head_dim = static_cast<uint32_t>(q->ne[0]);
+    const uint32_t n_tokens = static_cast<uint32_t>(q->ne[1]);
+    const uint32_t n_kv     = static_cast<uint32_t>(k->ne[1]);
+    const uint32_t n_batch  = static_cast<uint32_t>(q->ne[3]);
+    return n_batch == 1u && head_dim == 128u && n_tokens >= 16u && n_kv >= 32u &&
+           k_dt != AGX_KV_F32 && v_dt != AGX_KV_F32 &&
+           k_dt != AGX_KV_Q8_0_PLANAR && v_dt != AGX_KV_Q8_0_PLANAR &&
+           agx_kv_hybrid_prefill_br_for_tokens(n_tokens) == 32u;
+}
+
 bool agx_kv_hybrid_ggml_flash_attn_uses_scratch(const struct ggml_tensor * dst) {
     if (!agx_kv_hybrid_supports_ggml_flash_attn(dst)) {
         return true;
@@ -1409,7 +1462,7 @@ bool agx_kv_hybrid_dispatch_ggml_flash_attn_ext(agx_kv_hybrid_pool *            
                        | (max_bias > 0.0f ? AGX_ATTN_FLAG_ALIBI : 0u)
                        | (q->type == GGML_TYPE_F16 ? AGX_ATTN_FLAG_Q_F16 : 0u)
                        | (dst->type == GGML_TYPE_F16 ? AGX_ATTN_FLAG_OUT_F16 : 0u)
-                       | (epi ? (epi->extra_flags & ~AGX_ATTN_FLAG_KV_BOUNDS) : 0u);
+                       | (epi ? (epi->extra_flags & ~(AGX_ATTN_FLAG_KV_BOUNDS | AGX_ATTN_FLAG_INLINE_REL_BIAS)) : 0u);
 
         agx_push_full_attn pc = {};
         pc.q_va             = base_q_va;
@@ -1504,7 +1557,7 @@ bool agx_kv_hybrid_dispatch_ggml_flash_attn_ext(agx_kv_hybrid_pool *            
         args.flags         = (logit_softcap != 0.0f ? AGX_ATTN_FLAG_SOFTCAP : 0u)
                            | (q->type == GGML_TYPE_F16 ? AGX_ATTN_FLAG_Q_F16 : 0u)
                            | (dst->type == GGML_TYPE_F16 ? AGX_ATTN_FLAG_OUT_F16 : 0u)
-                           | (epi ? (epi->extra_flags & ~AGX_ATTN_FLAG_KV_BOUNDS) : 0u);
+                           | (epi ? (epi->extra_flags & ~(AGX_ATTN_FLAG_KV_BOUNDS | AGX_ATTN_FLAG_INLINE_REL_BIAS)) : 0u);
 
         args.q_va          = base_q_va   + static_cast<uint64_t>(b) * q->nb[3];
         args.q_nb1         = static_cast<uint32_t>(q->nb[1]);
@@ -1516,6 +1569,16 @@ bool agx_kv_hybrid_dispatch_ggml_flash_attn_ext(agx_kv_hybrid_pool *            
         if (epi && (epi->extra_flags & AGX_ATTN_FLAG_KV_BOUNDS) != 0u && epi->kv_bounds_va && B == 1) {
             args.flags       |= AGX_ATTN_FLAG_KV_BOUNDS;
             args.kv_bounds_va = epi->kv_bounds_va;
+        }
+        if (epi && (epi->extra_flags & AGX_ATTN_FLAG_INLINE_REL_BIAS) != 0u &&
+            B == 1 && has_banded && epi->inline_rel_bias_va && epi->inline_rcur_va &&
+            epi->inline_n_rel >= 4u && epi->inline_n_rel <= 32u) {
+            args.flags             |= AGX_ATTN_FLAG_INLINE_REL_BIAS;
+            args.inline_rel_bias_va = epi->inline_rel_bias_va;
+            args.inline_rcur_va     = epi->inline_rcur_va;
+            args.inline_n_rel       = epi->inline_n_rel;
+            args.inline_bias_wtype  = epi->inline_bias_wtype;
+            args.inline_bias_nb1    = epi->inline_bias_nb1;
         }
         args.ext_k_dtype   = k_dt;
         args.ext_v_dtype   = v_dt;

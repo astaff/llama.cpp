@@ -2096,6 +2096,63 @@ void main() {
             BufVec4 ob0 = BufVec4(pc.out_va  + uint64_t(e_tok) * 4ul);
             BufVec4 ob1 = BufVec4(pc.out1_va + uint64_t(e_tok) * 4ul);
             BufVec4 ob2 = BufVec4(((Q >= 3u) ? pc.out2_va : pc.out_va) + uint64_t(e_tok) * 4ul);
+            if ((pc.norm_flags & 2u) != 0u && D4 <= 768u) {
+                // Wave 12 Single-Pass Register-Cached Q=2..3 Mix+RMS (eliminates 2nd global R+W pass on Full layers!)
+                vec4 ro0[3], ro1[3], ro2[3];
+                float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0;
+                for (uint k = 0u; k < 3u; ++k) {
+                    const uint i4 = tid + k * 256u;
+                    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+                    if (i4 < D4) {
+                        for (uint s = 0u; s < S_base; ++s) {
+                            vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
+                            o0 += s_w[0][s] * xv;
+                            o1 += s_w[1][s] * xv;
+                            if (Q >= 3u) o2 += s_w[2][s] * xv;
+                        }
+                        if (has_extra) {
+                            vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
+                            o0 += s_w[0][S_base] * xv;
+                            o1 += s_w[1][S_base] * xv;
+                            if (Q >= 3u) o2 += s_w[2][S_base] * xv;
+                        }
+                    }
+                    ro0[k] = o0; ro1[k] = o1; ro2[k] = o2;
+                    ss0 += dot(o0, o0);
+                    ss1 += dot(o1, o1);
+                    if (Q >= 3u) ss2 += dot(o2, o2);
+                }
+                float r0 = subgroupAdd(ss0);
+                float r1 = subgroupAdd(ss1);
+                float r2 = subgroupAdd(ss2);
+                barrier();
+                if (ln == 0u) {
+                    s_w[0][sg] = r0;
+                    s_w[1][sg] = r1;
+                    if (Q >= 3u) s_w[2][sg] = r2;
+                }
+                barrier();
+                if (sg < Q) {
+                    float tot = subgroupAdd((ln < 8u) ? s_w[sg][ln] : 0.0);
+                    if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
+                }
+                barrier();
+                float inv0 = s_red[0];
+                float inv1 = s_red[1];
+                float inv2 = (Q >= 3u) ? s_red[2] : 0.0;
+                ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
+                ConstBufVec4 nw1 = ConstBufVec4(pc.norm_w1_va);
+                ConstBufVec4 nw2 = ConstBufVec4((Q >= 3u) ? pc.norm_w2_va : pc.norm_w0_va);
+                for (uint k = 0u; k < 3u; ++k) {
+                    const uint i4 = tid + k * 256u;
+                    if (i4 < D4) {
+                        ob0.v[i4] = (ro0[k] * inv0) * nw0.v[i4];
+                        ob1.v[i4] = (ro1[k] * inv1) * nw1.v[i4];
+                        if (Q >= 3u) ob2.v[i4] = (ro2[k] * inv2) * nw2.v[i4];
+                    }
+                }
+                return;
+            }
             float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0;
             for (uint i4 = tid; i4 < D4; i4 += 256u) {
                 vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
@@ -2169,6 +2226,13 @@ void main() {
             }
             if (Q == 1u && ((pc.out_va & 15ul) == 0ul)) {
                 BufVec4(pc.out_va + uint64_t(out_tok) * 4ul).v[i4] = o0;
+            } else if (Q == 4u && ((pc.out_va & 15ul) == 0ul)) {
+                BufVec4 ob4 = BufVec4(pc.out_va + uint64_t(out_tok) * 4ul);
+                const uint d0 = i4 << 2u;
+                ob4.v[d0 + 0u] = vec4(o0.x, o1.x, o2.x, o3.x);
+                ob4.v[d0 + 1u] = vec4(o0.y, o1.y, o2.y, o3.y);
+                ob4.v[d0 + 2u] = vec4(o0.z, o1.z, o2.z, o3.z);
+                ob4.v[d0 + 3u] = vec4(o0.w, o1.w, o2.w, o3.w);
             } else {
                 const uint d0 = i4 << 2u;
                 ob.v[out_tok + (d0 + 0u) * Q + 0u] = o0.x;
@@ -2536,19 +2600,21 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer BufVec4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
 
 layout(push_constant) uniform PushArgs {
-    uint64_t past_va;     // history view [n_hist, n_ch, n_s]
-    uint64_t cur_va;      // input [n_ch, n_t, n_s] contiguous
-    uint64_t w_va;        // static conv weight [n_conv, n_ch]
-    uint64_t dyn_va;      // optional dynamic taps [n_conv, n_heads, n_t * n_s]
-    uint64_t cell_va;     // optional state store cell [n_hist * n_ch, n_s]
-    uint64_t post_add_va; // optional trailing residual [n_ch, n_t * n_s]
-    uint64_t dst_va;      // output [n_ch, n_t * n_s]
-    uint     past_nb1;    // floats
-    uint     past_nb2;    // floats
-    uint     w_nb1;       // floats
-    uint     cell_nb1;    // floats
+    uint64_t past_va;      // history view [n_hist, n_ch, n_s]
+    uint64_t cur_va;       // input [n_ch, n_t, n_s] contiguous
+    uint64_t w_va;         // static conv weight [n_conv, n_ch]
+    uint64_t dyn_va;       // optional dynamic taps [n_conv, n_heads, n_t * n_s]
+    uint64_t cell_va;      // optional state store cell [n_hist * n_ch, n_s] or rollback slots
+    uint64_t post_add_va;  // optional trailing residual [n_ch, n_t * n_s]
+    uint64_t dst_va;       // output [n_ch, n_t * n_s]
+    uint     past_nb1;     // floats
+    uint     past_nb2;     // floats
+    uint     w_nb1;        // floats
+    uint     cell_nb1;     // floats (sequence stride)
     uint     n_conv;
     uint     n_ch;
     uint     n_t;
@@ -2557,9 +2623,84 @@ layout(push_constant) uniform PushArgs {
     uint     head_dim;
     float    res_scale;
     float    res_bias;
+    uint     cell_n_slots; // 1 for CPY, Kw for DSpark n_rs_seq > 0 rollback SET_ROWS
+    uint     cell_slot_nb1;// floats (rollback slot stride; 0 for CPY)
+    uint     tile_t;       // >0: vec4 + time-tiled rolling-register fastpath (n_conv==4, !has_dyn)
+    uint     _pad0;
 } pc;
 
+vec4 load_cur_or_past_v4(uint seq, int t_s, uint ch4, uint n_ch4, uint c0) {
+    if (t_s >= 0) {
+        return ConstBufVec4(pc.cur_va).v[(seq * pc.n_t + uint(t_s)) * n_ch4 + ch4];
+    }
+    const uint p_idx = uint(3 + t_s);
+    const uint p_seq = seq * pc.past_nb2;
+    ConstBufF32 pf = ConstBufF32(pc.past_va);
+    return vec4(
+        pf.v[p_seq + (c0 + 0u) * pc.past_nb1 + p_idx],
+        pf.v[p_seq + (c0 + 1u) * pc.past_nb1 + p_idx],
+        pf.v[p_seq + (c0 + 2u) * pc.past_nb1 + p_idx],
+        pf.v[p_seq + (c0 + 3u) * pc.past_nb1 + p_idx]
+    );
+}
+
 void main() {
+    if (pc.tile_t > 0u) {
+        // Wave 12 vec4 + time-tiled rolling-register fastpath (n_conv == 4, !has_dyn, 16B aligned):
+        // Cuts cur DRAM reads 2.91x, weight loads 8x, and writes DSpark rollback slots from registers!
+        const uint ch4   = gl_GlobalInvocationID.x;
+        const uint n_ch4 = pc.n_ch >> 2u;
+        const uint t_beg = gl_WorkGroupID.y * pc.tile_t;
+        const uint seq   = gl_WorkGroupID.z;
+        if (ch4 >= n_ch4 || t_beg >= pc.n_t || seq >= pc.n_s) return;
+
+        const uint c0  = ch4 << 2u;
+        ConstBufF32 wf = ConstBufF32(pc.w_va);
+        const uint w0b = (c0 + 0u) * pc.w_nb1;
+        const uint w1b = (c0 + 1u) * pc.w_nb1;
+        const uint w2b = (c0 + 2u) * pc.w_nb1;
+        const uint w3b = (c0 + 3u) * pc.w_nb1;
+        const vec4 wl3 = vec4(wf.v[w0b + 0u], wf.v[w1b + 0u], wf.v[w2b + 0u], wf.v[w3b + 0u]);
+        const vec4 wl2 = vec4(wf.v[w0b + 1u], wf.v[w1b + 1u], wf.v[w2b + 1u], wf.v[w3b + 1u]);
+        const vec4 wl1 = vec4(wf.v[w0b + 2u], wf.v[w1b + 2u], wf.v[w2b + 2u], wf.v[w3b + 2u]);
+        const vec4 wl0 = vec4(wf.v[w0b + 3u], wf.v[w1b + 3u], wf.v[w2b + 3u], wf.v[w3b + 3u]);
+
+        vec4 xm3 = load_cur_or_past_v4(seq, int(t_beg) - 3, ch4, n_ch4, c0);
+        vec4 xm2 = load_cur_or_past_v4(seq, int(t_beg) - 2, ch4, n_ch4, c0);
+        vec4 xm1 = load_cur_or_past_v4(seq, int(t_beg) - 1, ch4, n_ch4, c0);
+
+        const uint t_end = min(t_beg + pc.tile_t, pc.n_t);
+        ConstBufVec4 curb = ConstBufVec4(pc.cur_va);
+        BufVec4      dstb = BufVec4(pc.dst_va);
+        const bool   has_pa = (pc.post_add_va != 0ul);
+
+        for (uint t = t_beg; t < t_end; ++t) {
+            const uint tok = seq * pc.n_t + t;
+            const uint idx = tok * n_ch4 + ch4;
+            const vec4 x0  = curb.v[idx];
+            const vec4 sum = x0 * wl0 + xm1 * wl1 + xm2 * wl2 + xm3 * wl3;
+            vec4 out_v = (x0 + sum) * pc.res_scale + vec4(pc.res_bias);
+            if (has_pa) {
+                out_v += ConstBufVec4(pc.post_add_va).v[idx];
+            }
+            dstb.v[idx] = out_v;
+
+            const uint rb_k = (pc.n_t - 1u) - t;
+            if (pc.cell_va != 0ul && rb_k < pc.cell_n_slots) {
+                const uint cb = seq * pc.cell_nb1 + rb_k * pc.cell_slot_nb1 + c0 * 3u;
+                BufF32 cb_f = BufF32(pc.cell_va);
+                cb_f.v[cb +  0u] = xm2.x; cb_f.v[cb +  1u] = xm1.x; cb_f.v[cb +  2u] = x0.x;
+                cb_f.v[cb +  3u] = xm2.y; cb_f.v[cb +  4u] = xm1.y; cb_f.v[cb +  5u] = x0.y;
+                cb_f.v[cb +  6u] = xm2.z; cb_f.v[cb +  7u] = xm1.z; cb_f.v[cb +  8u] = x0.z;
+                cb_f.v[cb +  9u] = xm2.w; cb_f.v[cb + 10u] = xm1.w; cb_f.v[cb + 11u] = x0.w;
+            }
+            xm3 = xm2;
+            xm2 = xm1;
+            xm1 = x0;
+        }
+        return;
+    }
+
     const uint ch  = gl_GlobalInvocationID.x;
     const uint t   = gl_WorkGroupID.y;
     const uint seq = gl_WorkGroupID.z;
@@ -2592,8 +2733,9 @@ void main() {
         }
     }
 
-    // Update recurrent conv state (last n_hist raw inputs, oldest -> newest)
-    if (pc.cell_va != 0ul && t == pc.n_t - 1u) {
+    // Update recurrent conv state (last n_hist raw inputs, oldest -> newest; supports DSpark rollback slots!)
+    const uint rb_k = (pc.n_t - 1u) - t;
+    if (pc.cell_va != 0ul && rb_k < pc.cell_n_slots) {
         float new_h[8];
         uint lim = min(n_hist, 8u);
         for (uint s = 0u; s < lim; ++s) {
@@ -2604,7 +2746,7 @@ void main() {
                 new_h[s] = ConstBufF32(pc.past_va).v[p_base + (n_hist - (lag - t))];
             }
         }
-        uint c_base = seq * pc.cell_nb1 + ch * n_hist;
+        uint c_base = seq * pc.cell_nb1 + rb_k * pc.cell_slot_nb1 + ch * n_hist;
         for (uint s = 0u; s < lim; ++s) {
             BufF32(pc.cell_va).v[c_base + s] = new_h[s];
         }
@@ -2623,6 +2765,7 @@ struct full_shortconv_push {
     uint32_t past_nb1, past_nb2, w_nb1, cell_nb1;
     uint32_t n_conv, n_ch, n_t, n_s, n_heads, head_dim;
     float    res_scale, res_bias;
+    uint32_t cell_n_slots, cell_slot_nb1, tile_t, _pad0;
 };
 static_assert(sizeof(full_shortconv_push) <= AGX_MAX_PUSH_BYTES, "full_shortconv_push > 256B");
 
@@ -2677,6 +2820,8 @@ layout(push_constant) uniform PushArgs {
     float    res_scale;
     float    res_bias;
     float    param;
+    uint     cell_n_slots;  // 1 for CPY, Kw for DSpark n_rs_seq > 0 rollback SET_ROWS
+    uint     cell_slot_nb1; // floats (rollback slot stride; 0 for CPY)
 } pc;
 
 void main() {
@@ -2694,6 +2839,16 @@ void main() {
     const uint n_hist  = n_conv - 1u;
     const bool has_dyn = (pc.dyn_va != 0ul);
     const uint dyn_dim = has_dyn ? (n_ch / pc.dyn_heads) : n_ch;
+    const bool dyn_hoist = has_dyn && (pc.dyn_heads == pc.n_head) && (n_conv <= 8u);
+    float dyn_w[8];
+    if (dyn_hoist) {
+        const uint d_base_h = (tok * pc.dyn_heads + head) * n_conv;
+        for (uint lag = 0u; lag < n_conv; ++lag) {
+            dyn_w[lag] = ConstBufF32(pc.dyn_va).v[d_base_h + lag];
+        }
+    }
+    const uint rb_k = (pc.n_t - 1u) - t;
+    const bool do_cell_store = (pc.cell_va != 0ul) && (rb_k < pc.cell_n_slots);
 
     float reg[4];
     [[unroll]] for (uint k = 0u; k < 4u; ++k) {
@@ -2703,7 +2858,7 @@ void main() {
             const uint p_base = seq * pc.past_nb2 + ch * pc.past_nb1;
             const uint w_base = ch * pc.w_nb1;
             const uint d_head = (pc.dyn_heads == pc.n_head) ? head : (ch / dyn_dim);
-            const uint d_base = has_dyn ? ((tok * pc.dyn_heads + d_head) * n_conv) : 0u;
+            const uint d_base = (has_dyn && !dyn_hoist) ? ((tok * pc.dyn_heads + d_head) * n_conv) : 0u;
 
             float x_cur = ConstBufF32(pc.cur_va).v[tok * n_ch + ch];
             float sum   = 0.0;
@@ -2712,15 +2867,18 @@ void main() {
                     (t >= lag)
                         ? ConstBufF32(pc.cur_va).v[(tok - lag) * n_ch + ch]
                         : ConstBufF32(pc.past_va).v[p_base + (n_hist - (lag - t))]);
-                sum += x_lag * ConstBufF32(pc.w_va).v[w_base + (n_hist - lag)];
-                if (has_dyn) {
-                    sum += x_lag * ConstBufF32(pc.dyn_va).v[d_base + lag];
+                float wt = ConstBufF32(pc.w_va).v[w_base + (n_hist - lag)];
+                if (dyn_hoist) {
+                    wt += dyn_w[lag];
+                } else if (has_dyn) {
+                    wt += ConstBufF32(pc.dyn_va).v[d_base + lag];
                 }
+                sum += x_lag * wt;
             }
 
-            if (pc.cell_va != 0ul && t == pc.n_t - 1u) {
+            if (do_cell_store) {
                 uint lim    = min(n_hist, 8u);
-                uint c_base = seq * pc.cell_nb1 + ch * n_hist;
+                uint c_base = seq * pc.cell_nb1 + rb_k * pc.cell_slot_nb1 + ch * n_hist;
                 for (uint s = 0u; s < lim; ++s) {
                     uint lag = (n_hist - 1u) - s;
                     float hv = (t >= lag)
@@ -2860,13 +3018,13 @@ struct sconv_prep_store_push {
     uint32_t n_conv, head_dim, n_head, n_t, n_s, dyn_heads;
     uint32_t flags, store_mode, ids_is_i64, i_nb0, d_nb1;
     float    res_scale, res_bias, param;
+    uint32_t cell_n_slots, cell_slot_nb1;
 };
 static_assert(sizeof(sconv_prep_store_push) <= AGX_MAX_PUSH_BYTES, "sconv_prep_store_push > 256B");
 
-// Wave 10 Pre-Scan of Exact Active [kv_beg, kv_end) Tile Bounds per q_br (16 or 32) Query Tile
-// Runs ONCE per unique 1-head mask in Wave 0 (2 dispatches total = 0.04 ms for all 48 Inkling 2 layers),
-// with unlimited-n_kv span_no_holes detection (2048-KV chunk reduction -> works up to 1M+ ctx, eliminating
-// 2 barriers/tile + 100% redundant mask reads at 32k/250K+)!
+// Wave 10/12 Pre-Scan of Exact Active [kv_beg, kv_end) & All-Zero Interior [z_beg, z_end) Mask Tile Bounds
+// Runs ONCE per unique 1-head mask in Wave 0 (2 dispatches total = 0.03 ms for all 48 Inkling 2 layers),
+// with 128-bit uvec4 loads (64 KV/iter) + unlimited-n_kv span_no_holes + all-zero mask skip!
 static const char * k_glsl_fa_mask_bounds = R"GLSL(
 #version 450
 #extension GL_EXT_buffer_reference : require
@@ -2880,9 +3038,9 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly  buffer ConstBufF16   { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer ConstBufF32   { float     v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly  buffer ConstBufUvec2 { uvec2     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4     v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4  { vec4      v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer BufUvec2W     { uvec2     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer BufUvec4W    { uvec4     v[]; };
 
 layout(push_constant) uniform PushArgs {
     uint64_t mask_va;
@@ -2892,12 +3050,13 @@ layout(push_constant) uniform PushArgs {
     uint     mask_nb1;
     uint     is_f16;
     uint     q_br;
-    uint     _pad0;
+    uint     disable_zero_mask;
 } pc;
 
 shared uint s_min[4];
 shared uint s_max[4];
 shared uint s_bits[4];
+shared uint s_nz[4];
 
 void main() {
     const uint q_br   = (pc.q_br > 16u) ? 32u : 16u;
@@ -2906,59 +3065,94 @@ void main() {
     const uint tid    = gl_LocalInvocationID.x;
     const uint sg     = tid >> 5u;
     const uint ql0    = tid >> 3u;       // 0..15
-    const uint kl4    = (tid & 7u) * 4u; // 0, 4, 8, 12, 16, 20, 24, 28 (32 KV/iter)
+    const uint kl8    = (tid & 7u) * 8u; // 0, 8, 16, 24, 32, 40, 48, 56 (64 KV/iter!)
 
     uint my_min          = 0xFFFFFFFFu;
     uint my_max          = 0u;
     uint total_valid_t64 = 0u;
+    uint z_min           = 0xFFFFFFFFu;
+    uint z_max           = 0u;
+    uint total_zero_t64  = 0u;
 
-    const bool vec_f16  = (pc.is_f16 != 0u) && ((pc.mask_va & 7ul) == 0ul) && ((pc.mask_nb1 & 7u) == 0u);
+    const bool vec_f16  = (pc.is_f16 != 0u) && ((pc.mask_va & 15ul) == 0ul) && ((pc.mask_nb1 & 15u) == 0u);
     const bool vec_f32  = (pc.is_f16 == 0u) && ((pc.mask_va & 15ul) == 0ul) && ((pc.mask_nb1 & 15u) == 0u);
     const uint r_passes = (q_br > 16u) ? 2u : 1u;
 
-    // 2048-KV chunks (32 x 64-KV tiles per chunk -> 1 uint32 bitmask, exact span_no_holes up to 1M+ ctx!)
+    // 2048-KV chunks (32 x 64-KV tiles per chunk -> 1 uint32 bitmask, exact up to 1M+ ctx!)
     for (uint chunk0 = 0u; chunk0 < pc.n_kv; chunk0 += 2048u) {
         const uint chunk_end = min(chunk0 + 2048u, pc.n_kv);
         uint my_bits = 0u;
+        uint my_nz   = 0u;
         for (uint rp = 0u; rp < r_passes; ++rp) {
             const uint q_row = q0 + ql0 + rp * 16u;
             if (q_row < pc.n_tokens) {
                 const uint64_t rva = pc.mask_va + uint64_t(q_row) * uint64_t(pc.mask_nb1);
-                for (uint kv0 = chunk0; kv0 < chunk_end; kv0 += 32u) {
+                for (uint kv0 = chunk0; kv0 < chunk_end; kv0 += 64u) {
                     const uint rem = pc.n_kv - kv0;
+                    const uint tbit = 1u << ((kv0 - chunk0) >> 6u);
                     bool ok = false;
-                    if (rem >= 32u && vec_f16) {
-                        uvec2 p = ConstBufUvec2(rva + uint64_t(kv0 + kl4) * 2ul).v[0];
-                        vec4 mv = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
-                        ok = (mv.x > -1.0e30) || (mv.y > -1.0e30) || (mv.z > -1.0e30) || (mv.w > -1.0e30);
-                    } else if (rem >= 32u && vec_f32) {
-                        vec4 mv = ConstBufVec4(rva + uint64_t(kv0 + kl4) * 4ul).v[0];
-                        ok = (mv.x > -1.0e30) || (mv.y > -1.0e30) || (mv.z > -1.0e30) || (mv.w > -1.0e30);
+                    bool any_nz = false;
+                    if (rem >= 64u && vec_f16) {
+                        uvec4 p = ConstBufUvec4(rva + uint64_t(kv0 + kl8) * 2ul).v[0];
+                        any_nz = (((p.x | p.y | p.z | p.w) & 0x7FFF7FFFu) != 0u);
+                        if (!any_nz) {
+                            ok = true; // all 8 elements are exact +/-0.0 -> guaranteed > -1e30!
+                        } else {
+                            vec4 m0 = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+                            vec4 m1 = vec4(unpackHalf2x16(p.z), unpackHalf2x16(p.w));
+                            ok = (m0.x > -1.0e30) || (m0.y > -1.0e30) || (m0.z > -1.0e30) || (m0.w > -1.0e30) ||
+                                 (m1.x > -1.0e30) || (m1.y > -1.0e30) || (m1.z > -1.0e30) || (m1.w > -1.0e30);
+                        }
+                    } else if (rem >= 64u && vec_f32) {
+                        const uint64_t cva = rva + uint64_t(kv0 + kl8) * 4ul;
+                        vec4 m0 = ConstBufVec4(cva).v[0];
+                        vec4 m1 = ConstBufVec4(cva).v[1];
+                        ok = (m0.x > -1.0e30) || (m0.y > -1.0e30) || (m0.z > -1.0e30) || (m0.w > -1.0e30) ||
+                             (m1.x > -1.0e30) || (m1.y > -1.0e30) || (m1.z > -1.0e30) || (m1.w > -1.0e30);
+                        any_nz = any(notEqual(m0, vec4(0.0))) || any(notEqual(m1, vec4(0.0)));
                     } else {
-                        for (uint c = 0u; c < 4u; ++c) {
-                            if (kl4 + c < rem) {
-                                float v = (pc.is_f16 != 0u) ? float(ConstBufF16(rva).v[kv0 + kl4 + c])
-                                                            : ConstBufF32(rva).v[kv0 + kl4 + c];
+                        if (rem < 64u) any_nz = true;
+                        for (uint c = 0u; c < 8u; ++c) {
+                            if (kl8 + c < rem) {
+                                float v = (pc.is_f16 != 0u) ? float(ConstBufF16(rva).v[kv0 + kl8 + c])
+                                                            : ConstBufF32(rva).v[kv0 + kl8 + c];
                                 if (v > -1.0e30) ok = true;
+                                if (v != 0.0) any_nz = true;
                             }
                         }
                     }
                     if (ok) {
                         my_min = min(my_min, kv0);
-                        my_max = max(my_max, min(kv0 + 32u, pc.n_kv));
-                        my_bits |= (1u << ((kv0 - chunk0) >> 6u));
+                        my_max = max(my_max, min(kv0 + 64u, pc.n_kv));
+                        my_bits |= tbit;
+                    }
+                    if (any_nz) {
+                        my_nz |= tbit;
                     }
                 }
             }
         }
-        uint b_or = subgroupOr(my_bits);
+        uint b_or  = subgroupOr(my_bits);
+        uint nz_or = subgroupOr(my_nz);
         if ((tid & 31u) == 0u) {
             s_bits[sg] = b_or;
+            s_nz[sg]   = nz_or;
         }
         barrier();
         if (tid == 0u) {
-            uint u = s_bits[0] | s_bits[1] | s_bits[2] | s_bits[3];
-            total_valid_t64 += uint(bitCount(u));
+            uint u_valid = s_bits[0] | s_bits[1] | s_bits[2] | s_bits[3];
+            uint u_nz    = s_nz[0]   | s_nz[1]   | s_nz[2]   | s_nz[3];
+            total_valid_t64 += uint(bitCount(u_valid));
+            uint full_tiles = (chunk_end - chunk0) >> 6u;
+            uint full_mask  = (full_tiles >= 32u) ? 0xFFFFFFFFu : ((1u << full_tiles) - 1u);
+            uint u_zero     = (~u_nz) & full_mask;
+            if (u_zero != 0u) {
+                uint zf = chunk0 + uint(findLSB(u_zero)) * 64u;
+                uint zl = chunk0 + (uint(findMSB(u_zero)) + 1u) * 64u;
+                z_min = min(z_min, zf);
+                z_max = max(z_max, zl);
+                total_zero_t64 += uint(bitCount(u_zero));
+            }
         }
         if (chunk_end < pc.n_kv) {
             barrier();
@@ -2974,8 +3168,10 @@ void main() {
     barrier();
 
     if (tid == 0u) {
-        uint gmin = min(min(s_min[0], s_min[1]), min(s_min[2], s_min[3]));
-        uint gmax = max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3]));
+        uint gmin  = min(min(s_min[0], s_min[1]), min(s_min[2], s_min[3]));
+        uint gmax  = max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3]));
+        uint z_beg = 0u;
+        uint z_end = 0u;
         if (gmin >= gmax) {
             gmin = pc.n_kv;
             gmax = 0u;
@@ -2984,15 +3180,19 @@ void main() {
             if (total_valid_t64 == span_tiles) {
                 gmax |= 0x80000000u; // contiguous active 64-KV span (zero -INF hole tiles!)
             }
+            if (pc.disable_zero_mask == 0u && z_min < z_max && total_zero_t64 == ((z_max - z_min) >> 6u)) {
+                z_beg = z_min;
+                z_end = z_max;
+            }
         }
-        BufUvec2W(pc.bounds_va).v[q_tile] = uvec2(gmin, gmax);
+        BufUvec4W(pc.bounds_va).v[q_tile] = uvec4(gmin, gmax, z_beg, z_end);
     }
 }
 )GLSL";
 
 struct fa_mask_bounds_push {
     uint64_t mask_va, bounds_va;
-    uint32_t n_kv, n_tokens, mask_nb1, is_f16, q_br, _pad0;
+    uint32_t n_kv, n_tokens, mask_nb1, is_f16, q_br, disable_zero_mask;
 };
 static_assert(sizeof(fa_mask_bounds_push) <= AGX_MAX_PUSH_BYTES, "fa_mask_bounds_push > 256B");
 
@@ -3125,6 +3325,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Co
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ConstBufU16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ConstBufF16 { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufUvec2 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ConstBufI8 { int8_t v[]; };
 
@@ -3233,7 +3434,7 @@ void main() {
     uint bnd_beg = 0u;
     uint bnd_end = pc.n_kv;
     if (pc.bounds_va != 0ul) {
-        uvec2 bnd = ConstBufUvec2(pc.bounds_va).v[tok >> 4u];
+        uvec4 bnd = ConstBufUvec4(pc.bounds_va).v[tok >> 4u];
         bnd_beg = bnd.x;
         bnd_end = bnd.y & 0x7FFFFFFFu;
         const uint wg_span = ((pc.flags & 4u) != 0u) ? 512u : 128u;
@@ -3619,14 +3820,14 @@ static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
         st->k_add_id               = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_add_id",               k_glsl_add_id,               opts);
         st->k_ctrl_mix             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_mix",             k_glsl_ctrl_mix,             opts);
         st->k_ctrl_norm_cat        = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_cat",        k_glsl_ctrl_norm_cat,        opts);
-        st->k_mix_attn             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_mix_attn",             k_glsl_mix_attn,             opts);
+        st->k_mix_attn             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_mix_attn_w12",          k_glsl_mix_attn,             opts);
         st->k_moe_wsum             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_moe_wsum",             k_glsl_moe_wsum,             opts);
         st->k_prep_norm_fwht_store = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_prep_norm_fwht_store", k_glsl_prep_norm_fwht_store, opts);
-        st->k_full_shortconv       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_full_shortconv",       k_glsl_full_shortconv,       opts);
-        st->k_sconv_prep_store     = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_sconv_prep_store",     k_glsl_sconv_prep_store,     opts);
+        st->k_full_shortconv       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_full_shortconv_w12",   k_glsl_full_shortconv,       opts);
+        st->k_sconv_prep_store     = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_sconv_prep_store_w12", k_glsl_sconv_prep_store,     opts);
         st->k_router_topk_norm     = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_router_topk_norm",     k_glsl_router_topk_norm,     opts);
-        st->k_rel_bias_gather      = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_rel_bias_gather_w9",   k_glsl_rel_bias_gather,      opts);
-        st->k_fa_mask_bounds       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_fa_mask_bounds_w10",   k_glsl_fa_mask_bounds,       opts);
+        st->k_rel_bias_gather      = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_rel_bias_gather_w12",  k_glsl_rel_bias_gather,      opts);
+        st->k_fa_mask_bounds       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_fa_mask_bounds_w12",   k_glsl_fa_mask_bounds,       opts);
         st->initialized            = (st->k_bin_op && st->k_unary_op && st->k_cpy_cast && st->k_row_reduce &&
                                       st->k_softmax && st->k_get_rows && st->k_set_rows && st->k_concat_pad &&
                                       st->k_ssm_conv && st->k_rope && st->k_topk_argsort && st->k_glu &&
@@ -4360,6 +4561,14 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                      std::getenv("GGML_AGX_NO_WEAK_WAR")[0] == '1');
     const bool no_batch_set_rows  = (std::getenv("GGML_AGX_NO_BATCH_SET_ROWS") != nullptr &&
                                      std::getenv("GGML_AGX_NO_BATCH_SET_ROWS")[0] == '1');
+    const bool no_inline_rel      = (std::getenv("GGML_AGX_NO_INLINE_REL") != nullptr &&
+                                     std::getenv("GGML_AGX_NO_INLINE_REL")[0] == '1');
+    const bool no_fuse_rs_rb      = (std::getenv("GGML_AGX_NO_FUSE_RS_ROLLBACK") != nullptr &&
+                                     std::getenv("GGML_AGX_NO_FUSE_RS_ROLLBACK")[0] == '1');
+    const bool no_shortconv_vec4  = (std::getenv("GGML_AGX_NO_SHORTCONV_VEC4") != nullptr &&
+                                     std::getenv("GGML_AGX_NO_SHORTCONV_VEC4")[0] == '1');
+    const bool no_fa_zero_mask    = (std::getenv("GGML_AGX_NO_FA_ZERO_MASK") != nullptr &&
+                                     std::getenv("GGML_AGX_NO_FA_ZERO_MASK")[0] == '1');
     const bool print_stats    = (std::getenv("GGML_AGX_STATS") != nullptr &&
                                  std::getenv("GGML_AGX_STATS")[0] == '1');
     uint32_t fusion_mask     = no_fusion ? 0u : 0xFFFFFFFFu;
@@ -4698,6 +4907,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     uint64_t g_prep_store = 0, g_full_sconv = 0, g_router = 0, g_rel_bias = 0, g_cont_abs = 0, g_fused_moe = 0;
     uint64_t g_sprep = 0, g_fa_epi = 0, g_mix_rms = 0, g_rel_bskip = 0;
     uint64_t g_ctrl_ovlp = 0, g_redir = 0, g_ctrl_pipe = 0, g_wfi_bar = 0, g_sr_batch = 0;
+    uint64_t g_inl_rel = 0, g_rs_rb = 0;
     std::vector<uint8_t> alias_scratch_locked(n_exec, 0u);
     std::vector<agx_exec_item> pre_items;
 
@@ -4875,7 +5085,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             }
         }
         const uint32_t n_qt = (n_tok_u + br_u - 1u) / br_u;
-        const size_t need_B = agx_align_up((size_t) n_qt * 8u, 256u);
+        const size_t need_B = agx_align_up((size_t) n_qt * 16u, 256u);
         if (fa_bounds_used_B + need_B > k_fa_bounds_pool_B) return false;
         if (!st->fa_bounds_bo || st->fa_bounds_cap_B < k_fa_bounds_pool_B) {
             if (st->fa_bounds_bo) agx_bo_free(ctx->drm, st->fa_bounds_bo);
@@ -4889,14 +5099,14 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         fa_bounds_slots.push_back({ bm_va, n_kv_u, n_tok_u, m_nb1_u, is_f16, br_u, bva, br });
 
         fa_mask_bounds_push bpc{};
-        bpc.mask_va   = bm_va;
-        bpc.bounds_va = bva;
-        bpc.n_kv      = n_kv_u;
-        bpc.n_tokens  = n_tok_u;
-        bpc.mask_nb1  = m_nb1_u;
-        bpc.is_f16    = is_f16;
-        bpc.q_br      = br_u;
-        bpc._pad0     = 0u;
+        bpc.mask_va           = bm_va;
+        bpc.bounds_va         = bva;
+        bpc.n_kv              = n_kv_u;
+        bpc.n_tokens          = n_tok_u;
+        bpc.mask_nb1          = m_nb1_u;
+        bpc.is_f16            = is_f16;
+        bpc.q_br              = br_u;
+        bpc.disable_zero_mask = no_fa_zero_mask ? 1u : 0u;
 
         agx_exec_item bit{};
         bit.kind          = ITEM_FA_MASK_BOUNDS;
@@ -7188,13 +7398,17 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 cur_3d->ne[0] == n_ch && cur_3d->ne[1] == n_t && cur_3d->ne[2] == n_s && cur_3d->ne[3] == 1 &&
                 ggml_nelements(cur) == n_ch * n_t * n_s &&
                 (past->nb[1] & 3u) == 0 && (past->nb[2] & 3u) == 0) {
-                struct ggml_tensor * cpy_n = nullptr;
-                struct ggml_tensor * ssm_n = nullptr;
+                struct ggml_tensor * cpy_n     = nullptr;
+                struct ggml_tensor * cell_sr_n = nullptr;
+                int64_t              cell_sr_kw = 0;
+                int32_t              rb_aux[3] = { -1, -1, -1 };
+                int                  n_rb_aux  = 0;
+                struct ggml_tensor * ssm_n     = nullptr;
                 const size_t w_end = std::min(n_exec, e + 48u);
                 for (size_t j = e + 1u; j < w_end; ++j) {
                     if (consumed[j]) continue;
                     struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
-                    if (!cpy_n && cand->op == GGML_OP_CPY && cand->type == GGML_TYPE_F32 &&
+                    if (!cpy_n && !cell_sr_n && cand->op == GGML_OP_CPY && cand->type == GGML_TYPE_F32 &&
                         cand->src[0] && cand->src[0]->op == GGML_OP_VIEW && cand->src[0]->view_src == node &&
                         cand->src[0]->view_offs == (size_t) n_t * sizeof(float) &&
                         cand->src[0]->ne[0] == n_hist && cand->src[0]->ne[1] == n_ch &&
@@ -7205,18 +7419,80 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         st->use_map.get(cand->src[0]) == 1u && st->use_map.get(cand) == 0u &&
                         (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
                         cpy_n = cand;
+                    } else if (!no_fuse_rs_rb && !cpy_n && !cell_sr_n &&
+                               cand->op == GGML_OP_SET_ROWS && cand->type == GGML_TYPE_F32 &&
+                               cand->src[0] && cand->src[1] &&
+                               cand->src[0]->op == GGML_OP_VIEW && cand->src[0]->view_src == node &&
+                               cand->ne[0] == n_hist && cand->ne[1] >= 1 &&
+                               cand->ne[2] == n_ch && cand->ne[3] == n_s &&
+                               cand->nb[0] == sizeof(float) && (cand->nb[1] & 3u) == 0 &&
+                               cand->nb[2] == (size_t) n_hist * sizeof(float) && (cand->nb[3] & 3u) == 0 &&
+                               st->use_map.get(cand->src[0]) == 1u && st->use_map.get(cand) == 0u &&
+                               (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                        const struct ggml_tensor * win = cand->src[0];
+                        const struct ggml_tensor * ord = cand->src[1];
+                        const int64_t K  = cand->ne[1];
+                        const int64_t Kw = win->ne[1];
+                        if (Kw >= 1 && Kw <= K && Kw <= n_t &&
+                            win->ne[0] == n_hist && win->ne[2] == n_ch && win->ne[3] == n_s &&
+                            win->nb[0] == sizeof(float) && win->nb[1] == sizeof(float) &&
+                            win->nb[2] == node->nb[1] && win->nb[3] == node->nb[2] &&
+                            win->view_offs == (size_t) (n_t - (Kw - 1)) * sizeof(float) &&
+                            ord->type == GGML_TYPE_I32 && ord->ne[0] == Kw &&
+                            ord->ne[1] == 1 && ord->ne[2] == 1 && ord->ne[3] == 1) {
+                            const struct ggml_tensor * s_cast = (ord->op == GGML_OP_VIEW && ord->view_src) ? ord->view_src : ord;
+                            const size_t ord_offs = (ord->op == GGML_OP_VIEW) ? ord->view_offs : 0u;
+                            if (ord_offs == (size_t) (K - Kw) * sizeof(int32_t) &&
+                                s_cast && s_cast->op == GGML_OP_CPY && s_cast->type == GGML_TYPE_I32 &&
+                                s_cast->ne[0] == K && s_cast->ne[1] == 1 && s_cast->ne[2] == 1 && s_cast->ne[3] == 1 &&
+                                s_cast->src[0] && s_cast->src[0]->op == GGML_OP_SCALE &&
+                                s_cast->src[0]->ne[0] == K && s_cast->src[0]->src[0] &&
+                                s_cast->src[0]->src[0]->op == GGML_OP_ARANGE &&
+                                s_cast->src[0]->src[0]->ne[0] == K) {
+                                const struct ggml_tensor * s_sc = s_cast->src[0];
+                                const struct ggml_tensor * s_ar = s_sc->src[0];
+                                float sc_v = 0.0f, bi_v = 0.0f, ar_start = -1.0f, ar_step = 0.0f;
+                                read_scale_params(s_sc, &sc_v, &bi_v);
+                                std::memcpy(&ar_start, s_ar->op_params, sizeof(float));
+                                std::memcpy(&ar_step, (const char *) s_ar->op_params + 8, sizeof(float));
+                                if (std::fabs(sc_v - (-1.0f)) < 1e-6f &&
+                                    std::fabs(bi_v - (float) (K - 1)) < 1e-5f &&
+                                    std::fabs(ar_start - 0.0f) < 1e-6f &&
+                                    std::fabs(ar_step - 1.0f) < 1e-6f) {
+                                    cell_sr_n  = cand;
+                                    cell_sr_kw = Kw;
+                                    const bool ord_single = (ord == s_cast) || (st->use_map.get(ord) == 1u);
+                                    const int32_t e_ar   = st->exec_idx_map.get(s_ar);
+                                    const int32_t e_sc   = st->exec_idx_map.get(s_sc);
+                                    const int32_t e_cast = st->exec_idx_map.get(s_cast);
+                                    if (ord_single &&
+                                        st->use_map.get(s_cast) == 1u && (s_cast->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                        st->use_map.get(s_sc)   == 1u && (s_sc->flags   & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                        st->use_map.get(s_ar)   == 1u && (s_ar->flags   & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                        e_ar > (int32_t) e && e_sc > (int32_t) e && e_cast > (int32_t) e &&
+                                        !consumed[(size_t) e_ar] && !consumed[(size_t) e_sc] && !consumed[(size_t) e_cast]) {
+                                        rb_aux[0] = e_ar;
+                                        rb_aux[1] = e_sc;
+                                        rb_aux[2] = e_cast;
+                                        n_rb_aux  = 3;
+                                    }
+                                }
+                            }
+                        }
                     } else if (!ssm_n && cand->op == GGML_OP_SSM_CONV && cand->src[0] == node &&
                                cand->src[1] && cand->src[1]->ne[0] == n_conv && cand->src[1]->ne[1] == n_ch) {
                         ssm_n = cand;
                     }
-                    if (cpy_n && ssm_n) break;
+                    if ((cpy_n || cell_sr_n) && ssm_n) break;
                 }
 
                 if (ssm_n) {
+                    struct ggml_tensor * cell_n = cpy_n ? cpy_n : cell_sr_n;
                     int32_t fset[40];
                     int fn = 0;
                     fset[fn++] = (int32_t) e;
-                    if (cpy_n) fset[fn++] = st->exec_idx_map.get(cpy_n);
+                    for (int ak = 0; ak < n_rb_aux; ++ak) fset[fn++] = rb_aux[ak];
+                    if (cell_n) fset[fn++] = st->exec_idx_map.get(cell_n);
                     fset[fn++] = st->exec_idx_map.get(ssm_n);
 
                     const struct ggml_tensor * dyn_t = nullptr;
@@ -7297,7 +7573,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         }
                     }
 
-                    const uint32_t expected_x_uses = 1u + (cpy_n ? 1u : 0u) + (dyn_ok ? (uint32_t) n_conv : 0u);
+                    const uint32_t expected_x_uses = 1u + (cell_n ? 1u : 0u) + (dyn_ok ? (uint32_t) n_conv : 0u);
                     if (st->use_map.get(node) == expected_x_uses) {
                         struct ggml_tensor * add_res = next_single_use_compute(cur_out, false);
                         struct ggml_tensor * sc_res  = add_res ? next_single_use_compute(add_res, false) : nullptr;
@@ -7448,15 +7724,15 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         const bool sp_dst_ok =
                                             agx_tensor_gpu_va(tail_n) != 0ull &&
                                             va_disjoint(past, tail_n) && va_disjoint(w, tail_n) &&
-                                            va_disjoint(dyn_t, tail_n) && va_disjoint(cpy_n, tail_n) &&
+                                            va_disjoint(dyn_t, tail_n) && va_disjoint(cell_n, tail_n) &&
                                             va_disjoint(clip_sc_t, tail_n) && va_disjoint(tau_t, tail_n) &&
                                             va_disjoint(ids_t, tail_n) &&
                                             ((store_mode != 0u || n_t > 1) ? va_disjoint(cur, tail_n) : va_same_or_disjoint(cur, tail_n));
-                                        const bool sp_cell_ok = (!cpy_n) || (
-                                            va_disjoint(cur, cpy_n) && va_disjoint(w, cpy_n) &&
-                                            va_disjoint(dyn_t, cpy_n) && va_disjoint(clip_sc_t, cpy_n) &&
-                                            va_disjoint(tau_t, cpy_n) && va_disjoint(ids_t, cpy_n) &&
-                                            (n_t == 1 || va_disjoint(past, cpy_n)));
+                                        const bool sp_cell_ok = (!cell_n) || (
+                                            va_disjoint(cur, cell_n) && va_disjoint(w, cell_n) &&
+                                            va_disjoint(dyn_t, cell_n) && va_disjoint(clip_sc_t, cell_n) &&
+                                            va_disjoint(tau_t, cell_n) && va_disjoint(ids_t, cell_n) &&
+                                            (n_t == 1 || va_disjoint(past, cell_n)));
 
                                         if (sp_dst_ok && sp_cell_ok) {
                                             agx_va_range sp_ins[7];
@@ -7482,39 +7758,42 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                             int32_t      sp_outs_ex[2];
                                             int n_sp_outs = 0;
                                             sp_outs[n_sp_outs] = tensor_va_range(tail_n); sp_outs_ex[n_sp_outs++] = st->exec_idx_map.get(tail_n);
-                                            if (cpy_n) { sp_outs[n_sp_outs] = tensor_va_range(cpy_n); sp_outs_ex[n_sp_outs++] = st->exec_idx_map.get(cpy_n); }
+                                            if (cell_n) { sp_outs[n_sp_outs] = tensor_va_range(cell_n); sp_outs_ex[n_sp_outs++] = st->exec_idx_map.get(cell_n); }
 
                                             const int32_t sp_anc = find_safe_anchor(p_fset, p_fn, sp_ins, sp_prods, n_sp_ins,
                                                                                     sp_extra, n_sp_extra, sp_outs, sp_outs_ex, n_sp_outs,
                                                                                     false, st->exec_idx_map.get(sc_res));
                                             if (sp_anc >= 0) {
                                                 sconv_prep_store_push spc{};
-                                                spc.past_va    = agx_tensor_gpu_va(past);
-                                                spc.cur_va     = agx_tensor_gpu_va(cur);
-                                                spc.w_va       = agx_tensor_gpu_va(w);
-                                                spc.dyn_va     = dyn_t     ? agx_tensor_gpu_va(dyn_t)     : 0ull;
-                                                spc.cell_va    = cpy_n     ? agx_tensor_gpu_va(cpy_n)     : 0ull;
-                                                spc.scale_va   = clip_sc_t ? agx_tensor_gpu_va(clip_sc_t) : 0ull;
-                                                spc.tau_va     = tau_t     ? agx_tensor_gpu_va(tau_t)     : 0ull;
-                                                spc.ids_va     = ids_t     ? agx_tensor_gpu_va(ids_t)     : 0ull;
-                                                spc.dst_va     = agx_tensor_gpu_va(tail_n);
-                                                spc.past_nb1   = (uint32_t) (past->nb[1] / 4u);
-                                                spc.past_nb2   = (uint32_t) (past->nb[2] / 4u);
-                                                spc.w_nb1      = (uint32_t) (w->nb[1] / 4u);
-                                                spc.cell_nb1   = cpy_n ? (uint32_t) (cpy_n->nb[1] / 4u) : 0u;
-                                                spc.n_conv     = (uint32_t) n_conv;
-                                                spc.head_dim   = (uint32_t) Dp;
-                                                spc.n_head     = (uint32_t) Hp;
-                                                spc.n_t        = (uint32_t) n_t;
-                                                spc.n_s        = (uint32_t) n_s;
-                                                spc.dyn_heads  = (uint32_t) (dyn_ok ? n_heads : Hp);
-                                                spc.flags      = (is_l2_clip ? 1u : 2u) | fwht_flag;
-                                                spc.store_mode = store_mode;
-                                                spc.ids_is_i64 = (ids_t && ids_t->type == GGML_TYPE_I64) ? 1u : 0u;
-                                                spc.i_nb0      = ids_t ? (uint32_t) ids_t->nb[0] : 0u;
-                                                spc.d_nb1      = sr_n  ? (uint32_t) sr_n->nb[1]  : 0u;
+                                                spc.past_va       = agx_tensor_gpu_va(past);
+                                                spc.cur_va        = agx_tensor_gpu_va(cur);
+                                                spc.w_va          = agx_tensor_gpu_va(w);
+                                                spc.dyn_va        = dyn_t     ? agx_tensor_gpu_va(dyn_t)     : 0ull;
+                                                spc.cell_va       = cell_n    ? agx_tensor_gpu_va(cell_n)    : 0ull;
+                                                spc.scale_va      = clip_sc_t ? agx_tensor_gpu_va(clip_sc_t) : 0ull;
+                                                spc.tau_va        = tau_t     ? agx_tensor_gpu_va(tau_t)     : 0ull;
+                                                spc.ids_va        = ids_t     ? agx_tensor_gpu_va(ids_t)     : 0ull;
+                                                spc.dst_va        = agx_tensor_gpu_va(tail_n);
+                                                spc.past_nb1      = (uint32_t) (past->nb[1] / 4u);
+                                                spc.past_nb2      = (uint32_t) (past->nb[2] / 4u);
+                                                spc.w_nb1         = (uint32_t) (w->nb[1] / 4u);
+                                                spc.cell_nb1      = cpy_n ? (uint32_t) (cpy_n->nb[1] / 4u)
+                                                                          : (cell_sr_n ? (uint32_t) (cell_sr_n->nb[3] / 4u) : 0u);
+                                                spc.n_conv        = (uint32_t) n_conv;
+                                                spc.head_dim      = (uint32_t) Dp;
+                                                spc.n_head        = (uint32_t) Hp;
+                                                spc.n_t           = (uint32_t) n_t;
+                                                spc.n_s           = (uint32_t) n_s;
+                                                spc.dyn_heads     = (uint32_t) (dyn_ok ? n_heads : Hp);
+                                                spc.flags         = (is_l2_clip ? 1u : 2u) | fwht_flag;
+                                                spc.store_mode    = store_mode;
+                                                spc.ids_is_i64    = (ids_t && ids_t->type == GGML_TYPE_I64) ? 1u : 0u;
+                                                spc.i_nb0         = ids_t ? (uint32_t) ids_t->nb[0] : 0u;
+                                                spc.d_nb1         = sr_n  ? (uint32_t) sr_n->nb[1]  : 0u;
                                                 read_scale_params(sc_res, &spc.res_scale, &spc.res_bias);
-                                                spc.param      = norm_param;
+                                                spc.param         = norm_param;
+                                                spc.cell_n_slots  = cpy_n ? 1u : (cell_sr_n ? (uint32_t) cell_sr_kw : 0u);
+                                                spc.cell_slot_nb1 = cell_sr_n ? (uint32_t) (cell_sr_n->nb[1] / 4u) : 0u;
 
                                                 agx_exec_item it{};
                                                 it.kind          = ITEM_SCONV_PREP_STORE;
@@ -7531,6 +7810,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                                 g_full_sconv++;
                                                 g_prep_store++;
                                                 g_sprep++;
+                                                if (cell_sr_n)  { g_rs_rb++; }
                                                 if (is_l2_clip) { st->stats.fused_l2_clip_hits++; g_l2_clip++; }
                                                 if (fwht_flag)  { st->stats.fused_fwht_hits++; }
                                                 continue;
@@ -7561,11 +7841,11 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 !va_disjoint(past, final_dst) || !va_disjoint(dyn_t, final_dst) ||
                                 (n_t > 1 ? !va_disjoint(cur, final_dst) : !va_same_or_disjoint(cur, final_dst)) ||
                                 !va_same_or_disjoint(post_add_t, final_dst);
-                            const bool dst_va_ok = va_disjoint(w, final_dst) && va_disjoint(cpy_n, final_dst);
-                            const bool cell_va_ok = (!cpy_n) || (
-                                va_disjoint(cur, cpy_n) && va_disjoint(w, cpy_n) &&
-                                va_disjoint(dyn_t, cpy_n) && va_disjoint(post_add_t, cpy_n) &&
-                                (n_t == 1 || va_disjoint(past, cpy_n)));
+                            const bool dst_va_ok = va_disjoint(w, final_dst) && va_disjoint(cell_n, final_dst);
+                            const bool cell_va_ok = (!cell_n) || (
+                                va_disjoint(cur, cell_n) && va_disjoint(w, cell_n) &&
+                                va_disjoint(dyn_t, cell_n) && va_disjoint(post_add_t, cell_n) &&
+                                (n_t == 1 || va_disjoint(past, cell_n)));
 
                             if (dst_va_ok && cell_va_ok) {
                                 agx_va_range all_ins[5];
@@ -7587,7 +7867,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 int32_t      outs_ex[2];
                                 int n_outs = 0;
                                 outs[n_outs] = tensor_va_range(final_dst); outs_ex[n_outs++] = st->exec_idx_map.get(final_dst);
-                                if (cpy_n) { outs[n_outs] = tensor_va_range(cpy_n); outs_ex[n_outs++] = st->exec_idx_map.get(cpy_n); }
+                                if (cell_n) { outs[n_outs] = tensor_va_range(cell_n); outs_ex[n_outs++] = st->exec_idx_map.get(cell_n); }
 
                                 const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
                                                                      extra_ins, n_extra, outs, outs_ex, n_outs);
@@ -7650,29 +7930,38 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
                                     if (!use_sconv_alias || !alias_scratch_locked[(size_t) anc]) {
                                         full_shortconv_push pc{};
-                                        pc.past_va     = agx_tensor_gpu_va(past);
-                                        pc.cur_va      = (cur_redir_r.beg != 0ull) ? cur_redir_r.beg : agx_tensor_gpu_va(cur);
-                                        pc.w_va        = agx_tensor_gpu_va(w);
-                                        pc.dyn_va      = dyn_t      ? agx_tensor_gpu_va(dyn_t)      : 0ull;
-                                        pc.cell_va     = cpy_n      ? agx_tensor_gpu_va(cpy_n)      : 0ull;
-                                        pc.post_add_va = post_add_t ? agx_tensor_gpu_va(post_add_t) : 0ull;
-                                        pc.dst_va      = agx_tensor_gpu_va(final_dst);
-                                        pc.past_nb1    = (uint32_t) (past->nb[1] / 4u);
-                                        pc.past_nb2    = (uint32_t) (past->nb[2] / 4u);
-                                        pc.w_nb1       = (uint32_t) (w->nb[1] / 4u);
-                                        pc.cell_nb1    = cpy_n ? (uint32_t) (cpy_n->nb[1] / 4u) : 0u;
-                                        pc.n_conv      = (uint32_t) n_conv;
-                                        pc.n_ch        = (uint32_t) n_ch;
-                                        pc.n_t         = (uint32_t) n_t;
-                                        pc.n_s         = (uint32_t) n_s;
-                                        pc.n_heads     = (uint32_t) (dyn_ok ? n_heads : 1);
-                                        pc.head_dim    = (uint32_t) (dyn_ok ? (n_ch / n_heads) : n_ch);
+                                        pc.past_va       = agx_tensor_gpu_va(past);
+                                        pc.cur_va        = (cur_redir_r.beg != 0ull) ? cur_redir_r.beg : agx_tensor_gpu_va(cur);
+                                        pc.w_va          = agx_tensor_gpu_va(w);
+                                        pc.dyn_va        = dyn_t      ? agx_tensor_gpu_va(dyn_t)      : 0ull;
+                                        pc.cell_va       = cell_n     ? agx_tensor_gpu_va(cell_n)     : 0ull;
+                                        pc.post_add_va   = post_add_t ? agx_tensor_gpu_va(post_add_t) : 0ull;
+                                        pc.dst_va        = agx_tensor_gpu_va(final_dst);
+                                        pc.past_nb1      = (uint32_t) (past->nb[1] / 4u);
+                                        pc.past_nb2      = (uint32_t) (past->nb[2] / 4u);
+                                        pc.w_nb1         = (uint32_t) (w->nb[1] / 4u);
+                                        pc.cell_nb1      = cpy_n ? (uint32_t) (cpy_n->nb[1] / 4u)
+                                                                 : (cell_sr_n ? (uint32_t) (cell_sr_n->nb[3] / 4u) : 0u);
+                                        pc.n_conv        = (uint32_t) n_conv;
+                                        pc.n_ch          = (uint32_t) n_ch;
+                                        pc.n_t           = (uint32_t) n_t;
+                                        pc.n_s           = (uint32_t) n_s;
+                                        pc.n_heads       = (uint32_t) (dyn_ok ? n_heads : 1);
+                                        pc.head_dim      = (uint32_t) (dyn_ok ? (n_ch / n_heads) : n_ch);
                                         read_scale_params(sc_res, &pc.res_scale, &pc.res_bias);
+                                        pc.cell_n_slots  = cpy_n ? 1u : (cell_sr_n ? (uint32_t) cell_sr_kw : 0u);
+                                        pc.cell_slot_nb1 = cell_sr_n ? (uint32_t) (cell_sr_n->nb[1] / 4u) : 0u;
+                                        const bool use_vec4_tile = !no_shortconv_vec4 && !dyn_ok &&
+                                            n_conv == 4 && (n_ch & 3) == 0 && n_t >= 32 &&
+                                            (((pc.cur_va | (use_sconv_alias ? 0ull : pc.dst_va) | pc.post_add_va) & 15ull) == 0ull);
+                                        pc.tile_t        = use_vec4_tile ? 8u : 0u;
+                                        pc._pad0         = 0u;
 
                                         agx_exec_item it{};
                                         it.kind          = ITEM_FULL_SHORTCONV;
-                                        it.gx            = (pc.n_ch + 255u) / 256u;
-                                        it.gy            = pc.n_t;
+                                        it.gx            = use_vec4_tile ? (((pc.n_ch >> 2u) + 255u) / 256u)
+                                                                         : ((pc.n_ch + 255u) / 256u);
+                                        it.gy            = use_vec4_tile ? ((pc.n_t + 7u) / 8u) : pc.n_t;
                                         it.gz            = pc.n_s;
                                         it.nodes_covered = (uint32_t) fn;
                                         if (use_sconv_alias) {
@@ -7688,6 +7977,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         commit_single_item(anc, fset, fn, it);
                                         st->stats.fused_full_sconv_hits++;
                                         g_full_sconv++;
+                                        if (cell_sr_n) g_rs_rb++;
                                         continue;
                                     }
                                 }
@@ -8272,12 +8562,65 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 }
             }
 
-            // Try with epilogue first; if blocked, still emit bounds-only ITEM_FLASH_ATTN so bounds_va is guaranteed active!
+            // Wave 12: Absorb preceding single-use `rel_table = MUL_MAT(rel_bias_v, rc2)` directly into
+            // PASS_MODE=3 Br=32 via tile-local 2-pass 8x8 MMA (`AGX_ATTN_FLAG_INLINE_REL_BIAS`),
+            // eliminating 22.5-29.0 GB F32 rel_table DRAM traffic + 48 slow BF16 GEMMs + 48 barriers!
+            const struct ggml_tensor * inl_rb_w   = nullptr;
+            const struct ggml_tensor * inl_rc_x   = nullptr;
+            int32_t                    e_abs_tb2  = -1;
+            uint32_t                   inl_wtype  = 0u;
+            bool                       inl_ok_epi = false;
+            bool                       inl_ok_raw = false;
+            if (!no_inline_rel && !no_fusion && rel_table && rel_pos && B == 1 &&
+                agx_kv_hybrid_will_use_prefill_br32(node)) {
+                float fa_max_bias = 0.0f, fa_softcap = 0.0f;
+                std::memcpy(&fa_max_bias, (const float *) node->op_params + 1, sizeof(float));
+                std::memcpy(&fa_softcap,  (const float *) node->op_params + 2, sizeof(float));
+                const struct ggml_tensor * tb2 = strip_reshape(rel_table);
+                if (fa_max_bias == 0.0f && fa_softcap == 0.0f && tb2 && tb2->op == GGML_OP_MUL_MAT &&
+                    chain_uses_exact(rel_table, tb2, 1u) && tb2->src[0] && tb2->src[1]) {
+                    const struct ggml_tensor * rb_w = tb2->src[0];
+                    const struct ggml_tensor * rc_x = tb2->src[1];
+                    const uint32_t wt = (rb_w->type == GGML_TYPE_BF16) ? 2u : 99u;
+                    const uint64_t rb_va = agx_tensor_gpu_va(rb_w);
+                    const uint64_t rc_va = agx_tensor_gpu_va(rc_x);
+                    if (wt == 2u && rb_va != 0ull && rc_va != 0ull &&
+                        (rb_va & 3ull) == 0ull && (rb_w->nb[1] & 3u) == 0u && (rc_va & 3ull) == 0ull &&
+                        rb_w->nb[0] == ggml_type_size(rb_w->type) &&
+                        rb_w->ne[0] >= 4 && rb_w->ne[0] <= 32 && (rb_w->ne[0] & 3) == 0 &&
+                        rb_w->ne[1] == rel_table->ne[0] && rb_w->ne[2] == 1 && rb_w->ne[3] == 1 &&
+                        rc_x->type == GGML_TYPE_F32 && ggml_is_contiguous(rc_x) &&
+                        rc_x->ne[0] == rb_w->ne[0] &&
+                        ggml_nelements(rc_x) == rb_w->ne[0] * Hq * N) {
+                        const int32_t e_tb2 = st->exec_idx_map.get(tb2);
+                        const agx_va_range inl_ins[2] = { tensor_va_range(rb_w), tensor_va_range(rc_x) };
+                        const bool ok_raw = can_absorb_prev(e_tb2, e, inl_ins, 2);
+                        const bool ok_epi = ok_raw || (e_abs_sig >= 0 && can_absorb_prev(e_tb2, e, inl_ins, 2, e_abs_sig));
+                        if (ok_raw || ok_epi) {
+                            inl_rb_w   = rb_w;
+                            inl_rc_x   = rc_x;
+                            e_abs_tb2  = e_tb2;
+                            inl_wtype  = wt;
+                            inl_ok_raw = ok_raw;
+                            inl_ok_epi = ok_epi;
+                        }
+                    }
+                }
+            }
+
+            // Try with epilogue + inline rel first; fall back gracefully so inline rel never blocks faepi or kv_bounds!
             bool fa_committed = false;
-            for (int fpass = (only_epi != 0u ? 0 : 1); fpass < 2 && !fa_committed; ++fpass) {
-                const bool with_epi = (fpass == 0);
-                const uint32_t cur_flags = (with_epi ? only_epi : 0u) | (bounds_va != 0ull ? AGX_ATTN_FLAG_KV_BOUNDS : 0u);
-                if (cur_flags == 0u) break;
+            const bool try_epi_passes[4] = { true,  true,  false, false };
+            const bool try_inl_passes[4] = { true,  false, true,  false };
+            for (int fpass = (only_epi != 0u ? 0 : 2); fpass < 4 && !fa_committed; ++fpass) {
+                const bool with_epi = try_epi_passes[fpass];
+                const bool with_inl = try_inl_passes[fpass];
+                if (with_epi && only_epi == 0u) continue;
+                if (with_inl && !(with_epi ? inl_ok_epi : inl_ok_raw)) continue;
+                const uint32_t cur_flags = (with_epi ? only_epi : 0u)
+                                         | (bounds_va != 0ull ? AGX_ATTN_FLAG_KV_BOUNDS : 0u)
+                                         | (with_inl ? AGX_ATTN_FLAG_INLINE_REL_BIAS : 0u);
+                if (cur_flags == 0u) continue;
 
                 struct ggml_tensor * tail_n = with_epi ? epi_tail : node;
                 const struct ggml_tensor * cur_qg = with_epi ? q_gate_t : nullptr;
@@ -8287,7 +8630,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     agx_tensor_gpu_va(tail_n) != 0ull &&
                     va_disjoint(tail_n, q) && va_disjoint(tail_n, k) && va_disjoint(tail_n, v) &&
                     va_disjoint(tail_n, mask) && va_disjoint(tail_n, sinks) &&
-                    va_disjoint(tail_n, rel_table) && va_disjoint(tail_n, rel_pos);
+                    (with_inl ? (va_disjoint(tail_n, inl_rb_w) && va_disjoint(tail_n, inl_rc_x))
+                              : va_disjoint(tail_n, rel_table)) &&
+                    va_disjoint(tail_n, rel_pos);
                 const bool fa_va_ok = fa_base_va_ok && va_same_or_disjoint(tail_n, cur_qg);
 
                 if (fa_va_ok) {
@@ -8299,7 +8644,12 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     fa_ins[n_fa_ins] = tensor_va_range(v); fa_prods[n_fa_ins++] = tensor_prod_idx(v);
                     if (mask)      { fa_ins[n_fa_ins] = tensor_va_range(mask);      fa_prods[n_fa_ins++] = tensor_prod_idx(mask); }
                     if (sinks)     { fa_ins[n_fa_ins] = tensor_va_range(sinks);     fa_prods[n_fa_ins++] = tensor_prod_idx(sinks); }
-                    if (rel_table) { fa_ins[n_fa_ins] = tensor_va_range(rel_table); fa_prods[n_fa_ins++] = tensor_prod_idx(rel_table); }
+                    if (with_inl) {
+                        fa_ins[n_fa_ins] = tensor_va_range(inl_rb_w); fa_prods[n_fa_ins++] = tensor_prod_idx(inl_rb_w);
+                        fa_ins[n_fa_ins] = tensor_va_range(inl_rc_x); fa_prods[n_fa_ins++] = tensor_prod_idx(inl_rc_x);
+                    } else if (rel_table) {
+                        fa_ins[n_fa_ins] = tensor_va_range(rel_table); fa_prods[n_fa_ins++] = tensor_prod_idx(rel_table);
+                    }
                     if (rel_pos)   { fa_ins[n_fa_ins] = tensor_va_range(rel_pos);   fa_prods[n_fa_ins++] = tensor_prod_idx(rel_pos); }
                     if (cur_qg)    { fa_ins[n_fa_ins] = tensor_va_range(cur_qg);    fa_prods[n_fa_ins++] = tensor_prod_idx(cur_qg); }
 
@@ -8316,6 +8666,10 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             anchors[(size_t) e_abs_sig].cnt = 0u;
                             consumed[(size_t) e_abs_sig]    = 1u;
                         }
+                        if (with_inl && e_abs_tb2 >= 0) {
+                            anchors[(size_t) e_abs_tb2].cnt = 0u;
+                            consumed[(size_t) e_abs_tb2]    = 1u;
+                        }
                         const size_t elem_B    = sizeof(float);
                         const size_t slice_B   = (size_t) (D * Hq * N) * elem_B;
                         const size_t qg_elem_B = cur_qg ? ggml_type_size(cur_qg->type) : 4u;
@@ -8324,7 +8678,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         agx_exec_item it{};
                         it.kind              = ITEM_FLASH_ATTN;
                         it.node              = node;
-                        it.nodes_covered     = (uint32_t) fn + ((with_epi && e_abs_sig >= 0) ? 1u : 0u);
+                        it.nodes_covered     = (uint32_t) fn + ((with_epi && e_abs_sig >= 0) ? 1u : 0u) + (with_inl ? 1u : 0u);
                         it.uses_attn_scratch = agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
                         it.fa_epi.extra_flags  = cur_flags;
                         it.fa_epi.out_va       = agx_tensor_gpu_va(tail_n);
@@ -8332,6 +8686,13 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         it.fa_epi.q_gate_va    = cur_qg ? agx_tensor_gpu_va(cur_qg) : 0ull;
                         it.fa_epi.q_gate_nb3   = (uint64_t) qg_slice;
                         it.fa_epi.kv_bounds_va = bounds_va;
+                        if (with_inl) {
+                            it.fa_epi.inline_rel_bias_va = agx_tensor_gpu_va(inl_rb_w);
+                            it.fa_epi.inline_rcur_va     = agx_tensor_gpu_va(inl_rc_x);
+                            it.fa_epi.inline_n_rel       = (uint32_t) inl_rb_w->ne[0];
+                            it.fa_epi.inline_bias_wtype  = inl_wtype;
+                            it.fa_epi.inline_bias_nb1    = (uint32_t) inl_rb_w->nb[1];
+                        }
                         for (int r = 0; r < n_fa_ins; ++r) it.add_read(fa_ins[r]);
                         if (bounds_va != 0ull) it.add_read(bounds_r);
                         it.add_write(fa_out_r);
@@ -8341,12 +8702,13 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             if (did_fwht)  st->stats.fused_fwht_hits++;
                             if (did_qgate) { st->stats.fused_sig_mul_hits++; g_sig_mul++; }
                         }
+                        if (with_inl) g_inl_rel++;
                         fa_committed = true;
                     }
                 }
 
                 // Wave 9 Dual-VA Redirect Rescue (`faepi: 12 -> 48/48`):
-                // Rescues missed faepi when (a) `tail_n` (`um`) reused `Qcur`/`kq_b`/`rel_table` freed VA
+                // Rescues missed faepi when (a) `tail_n` (`um`) reused `Qcur`/`kq_b`/`rel_table`/`Rcur` freed VA
                 // (`!fa_base_va_ok`, 36/48 visits!) via `out_redir_r` + `wo` `ITEM_GEMM_REDIRECT(va1=out_redir_r.beg)`,
                 // and/or (b) `wqkv_gate` (`eqg > e`) reused freed VA via `qg_redir_r`!
                 if (!fa_committed && with_epi && !no_redirect && st->redirect_tmp_bo &&
@@ -8381,15 +8743,20 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         for (int k = 0; k < fn; ++k) r_fset[r_fn++] = epi_fset[k];
                         if (need_qg_redir) r_fset[r_fn++] = eqg_cand;
 
-                        agx_va_range r_ins[11];
-                        int32_t      r_prods[11];
+                        agx_va_range r_ins[12];
+                        int32_t      r_prods[12];
                         int n_r_ins = 0;
                         r_ins[n_r_ins] = tensor_va_range(q);               r_prods[n_r_ins++] = tensor_prod_idx(q);
                         r_ins[n_r_ins] = tensor_va_range(k);               r_prods[n_r_ins++] = tensor_prod_idx(k);
                         r_ins[n_r_ins] = tensor_va_range(v);               r_prods[n_r_ins++] = tensor_prod_idx(v);
                         if (mask)      { r_ins[n_r_ins] = tensor_va_range(mask);      r_prods[n_r_ins++] = tensor_prod_idx(mask); }
                         if (sinks)     { r_ins[n_r_ins] = tensor_va_range(sinks);     r_prods[n_r_ins++] = tensor_prod_idx(sinks); }
-                        if (rel_table) { r_ins[n_r_ins] = tensor_va_range(rel_table); r_prods[n_r_ins++] = tensor_prod_idx(rel_table); }
+                        if (with_inl) {
+                            r_ins[n_r_ins] = tensor_va_range(inl_rb_w); r_prods[n_r_ins++] = tensor_prod_idx(inl_rb_w);
+                            r_ins[n_r_ins] = tensor_va_range(inl_rc_x); r_prods[n_r_ins++] = tensor_prod_idx(inl_rc_x);
+                        } else if (rel_table) {
+                            r_ins[n_r_ins] = tensor_va_range(rel_table); r_prods[n_r_ins++] = tensor_prod_idx(rel_table);
+                        }
                         if (rel_pos)   { r_ins[n_r_ins] = tensor_va_range(rel_pos);   r_prods[n_r_ins++] = tensor_prod_idx(rel_pos); }
 
                         agx_va_range r_extra[2];
@@ -8436,6 +8803,10 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             anchors[(size_t) e_abs_sig].cnt = 0u;
                             consumed[(size_t) e_abs_sig]    = 1u;
                         }
+                        if (with_inl && e_abs_tb2 >= 0) {
+                            anchors[(size_t) e_abs_tb2].cnt = 0u;
+                            consumed[(size_t) e_abs_tb2]    = 1u;
+                        }
                         const size_t slice_B   = (size_t) (D * Hq * N) * sizeof(float);
                         const size_t qg_elem_B = cur_qg ? ggml_type_size(cur_qg->type) : 4u;
                         const size_t qg_slice  = (size_t) (D * Hq * N) * qg_elem_B;
@@ -8458,7 +8829,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         agx_exec_item it{};
                         it.kind              = ITEM_FLASH_ATTN;
                         it.node              = node;
-                        it.nodes_covered     = (uint32_t) fn + ((!need_qg_redir && e_abs_sig >= 0) ? 1u : 0u);
+                        it.nodes_covered     = (uint32_t) fn + ((!need_qg_redir && e_abs_sig >= 0) ? 1u : 0u) + (with_inl ? 1u : 0u);
                         it.uses_attn_scratch = agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
                         it.fa_epi.extra_flags  = cur_flags;
                         it.fa_epi.out_va       = use_out_redir ? out_redir_r.beg : agx_tensor_gpu_va(tail_n);
@@ -8466,12 +8837,24 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         it.fa_epi.q_gate_va    = need_qg_redir ? qg_redir_r.beg : (cur_qg ? agx_tensor_gpu_va(cur_qg) : 0ull);
                         it.fa_epi.q_gate_nb3   = (uint64_t) qg_slice;
                         it.fa_epi.kv_bounds_va = bounds_va;
+                        if (with_inl) {
+                            it.fa_epi.inline_rel_bias_va = agx_tensor_gpu_va(inl_rb_w);
+                            it.fa_epi.inline_rcur_va     = agx_tensor_gpu_va(inl_rc_x);
+                            it.fa_epi.inline_n_rel       = (uint32_t) inl_rb_w->ne[0];
+                            it.fa_epi.inline_bias_wtype  = inl_wtype;
+                            it.fa_epi.inline_bias_nb1    = (uint32_t) inl_rb_w->nb[1];
+                        }
                         it.add_read(tensor_va_range(q));
                         it.add_read(tensor_va_range(k));
                         it.add_read(tensor_va_range(v));
                         if (mask)      it.add_read(tensor_va_range(mask));
                         if (sinks)     it.add_read(tensor_va_range(sinks));
-                        if (rel_table) it.add_read(tensor_va_range(rel_table));
+                        if (with_inl) {
+                            it.add_read(tensor_va_range(inl_rb_w));
+                            it.add_read(tensor_va_range(inl_rc_x));
+                        } else if (rel_table) {
+                            it.add_read(tensor_va_range(rel_table));
+                        }
                         if (rel_pos)   it.add_read(tensor_va_range(rel_pos));
                         if (need_qg_redir)  it.add_read(qg_redir_r);
                         else if (cur_qg)    it.add_read(tensor_va_range(cur_qg));
@@ -8501,6 +8884,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         }
                         if (need_qg_redir) g_redir++;
                         g_fa_epi++;
+                        if (with_inl) g_inl_rel++;
                         if (did_fwht)  st->stats.fused_fwht_hits++;
                         if (did_qgate) { st->stats.fused_sig_mul_hits++; g_sig_mul++; }
                         fa_committed = true;
@@ -9629,7 +10013,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         const uint64_t d_sub   = cdm_after.submits             - cdm_before.submits;
         std::fprintf(stderr,
                      "[ggml-agx STATS] nodes=%d exec=%zu items=%zu waves=%u wave_sched=%d dispatches=%llu submits=%llu usc_bar=%llu wfi_bar=%llu elided=%llu "
-                     "cpu_enc=%.2fms gpu=%.2fms fusions(prep=%llu sconv=%llu rel=%llu rtr=%llu cont=%llu rms=%llu situ=%llu ctrl=%llu mix=%llu moe=%llu wsum=%llu ssm=%llu mnorm=%llu clip=%llu sc=%llu addsc=%llu sigm=%llu sprep=%llu faepi=%llu mrms=%llu relb=%llu covlp=%llu redir=%llu cpipe=%llu srb=%llu)\n",
+                     "cpu_enc=%.2fms gpu=%.2fms fusions(prep=%llu sconv=%llu rel=%llu rtr=%llu cont=%llu rms=%llu situ=%llu ctrl=%llu mix=%llu moe=%llu wsum=%llu ssm=%llu mnorm=%llu clip=%llu sc=%llu addsc=%llu sigm=%llu sprep=%llu faepi=%llu mrms=%llu relb=%llu covlp=%llu redir=%llu cpipe=%llu srb=%llu inlrel=%llu rsrb=%llu)\n",
                      cgraph->n_nodes, n_exec, n_items, num_waves, no_wave_sched ? 0 : 1,
                      (unsigned long long) d_disp, (unsigned long long) d_sub,
                      (unsigned long long) d_usc, (unsigned long long) g_wfi_bar, (unsigned long long) d_elide,
@@ -9647,7 +10031,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                      (unsigned long long) g_sprep, (unsigned long long) g_fa_epi,
                      (unsigned long long) g_mix_rms, (unsigned long long) g_rel_bskip,
                      (unsigned long long) g_ctrl_ovlp, (unsigned long long) g_redir,
-                     (unsigned long long) g_ctrl_pipe, (unsigned long long) g_sr_batch);
+                     (unsigned long long) g_ctrl_pipe, (unsigned long long) g_sr_batch,
+                     (unsigned long long) g_inl_rel, (unsigned long long) g_rs_rb);
     }
 
     st->stats.graphs_executed++;

@@ -374,7 +374,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         if (cparams.flash_attn && rel_pos_pack != nullptr) {
             const int64_t n_extent = layer.attn_rel_bias->ne[1];
-            const int64_t eff_rows = (is_swa || inp->rel_eff_rows <= 0)
+            const int64_t eff_rows = (inp->rel_eff_rows <= 0)
                 ? n_extent
                 : std::min<int64_t>(n_extent, inp->rel_eff_rows);
             ggml_tensor * rel_bias_v = eff_rows < n_extent

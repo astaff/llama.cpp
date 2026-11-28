@@ -59,8 +59,9 @@ enum agx_attn_flags : uint32_t {
     AGX_ATTN_FLAG_SWA_RING_KV       = 1u << 14,// SWA-1024 circular ring pool
     AGX_ATTN_FLAG_Q_F16             = 1u << 15,// Q input is F16 instead of F32
     AGX_ATTN_FLAG_OUT_F16           = 1u << 16,// attn_out is F16 instead of F32
-    AGX_ATTN_FLAG_KV_BOUNDS         = 1u << 17,// partial_va holds uvec2[n_q_tiles] [kv_beg, kv_end) in PASS_MODE=3
+    AGX_ATTN_FLAG_KV_BOUNDS         = 1u << 17,// partial_va holds uvec4[n_q_tiles] [kv_beg, kv_end|no_holes, z_beg, z_end] in PASS_MODE=3
     AGX_ATTN_FLAG_BANDED_REL_BIAS   = 1u << 18,// O(n_kv) banded rel_table [M,Hq,eff_rows] + rel_pos_pack [cell_pos|q_pos|tile64_minmax]
+    AGX_ATTN_FLAG_INLINE_REL_BIAS   = 1u << 19,// PASS_MODE=3 Br=32: compute banded rel_bias inline via 8x8 MMA (RelBias x Rcur)
 };
 
 struct agx_kv_hybrid_config {
@@ -170,12 +171,17 @@ struct agx_attn_stage_args {
     uint32_t     ext_mask_ne2;      // mask head count for modulo broadcast (h_q % ext_mask_ne2)
     uint32_t     q_nb1;             // optional Q token byte stride (0 -> n_head_q * head_dim * elem)
     uint32_t     q_nb2;             // optional Q head byte stride  (0 -> head_dim * elem)
-    uint64_t     kv_bounds_va;      // optional uvec2[n_q_tiles] active [kv_beg, kv_end) bounds (PASS_MODE=3)
+    uint64_t     kv_bounds_va;      // optional uvec4[n_q_tiles] active [kv_beg, kv_end, z_beg, z_end] bounds (PASS_MODE=3)
     uint64_t     rel_pos_pack_va;   // optional packed I32 [cell_pos | q_pos | tile64_minmax]
     uint32_t     rel_table_len;     // eff_rows of rel_table (<= n_rel_extent)
     uint32_t     rel_cp_off;        // I32 offset to cell_pos for this batch
     uint32_t     rel_qp_off;        // I32 offset to q_pos for this batch
     uint32_t     rel_tm_off;        // I32 offset to tile64_minmax for this batch
+    uint64_t     inline_rel_bias_va;// optional [n_rel, rel_table_len] F32/F16/BF16 weight (FLAG_INLINE_REL_BIAS)
+    uint64_t     inline_rcur_va;    // optional [n_rel, Hq, M] F32 query rel features (FLAG_INLINE_REL_BIAS)
+    uint32_t     inline_n_rel;      // <= 32, multiple of 4
+    uint32_t     inline_bias_wtype; // 0=F32, 1=F16, 2=BF16
+    uint32_t     inline_bias_nb1;   // byte stride per distance row in inline_rel_bias_va
 };
 
 // Dispatch fused SWA-1024 ring attention (single-wave 40-core, zero split-K reduce).
@@ -199,16 +205,22 @@ bool agx_kv_hybrid_dispatch_attn(agx_kv_hybrid_pool *        pool,
 
 // Optional epilogue & tile-bounds fusion parameters for generic `GGML_OP_FLASH_ATTN_EXT`.
 struct agx_ggml_flash_attn_epi {
-    uint32_t extra_flags  = 0u;   // e.g. AGX_ATTN_FLAG_FWHT64 | AGX_ATTN_FLAG_QGATE_F32 | AGX_ATTN_FLAG_KV_BOUNDS
-    uint64_t out_va       = 0ull; // override dst GPU VA when fused (0 -> agx_tensor_gpu_va(dst))
-    uint64_t out_nb3      = 0ull; // batch byte stride for fused out_va (0 -> dst->nb[3])
-    uint64_t q_gate_va    = 0ull; // optional [D*Hq*N, B] F32/F16 pre-sigmoid gate
-    uint64_t q_gate_nb3   = 0ull; // batch byte stride for q_gate_va
-    uint64_t kv_bounds_va = 0ull; // optional uvec2[n_q_tiles] active [kv_beg, kv_end) bounds (B == 1)
+    uint32_t extra_flags        = 0u;   // e.g. AGX_ATTN_FLAG_FWHT64 | AGX_ATTN_FLAG_QGATE_F32 | AGX_ATTN_FLAG_KV_BOUNDS | AGX_ATTN_FLAG_INLINE_REL_BIAS
+    uint64_t out_va             = 0ull; // override dst GPU VA when fused (0 -> agx_tensor_gpu_va(dst))
+    uint64_t out_nb3            = 0ull; // batch byte stride for fused out_va (0 -> dst->nb[3])
+    uint64_t q_gate_va          = 0ull; // optional [D*Hq*N, B] F32/F16 pre-sigmoid gate
+    uint64_t q_gate_nb3         = 0ull; // batch byte stride for q_gate_va
+    uint64_t kv_bounds_va       = 0ull; // optional uvec4[n_q_tiles] active [kv_beg, kv_end, z_beg, z_end] bounds (B == 1)
+    uint64_t inline_rel_bias_va = 0ull; // optional [n_rel, rel_table_len] F32/F16/BF16 weight (PASS_MODE=3 Br=32, B == 1)
+    uint64_t inline_rcur_va     = 0ull; // optional [n_rel, Hq, M] F32 query rel features (PASS_MODE=3 Br=32, B == 1)
+    uint32_t inline_n_rel       = 0u;   // <= 32, multiple of 4
+    uint32_t inline_bias_wtype  = 0u;   // 0=F32, 1=F16, 2=BF16
+    uint32_t inline_bias_nb1    = 0u;   // byte stride per distance row
 };
 
 // Generic ggml `GGML_OP_FLASH_ATTN_EXT` support check & dispatcher for `agx-graph-exec.cpp`.
 uint32_t agx_kv_hybrid_prefill_br_for_tokens(uint32_t n_tokens);
+bool     agx_kv_hybrid_will_use_prefill_br32(const struct ggml_tensor * dst);
 bool     agx_kv_hybrid_precompile_ext_dtype(agx_kv_hybrid_pool * pool,
                                             uint32_t             head_dim,
                                             agx_kv_dtype         k_dt,
