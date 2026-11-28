@@ -1233,9 +1233,7 @@ void main() {
 
     const int q_pmin = has_banded ? int(sh_buf[0]) : 1073741824;
     const int q_pmax = has_banded ? int(sh_buf[1]) : -1073741824;
-    if (has_banded) {
-        barrier(); // release sh_buf[0..1] before kv0 loop
-    }
+    // Defer releasing sh_buf[0..1] via prev_sh_live = has_banded (overlaps behind Phase 1 K*Q^T!)
 
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> OfMat[PF_Q_TILES][2];
     [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
@@ -1260,7 +1258,7 @@ void main() {
     const uint mask_h       = (pc.ext_mask_ne2 > 1u) ? (h_q % pc.ext_mask_ne2) : 0u;
     const uint kv_last      = (pc.n_kv > 0u) ? (pc.n_kv - 1u) : 0u;
     const uint q_c0         = (cm_c >> 1u) ^ q_sw;       // q_c(m) == q_c0 ^ (m * 4u)
-    bool prev_sh_live       = false;
+    bool prev_sh_live       = has_banded;
 
     for (uint kv0 = kv_beg; kv0 < kv_end; kv0 += PF_BC) {
         if (has_mask && !span_no_holes) {
@@ -1659,22 +1657,22 @@ void main() {
     }
 
     // Epilogue: Sink + InvL Normalization + Optional FWHT64 + Optional QGate + Store
-    if (prev_sh_live) {
-        barrier(); // ensure Phase 3 finished reading sh_buf before writing invL
-    }
+    // Wave 14 DisjointInvL (TLA+ proven): write invL into disjoint diagonal col 32 + ((rl + 1) & 31)
+    // (never collides with Phase 3 P[0..31], Phase 3 eM[32+rl], do_skip sh_buf[0], or q_pmin sh_buf[0..1]),
+    // eliminating the pre-epilogue WG barrier cleanly!
     [[dont_unroll]] for (uint r = 0u; r < PF_SM_ROWS; ++r) {
         const uint rl    = sg * PF_SM_ROWS + r;
         const uint q_row = q0 + rl;
         const float invL = pf_compute_invl(q_row < pc.n_tokens, q_row, h_q, Mf[r], Lf[r]);
         if (lane == 0u) {
-            sh_buf[rl * 64u + 32u + rl] = floatBitsToUint(invL);
+            sh_buf[rl * 64u + 32u + ((rl + 1u) & 31u)] = floatBitsToUint(invL);
         }
     }
     barrier();
 
     [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
         const uint rl = m * 8u + cm_r;
-        const float invL = uintBitsToFloat(sh_buf[rl * 64u + 32u + rl]);
+        const float invL = uintBitsToFloat(sh_buf[rl * 64u + 32u + ((rl + 1u) & 31u)]);
         OfMat[m][0][0] *= invL; OfMat[m][0][1] *= invL;
         OfMat[m][1][0] *= invL; OfMat[m][1][1] *= invL;
     }

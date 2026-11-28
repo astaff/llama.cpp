@@ -97,6 +97,32 @@ struct agx_push_moe_cvt_f16 {
 };
 static_assert(sizeof(agx_push_moe_cvt_f16) == 24, "agx_push_moe_cvt_f16 size check");
 
+struct agx_push_moe_reduce_sconv {
+    uint64_t topk_ids_va;
+    uint64_t topk_w_va;
+    uint64_t down_bf16_va;
+    uint64_t past_va;
+    uint64_t w_va;
+    uint64_t cell_va;
+    uint64_t post_add_va;
+    uint64_t dst_va;
+    uint32_t n_t;
+    uint32_t n_ch;
+    uint32_t top_k;
+    uint32_t n_expert;
+    uint32_t ids_row_stride;
+    float    exp_scale0;
+    uint32_t past_nb1;
+    uint32_t w_nb1;
+    float    res_scale;
+    float    res_bias;
+    uint32_t cell_n_slots;
+    uint32_t cell_slot_nb1;
+    uint32_t tile_t;
+    uint32_t _pad0;
+};
+static_assert(sizeof(agx_push_moe_reduce_sconv) == 120, "agx_push_moe_reduce_sconv size check");
+
 // ============================================================================
 // MoE Runner State (SLC-pinned bucket table + hidden scratch + kernel cache)
 // ============================================================================
@@ -145,8 +171,9 @@ struct agx_moe_runner {
     const agx_kernel * k_bucket_histogram = nullptr;
     const agx_kernel * k_zero_out         = nullptr;
     const agx_kernel * k_zero_skipped     = nullptr;
-    const agx_kernel * k_down_reduce      = nullptr;
-    const agx_kernel * k_down_reduce_bf16 = nullptr;
+    const agx_kernel * k_down_reduce            = nullptr;
+    const agx_kernel * k_down_reduce_bf16       = nullptr;
+    const agx_kernel * k_down_reduce_bf16_sconv = nullptr;
 
     // Indexed by [weight_mode][batch_slot: 0=(cap 1), 1=(cap 4), 2=(cap 8)][inter_f16: 0|1]([down_bf16: 0|1])
     const agx_kernel * k_gu_vecmat[AGX_MOE_WEIGHT_MODES][3][2]             = {};
@@ -403,6 +430,146 @@ void main() {
     return r->k_down_reduce_bf16;
 }
 
+static const agx_kernel * get_moe_down_reduce_bf16_sconv_kernel(agx_moe_runner * r) {
+    if (!r || !r->compiler) {
+        return nullptr;
+    }
+    if (!r->k_down_reduce_bf16_sconv) {
+        static const char * k_src = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer BufI32R   { int     d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer BufF32R   { float   v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly  buffer BufU16V4R { u16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly  buffer BufV4R    { vec4    v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer BufV4W    { vec4    v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer BufF32W   { float   v[]; };
+layout(push_constant, scalar) uniform PushMoeReduceSconv {
+    uint64_t topk_ids_va;
+    uint64_t topk_w_va;
+    uint64_t down_bf16_va;
+    uint64_t past_va;
+    uint64_t w_va;
+    uint64_t cell_va;
+    uint64_t post_add_va;
+    uint64_t dst_va;
+    uint     n_t;
+    uint     n_ch;
+    uint     top_k;
+    uint     n_expert;
+    uint     ids_row_stride;
+    float    exp_scale0;
+    uint     past_nb1;
+    uint     w_nb1;
+    float    res_scale;
+    float    res_bias;
+    uint     cell_n_slots;
+    uint     cell_slot_nb1;
+    uint     tile_t;
+    uint     _pad0;
+} pc;
+vec4 bf16v4_to_vec4(u16vec4 b) {
+    return vec4(
+        uintBitsToFloat(uint(b.x) << 16u),
+        uintBitsToFloat(uint(b.y) << 16u),
+        uintBitsToFloat(uint(b.z) << 16u),
+        uintBitsToFloat(uint(b.w) << 16u));
+}
+void main() {
+    const uint ch4   = gl_GlobalInvocationID.x;
+    const uint n_ch4 = pc.n_ch >> 2u;
+    const uint t_beg = gl_WorkGroupID.y * pc.tile_t;
+    if (ch4 >= n_ch4 || t_beg >= pc.n_t) return;
+
+    const uint c0         = ch4 << 2u;
+    const uint ids_stride = (pc.ids_row_stride != 0u) ? pc.ids_row_stride : pc.top_k;
+    const float esc       = (pc.exp_scale0 != 0.0f) ? pc.exp_scale0 : 1.0f;
+    const bool has_w      = (pc.topk_w_va != 0ul);
+    const bool has_pa     = (pc.post_add_va != 0ul);
+
+    BufF32R wf = BufF32R(pc.w_va);
+    const uint w0b = (c0 + 0u) * pc.w_nb1;
+    const uint w1b = (c0 + 1u) * pc.w_nb1;
+    const uint w2b = (c0 + 2u) * pc.w_nb1;
+    const uint w3b = (c0 + 3u) * pc.w_nb1;
+    const vec4 wl3 = vec4(wf.v[w0b + 0u], wf.v[w1b + 0u], wf.v[w2b + 0u], wf.v[w3b + 0u]);
+    const vec4 wl2 = vec4(wf.v[w0b + 1u], wf.v[w1b + 1u], wf.v[w2b + 1u], wf.v[w3b + 1u]);
+    const vec4 wl1 = vec4(wf.v[w0b + 2u], wf.v[w1b + 2u], wf.v[w2b + 2u], wf.v[w3b + 2u]);
+    const vec4 wl0 = vec4(wf.v[w0b + 3u], wf.v[w1b + 3u], wf.v[w2b + 3u], wf.v[w3b + 3u]);
+
+    BufI32R   ids_b = BufI32R(pc.topk_ids_va);
+    BufF32R   w_b   = BufF32R(pc.topk_w_va);
+    BufU16V4R d4    = BufU16V4R(pc.down_bf16_va);
+    BufF32R   pf    = BufF32R(pc.past_va);
+    BufV4W    dstb  = BufV4W(pc.dst_va);
+
+    vec4 xm3 = vec4(0.0), xm2 = vec4(0.0), xm1 = vec4(0.0);
+    const int t_start = int(t_beg) - 3;
+    const int t_end   = int(min(t_beg + pc.tile_t, pc.n_t));
+
+    [[dont_unroll]] for (int t_s = t_start; t_s < t_end; ++t_s) {
+        vec4 x0;
+        if (t_s < 0) {
+            const uint p_idx = uint(3 + t_s);
+            x0 = vec4(
+                pf.v[(c0 + 0u) * pc.past_nb1 + p_idx],
+                pf.v[(c0 + 1u) * pc.past_nb1 + p_idx],
+                pf.v[(c0 + 2u) * pc.past_nb1 + p_idx],
+                pf.v[(c0 + 3u) * pc.past_nb1 + p_idx]);
+        } else {
+            const uint tok = uint(t_s);
+            precise vec4 acc = vec4(0.0);
+            for (uint k = 0u; k < pc.top_k; ++k) {
+                const int eid = ids_b.d[tok * ids_stride + k];
+                if (eid >= 0 && uint(eid) < pc.n_expert) {
+                    const uint slot = tok * pc.top_k + k;
+                    const float wt  = (has_w ? w_b.v[slot] : 1.0f) * esc;
+                    acc = acc + bf16v4_to_vec4(d4.v[slot * n_ch4 + ch4]) * wt;
+                }
+            }
+            x0 = acc;
+        }
+
+        if (t_s >= int(t_beg)) {
+            const uint t   = uint(t_s);
+            const vec4 sum = x0 * wl0 + xm1 * wl1 + xm2 * wl2 + xm3 * wl3;
+            vec4 out_v = (x0 + sum) * pc.res_scale + vec4(pc.res_bias);
+            const uint idx = t * n_ch4 + ch4;
+            if (has_pa) {
+                out_v += BufV4R(pc.post_add_va).v[idx];
+            }
+            dstb.v[idx] = out_v;
+
+            const uint rb_k = (pc.n_t - 1u) - t;
+            if (pc.cell_va != 0ul && rb_k < pc.cell_n_slots) {
+                const uint cb = rb_k * pc.cell_slot_nb1 + c0 * 3u;
+                BufF32W cb_f = BufF32W(pc.cell_va);
+                cb_f.v[cb +  0u] = xm2.x; cb_f.v[cb +  1u] = xm1.x; cb_f.v[cb +  2u] = x0.x;
+                cb_f.v[cb +  3u] = xm2.y; cb_f.v[cb +  4u] = xm1.y; cb_f.v[cb +  5u] = x0.y;
+                cb_f.v[cb +  6u] = xm2.z; cb_f.v[cb +  7u] = xm1.z; cb_f.v[cb +  8u] = x0.z;
+                cb_f.v[cb +  9u] = xm2.w; cb_f.v[cb + 10u] = xm1.w; cb_f.v[cb + 11u] = x0.w;
+            }
+        }
+        xm3 = xm2;
+        xm2 = xm1;
+        xm1 = x0;
+    }
+}
+)GLSL";
+        agx_compile_opts opts;
+        opts.push_constant_bytes = sizeof(agx_push_moe_reduce_sconv);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        r->k_down_reduce_bf16_sconv = agx_compiler_compile_glsl(r->compiler, "moe_down_reduce_bf16_sconv_w14", k_src, opts);
+    }
+    return r->k_down_reduce_bf16_sconv;
+}
+
 static void moe_entry_barrier(agx_moe_runner * r, agx_cdm_stream * stream) {
     if (!agx_cdm_is_empty(stream)) {
         agx_cdm_stats st{};
@@ -583,6 +750,7 @@ bool agx_moe_precompile_inkling2(agx_moe_runner * r) {
     ok &= (get_bucket_kernel(r, 4u) != nullptr);
     ok &= (get_moe_cvt_f16_kernel(r) != nullptr);
     ok &= (get_moe_down_reduce_bf16_kernel(r) != nullptr);
+    ok &= (get_moe_down_reduce_bf16_sconv_kernel(r) != nullptr);
 
     // Inkling 2 Mini hot kernel set (NVFP4 blk 0..19 + Q8_0 blk 20..23, repacked):
     // covers B=1/M<=4 direct (s5/s6), M=5..8 direct-reg 8M MMA (s2_m8/s3_m8 BF16),
@@ -815,16 +983,18 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
 // Full Pillar 5 Dispatch: Zero CPU Sync, Indirect Vec-Mat + 8x8 MMA Crossover
 // ============================================================================
 
-bool agx_moe_dispatch(agx_moe_runner *           r,
-                      agx_cdm_stream *           stream,
-                      const agx_moe_stage_args & args,
-                      agx_barrier_mode           post_barrier) {
+static bool agx_moe_dispatch_internal(agx_moe_runner *           r,
+                                      agx_cdm_stream *           stream,
+                                      const agx_moe_stage_args & args,
+                                      bool                       preconverted_x_f16,
+                                      bool                       skip_down_reduce,
+                                      agx_barrier_mode           post_barrier) {
     if (!r || !stream || args.n_tokens == 0 || args.n_ff == 0 || args.n_embd == 0) {
         return false;
     }
 
     // M=1..4 zero-bucket, zero-atomic direct fastpath (s5/s6 + SWAP_XZ)
-    {
+    if (!preconverted_x_f16 && !skip_down_reduce) {
         bool direct_ok = false;
         if (try_dispatch_direct_s56(r, stream, args, post_barrier, &direct_ok)) {
             return direct_ok;
@@ -877,31 +1047,40 @@ bool agx_moe_dispatch(agx_moe_runner *           r,
     const bool k_aligned_gu = is_repacked_gu && ((args.n_embd & 127u) == 0u);
     const bool k_aligned_dn = is_repacked_dn && ((args.n_ff   & 127u) == 0u);
 
-    // Prefill X F32->F16 pre-conversion for PASS_STAGE=2 (overlaps with bucket histogram)
+    // Prefill X F32->F16 pre-conversion for PASS_STAGE=2 (either overlapped with router via
+    // agx_moe_dispatch_cvt_x_f16 when preconverted_x_f16=true, or overlapped with bucket histogram)
     const bool want_cvt_x_f16 = !args.x_is_f16 &&
                                 may_have_gemm && (gemm_tile_m >= AGX_MOE_GEMM_TILE_M) &&
                                 (args.n_tokens >= 64u) && is_repacked_gu && ((args.n_embd & 3u) == 0u);
     bool cvt_x_f16 = false;
+    bool need_dispatch_cvt_x = false;
     if (want_cvt_x_f16) {
         const size_t x_f16_B = static_cast<size_t>(args.n_tokens) * args.n_embd * sizeof(uint16_t);
-        if (get_moe_cvt_f16_kernel(r) && ensure_x_f16_bo(r, x_f16_B)) {
+        if (preconverted_x_f16 && r->x_f16_bo && r->x_f16_cap_bytes >= x_f16_B) {
             cvt_x_f16 = true;
+        } else if (get_moe_cvt_f16_kernel(r) && ensure_x_f16_bo(r, x_f16_B)) {
+            cvt_x_f16 = true;
+            need_dispatch_cvt_x = true;
         }
     }
     const bool s2_x_f16 = args.x_is_f16 || cvt_x_f16;
+
+    if (skip_down_reduce && !(use_down_noscat && eff_down_bf16)) {
+        return false;
+    }
 
     // 1. GPU-resident bucketing (bitonic for M<=8, histogram for M>8)
     //    Overlaps with optional X F32->F16 conversion and/or moe_out zero-fill via AGX_BARRIER_NONE!
     const bool need_init_out = !use_down_noscat && !args.accumulate_out &&
                                (args.res_va == 0 || args.res_va != args.moe_out_va);
-    const agx_barrier_mode bkt_bar = (cvt_x_f16 || need_init_out) ? AGX_BARRIER_NONE : AGX_BARRIER_STRONG_USC;
+    const agx_barrier_mode bkt_bar = (need_dispatch_cvt_x || need_init_out) ? AGX_BARRIER_NONE : AGX_BARRIER_STRONG_USC;
     if (!dispatch_bucket_internal(r, stream, args, bcap, gemm_min_m, gemm_tile_m, bkt_bar)) {
         return false;
     }
 
     const uint64_t base_va = r->meta_bo->gpu_va;
 
-    if (cvt_x_f16) {
+    if (need_dispatch_cvt_x) {
         const agx_kernel * k_cvt = get_moe_cvt_f16_kernel(r);
         if (!k_cvt) return false;
         agx_push_moe_cvt_f16 pcvt = {};
@@ -1016,7 +1195,7 @@ bool agx_moe_dispatch(agx_moe_runner *           r,
         p_dn.flags            = dn_base_flags;
         p_dn.w_scale_va       = args.down_scale_va;
 
-        const agx_barrier_mode dn_end_bar = use_down_noscat ? AGX_BARRIER_STRONG_USC : post_barrier;
+        const agx_barrier_mode dn_end_bar = (use_down_noscat && !skip_down_reduce) ? AGX_BARRIER_STRONG_USC : post_barrier;
         if (!skip_vecmat) {
             const agx_kernel * k_dn_vm = get_moe_exec_kernel(
                 r, 1u, args.down_layout, bcap, false, AGX_MOE_GEMM_TILE_M, inter_f16, false, false, false, false, eff_down_bf16);
@@ -1043,7 +1222,7 @@ bool agx_moe_dispatch(agx_moe_runner *           r,
             }
         }
 
-        if (use_down_noscat) {
+        if (use_down_noscat && !skip_down_reduce) {
             const agx_kernel * k_red = eff_down_bf16 ? get_moe_down_reduce_bf16_kernel(r) : get_bucket_kernel(r, 4u);
             if (!k_red) return false;
             agx_push_moe_bucket pr = {};
@@ -1067,6 +1246,116 @@ bool agx_moe_dispatch(agx_moe_runner *           r,
         }
     }
 
+    moe_exit_record(r, stream);
+    return true;
+}
+
+bool agx_moe_dispatch(agx_moe_runner *           r,
+                      agx_cdm_stream *           stream,
+                      const agx_moe_stage_args & args,
+                      agx_barrier_mode           post_barrier) {
+    return agx_moe_dispatch_internal(r, stream, args, false, false, post_barrier);
+}
+
+// Wave 14 internal helpers called by agx-graph-exec.cpp (no public header changes):
+bool agx_moe_dispatch_cvt_x_f16(agx_moe_runner * r,
+                                agx_cdm_stream * stream,
+                                uint64_t         ffn_x_va,
+                                uint32_t         n_tokens,
+                                uint32_t         n_embd,
+                                agx_barrier_mode post_barrier) {
+    if (!r || !stream || !ffn_x_va || n_tokens == 0u || n_embd == 0u || (n_embd & 3u) != 0u) {
+        return false;
+    }
+    const size_t x_f16_B = static_cast<size_t>(n_tokens) * n_embd * sizeof(uint16_t);
+    const agx_kernel * k_cvt = get_moe_cvt_f16_kernel(r);
+    if (!k_cvt || !ensure_x_f16_bo(r, x_f16_B)) {
+        return false;
+    }
+    moe_entry_barrier(r, stream);
+    agx_push_moe_cvt_f16 pcvt = {};
+    pcvt.src_va = ffn_x_va;
+    pcvt.dst_va = r->x_f16_bo->gpu_va;
+    pcvt.n_vec4 = (n_tokens * n_embd) >> 2u;
+    const uint32_t cvt_gx = (pcvt.n_vec4 + 127u) / 128u;
+    if (!agx_cdm_dispatch(stream, k_cvt, cvt_gx, 1u, 1u, &pcvt, sizeof(pcvt), post_barrier)) {
+        return false;
+    }
+    moe_exit_record(r, stream);
+    return true;
+}
+
+bool agx_moe_dispatch_fused_prefill_opt(agx_moe_runner *           r,
+                                        agx_cdm_stream *           stream,
+                                        const agx_moe_stage_args & args,
+                                        bool                       preconverted_x_f16,
+                                        bool                       skip_down_reduce,
+                                        agx_barrier_mode           post_barrier) {
+    if (!r || !stream || args.n_tokens == 0u || args.n_ff == 0u || args.n_embd == 0u ||
+        args.top_k == 0u || args.n_expert == 0u) {
+        return false;
+    }
+    return agx_moe_dispatch_internal(r, stream, args, preconverted_x_f16, skip_down_reduce, post_barrier);
+}
+
+bool agx_moe_dispatch_down_reduce_bf16_sconv(agx_moe_runner * r,
+                                             agx_cdm_stream * stream,
+                                             uint64_t         topk_ids_va,
+                                             uint64_t         topk_w_va,
+                                             uint64_t         past_va,
+                                             uint64_t         w_va,
+                                             uint64_t         cell_va,
+                                             uint64_t         post_add_va,
+                                             uint64_t         dst_va,
+                                             uint32_t         n_t,
+                                             uint32_t         n_ch,
+                                             uint32_t         top_k,
+                                             uint32_t         n_expert,
+                                             uint32_t         ids_row_stride,
+                                             float            exp_scale0,
+                                             uint32_t         past_nb1,
+                                             uint32_t         w_nb1,
+                                             float            res_scale,
+                                             float            res_bias,
+                                             uint32_t         cell_n_slots,
+                                             uint32_t         cell_slot_nb1,
+                                             agx_barrier_mode post_barrier) {
+    if (!r || !stream || !r->down_bo || n_t == 0u || n_ch == 0u || (n_ch & 3u) != 0u || top_k == 0u) {
+        return false;
+    }
+    const agx_kernel * k_red = get_moe_down_reduce_bf16_sconv_kernel(r);
+    if (!k_red) {
+        return false;
+    }
+    moe_entry_barrier(r, stream);
+    const uint32_t tile_t = (n_t >= 1024u) ? 32u : ((n_t >= 256u) ? 16u : 8u);
+    agx_push_moe_reduce_sconv pr = {};
+    pr.topk_ids_va    = topk_ids_va;
+    pr.topk_w_va      = topk_w_va;
+    pr.down_bf16_va   = r->down_bo->gpu_va;
+    pr.past_va        = past_va;
+    pr.w_va           = w_va;
+    pr.cell_va        = cell_va;
+    pr.post_add_va    = post_add_va;
+    pr.dst_va         = dst_va;
+    pr.n_t            = n_t;
+    pr.n_ch           = n_ch;
+    pr.top_k          = top_k;
+    pr.n_expert       = n_expert;
+    pr.ids_row_stride = ids_row_stride ? ids_row_stride : top_k;
+    pr.exp_scale0     = (exp_scale0 != 0.0f) ? exp_scale0 : 1.0f;
+    pr.past_nb1       = past_nb1;
+    pr.w_nb1          = w_nb1;
+    pr.res_scale      = res_scale;
+    pr.res_bias       = res_bias;
+    pr.cell_n_slots   = cell_n_slots;
+    pr.cell_slot_nb1  = cell_slot_nb1;
+    pr.tile_t         = tile_t;
+    const uint32_t gx = ((n_ch >> 2u) + 127u) / 128u;
+    const uint32_t gy = (n_t + tile_t - 1u) / tile_t;
+    if (!agx_cdm_dispatch(stream, k_red, gx, gy, 1u, &pr, sizeof(pr), post_barrier)) {
+        return false;
+    }
     moe_exit_record(r, stream);
     return true;
 }

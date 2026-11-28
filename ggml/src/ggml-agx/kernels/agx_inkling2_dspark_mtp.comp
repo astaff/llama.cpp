@@ -4,21 +4,27 @@
 // Wave 7 Pillar 3: agx_inkling2_dspark_mtp.comp
 // Fused DSpark Draft Body + High-BW 40-Core Markov Head (< 2.4 ms!)
 // ============================================================================
-// Compiled with -DDSPARK_FUSED_MODE=1..14:
+// Compiled with -DDSPARK_FUSED_MODE=1..16:
 //   1: W2_SOFTCAP_TOPK     (40-WG 16B uvec4 BF16/F16/Q8/F32 w2 @ markov * scale + bias
 //                           + base_i[base_stride] + softcap + adaptive Top-64 / slot-0 top-k)
 //   2: TOPK_MERGE_DRAW     (1-WG adaptive Top-64 merge + softmax CDF draw
 //                           + h_nextn pack + optional inline next-step JOINT_PACK!)
 //   3: JOINT_GRU           (fallback: joint_out + joint_b -> GRU state + markov)
 //   4: FUSED_JOINT_PROJ_GRU (64-WG 1-SG/r reading joint_in ONCE for 3 rows + joint_b + GRU!)
-//   5: DSPARK_INP_BLOCK    (anchor embd + tok_norm + mask_embd + blk.0.attn_norm!)
+//   5: DSPARK_INP_BLOCK    (anchor embd + tok_norm + mask_embd + blk.0.attn_norm + counter zero!)
 //   6: DSPARK_QKV_ROPE_STORE (1-SG/head Q/K RMSNorm + RoPE + [FWHT128] + F16/Q8_0 KV-store!)
 //   7: DSPARK_POST_OP      (op=0 RES_NORM | op=1 GLU | op=2 MARKOV_INIT + step-1 pack!)
 //   8..13: Wave 7-9 Gate/Up+GLU, Prep/Coalesce, Inject Mix (Mode 10), Inject KV (Mode 11),
 //          Direct-L1 Q8 GEMV (Mode 12), Q4_32 W2 Softcap+TopK (Mode 13)
 //  14: DSPARK_INJECT_MIX_FUSED (Wave 11: single-read all-slots gather + ctx_mix + RMSNorm*w
 //                               for large-M prefill inject; 512T/WG, <=40 GPR32, 0:0 spills)
+//  15: DSPARK_GEMV_RES_NORM (Wave 14: 128T 32-ActSG Q8_0_8BLK GEMV + ResAdd + [out_sc] + Next RMSNorm + FP16)
+//  16: DSPARK_QKV_ROPE_FUSED (Wave 14: 128T 32-ActSG coalesced W_qkv + per-head Q/K RMSNorm + RoPE + FWHT + KV-Store)
 // Target: <= 60 GPR32, 0:0 spills, 100% native FP32 math.
+
+#ifndef DSPARK_FUSED_MODE
+#define DSPARK_FUSED_MODE 1
+#endif
 
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_buffer_reference : require
@@ -33,12 +39,12 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
+#if DSPARK_FUSED_MODE == 15 || DSPARK_FUSED_MODE == 16
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#endif
 
 #include "dequant_supertile.glsl"
-
-#ifndef DSPARK_FUSED_MODE
-#define DSPARK_FUSED_MODE 1
-#endif
 
 #define WTYPE_F32       0u
 #define WTYPE_F16       1u
@@ -67,6 +73,14 @@ layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Co
 layout(buffer_reference, std430, buffer_reference_align = 2)  buffer BufU16          { uint16_t  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ConstBufU16   { uint16_t  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer ConstBufI8    { int8_t    v[]; };
+#if DSPARK_FUSED_MODE == 5
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer BufU32                 { uint      v[]; };
+#endif
+#if DSPARK_FUSED_MODE == 15 || DSPARK_FUSED_MODE == 16
+layout(buffer_reference, std430, buffer_reference_align = 4)  coherent buffer CohBufF32     { float     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer CohBufVec4    { vec4      v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  coherent buffer CohBufU32     { uint      v[]; };
+#endif
 
 bool comes_before_desc(float va, int ia, float vb, int ib) {
     return (va > vb) || (va == vb && ia < ib);
@@ -927,6 +941,9 @@ layout(push_constant) uniform PushArgs {
     float    rms_eps;
     uint     pad0;
     uint64_t out_norm_f16_va;
+    uint64_t zero_counters_va;
+    uint     zero_counters_n;
+    uint     pad1;
 } pc;
 
 shared float s_buf[3072];
@@ -1008,6 +1025,11 @@ void main() {
             BufF32(norm_va).v[i] = y;
             if (norm_f16_va != 0ul) BufF16(norm_f16_va).v[i] = float16_t(y);
         }
+    }
+
+    // Wave 14: zero 128B-strided lock-free arrival counters before 3L body (safe with shared scratch BO!)
+    if (tok == 0u && pc.zero_counters_va != 0ul && tid < pc.zero_counters_n) {
+        BufU32(pc.zero_counters_va).v[tid * 32u] = 0u;
     }
 }
 
@@ -2446,6 +2468,569 @@ void main() {
         BufVec4      ob = BufVec4(pc.out_va[3] + tok_off_B);
         if (tid < D4)                 ob.v[tid]  = (a3 * ir) * nw.v[tid];
         if (i4_1 < D4 && tid < 256u)  ob.v[i4_1] = (s_tail[3][tid] * ir) * nw.v[i4_1];
+    }
+}
+
+#elif DSPARK_FUSED_MODE == 15
+// ============================================================================
+// Mode 15 (Wave 14): 128T (32 ActSGs/core!) Lock-Free Fused Direct-L1 FP16 Q8_0_8BLK GEMV
+//                    + ResAdd + [out_scale] + Next RMSNorm + FP16-Mirror!
+//   - Compiled with -DBATCH_CAP=4|5
+//   - Grid: ((N + 7) / 8, 1, 1), Local: (128, 1, 1) [4 SGs = 8 rows/WG, 184 B SRAM]
+//   - Eliminates STRONG_USC barrier + va_wo_out DRAM round-trip on DSpark Draft wo & ffn_down!
+//   - Lock-free last-WG arrival epilogue: 0 spin-wait, 0 deadlock risk, self-resetting counter.
+// ============================================================================
+#ifndef BATCH_CAP
+#define BATCH_CAP 4
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushArgs {
+    uint64_t w_va;
+    uint64_t x_f16_va;
+    uint64_t res_va;
+    uint64_t out_sc_va;
+    uint64_t next_nw_va;
+    uint64_t out_cur_va;
+    uint64_t out_norm_va;
+    uint64_t export_norm_va;
+    uint64_t out_norm_f16_va;
+    uint64_t ss_va;
+    uint64_t done_cnt_va;
+    uint     M;
+    uint     N;
+    uint     K;
+    float    rms_eps;
+} pc;
+
+shared float sh_ss[8][BATCH_CAP];
+shared float sh_ir[BATCH_CAP];
+shared uint  sh_is_last;
+
+void main() {
+    const uint tid       = gl_LocalInvocationID.x;
+    const uint lane      = gl_SubgroupInvocationID; // 0..31
+    const uint sg_id     = gl_SubgroupID;           // 0..3
+    const uint row_in_wg = sg_id * 2u + (lane >> 4u);
+    const uint row       = gl_WorkGroupID.x * 8u + row_in_wg;
+    const uint lane16    = lane & 15u;
+    const uint d_slot    = lane16 >> 1u;
+    const uint n_chunks  = pc.K >> 8u;
+    const uint n_tok     = max(pc.M, 1u);
+
+    if (row < pc.N && n_chunks > 0u) {
+        const uint K4    = pc.K >> 2u;
+        const uint rchk0 = row * n_chunks;
+
+        AgxBufQ8_8Blk   wb = AgxBufQ8_8Blk(pc.w_va);
+        ConstBufF16Vec4 xb = ConstBufF16Vec4(pc.x_f16_va);
+
+        float acc[BATCH_CAP];
+        [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+            acc[m] = 0.0;
+        }
+
+        uvec4 qv = wb.blk[rchk0].qs[lane16];
+        float d  = float(unpackFloat2x16(uint(wb.blk[rchk0].d[d_slot])).x) * 128.0;
+
+        for (uint c = 0u; c + 1u < n_chunks; ++c) {
+            const uvec4 qv_n = wb.blk[rchk0 + c + 1u].qs[lane16];
+            const float d_n  = float(unpackFloat2x16(uint(wb.blk[rchk0 + c + 1u].d[d_slot])).x) * 128.0;
+
+            const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+            const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+            const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+            const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+            const uint c4 = c * 64u + lane16 * 4u;
+
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+                const uint xo = min(m, n_tok - 1u) * K4 + c4;
+                const f16vec4 x0 = xb.v[xo + 0u];
+                const f16vec4 x1 = xb.v[xo + 1u];
+                const f16vec4 x2 = xb.v[xo + 2u];
+                const f16vec4 x3 = xb.v[xo + 3u];
+                f16vec2 dp2 = w0.xy * x0.xy;
+                dp2 = fma(w0.zw, x0.zw, dp2);
+                dp2 = fma(w1.xy, x1.xy, dp2);
+                dp2 = fma(w1.zw, x1.zw, dp2);
+                dp2 = fma(w2.xy, x2.xy, dp2);
+                dp2 = fma(w2.zw, x2.zw, dp2);
+                dp2 = fma(w3.xy, x3.xy, dp2);
+                dp2 = fma(w3.zw, x3.zw, dp2);
+                acc[m] = fma(float(dp2.x + dp2.y), d, acc[m]);
+            }
+            qv = qv_n;
+            d  = d_n;
+        }
+
+        {
+            const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+            const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+            const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+            const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+            const uint c4 = (n_chunks - 1u) * 64u + lane16 * 4u;
+
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+                const uint xo = min(m, n_tok - 1u) * K4 + c4;
+                const f16vec4 x0 = xb.v[xo + 0u];
+                const f16vec4 x1 = xb.v[xo + 1u];
+                const f16vec4 x2 = xb.v[xo + 2u];
+                const f16vec4 x3 = xb.v[xo + 3u];
+                f16vec2 dp2 = w0.xy * x0.xy;
+                dp2 = fma(w0.zw, x0.zw, dp2);
+                dp2 = fma(w1.xy, x1.xy, dp2);
+                dp2 = fma(w1.zw, x1.zw, dp2);
+                dp2 = fma(w2.xy, x2.xy, dp2);
+                dp2 = fma(w2.zw, x2.zw, dp2);
+                dp2 = fma(w3.xy, x3.xy, dp2);
+                dp2 = fma(w3.zw, x3.zw, dp2);
+                acc[m] = fma(float(dp2.x + dp2.y), d, acc[m]);
+            }
+        }
+
+        const float out_sc = (pc.out_sc_va != 0ul) ? ConstBufF32(pc.out_sc_va).v[0] : 1.0;
+        CohBufF32   ob     = CohBufF32(pc.out_cur_va);
+        ConstBufF32 rb     = ConstBufF32(pc.res_va);
+
+        [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+            acc[m] += subgroupShuffleXor(acc[m], 1u);
+            acc[m] += subgroupShuffleXor(acc[m], 2u);
+            acc[m] += subgroupShuffleXor(acc[m], 4u);
+            acc[m] += subgroupShuffleXor(acc[m], 8u);
+            if (lane16 == 0u) {
+                if (m < pc.M) {
+                    const uint idx = m * pc.N + row;
+                    const float v  = (acc[m] + rb.v[idx]) * out_sc;
+                    ob.v[idx] = v;
+                    sh_ss[row_in_wg][m] = v * v;
+                } else {
+                    sh_ss[row_in_wg][m] = 0.0;
+                }
+            }
+        }
+    } else if (lane16 == 0u) {
+        [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+            sh_ss[row_in_wg][m] = 0.0;
+        }
+    }
+
+    if (pc.next_nw_va == 0ul || pc.out_norm_va == 0ul) return;
+
+    barrier();
+    if (tid < pc.M) {
+        float s = 0.0;
+        [[unroll]] for (uint r = 0u; r < 8u; ++r) s += sh_ss[r][tid];
+        CohBufF32(pc.ss_va).v[gl_WorkGroupID.x * 32u + tid] = s;
+    }
+
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    barrier();
+    const uint n_wgs = (pc.N + 7u) >> 3u; // NOTE: agx-cdm.cpp zeroes gl_NumWorkGroups -> derive from pc.N!
+    if (tid == 0u) {
+        uint prev = atomicAdd(CohBufU32(pc.done_cnt_va).v[0], 1u,
+                              gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                              gl_SemanticsAcquireRelease);
+        uint last = (prev + 1u == n_wgs) ? 1u : 0u;
+        if (last != 0u) {
+            atomicStore(CohBufU32(pc.done_cnt_va).v[0], 0u,
+                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        sh_is_last = last;
+    }
+    barrier();
+    if (sh_is_last == 0u) return;
+
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
+    CohBufF32 ssb = CohBufF32(pc.ss_va);
+    for (uint m = 0u; m < pc.M; ++m) {
+        float sum = 0.0;
+        for (uint w = tid; w < n_wgs; w += 128u) {
+            sum += ssb.v[w * 32u + m];
+        }
+        float s = subgroupAdd(sum);
+        if (lane == 0u) sh_ss[sg_id][0] = s;
+        barrier();
+        if (sg_id == 0u) {
+            float tot = subgroupAdd((lane < 4u) ? sh_ss[lane][0] : 0.0);
+            if (lane == 0u) sh_ir[m] = inversesqrt(tot / float(pc.N) + pc.rms_eps);
+        }
+        barrier();
+    }
+
+    const uint N4      = pc.N >> 2u;
+    const bool has_exp = (pc.export_norm_va != 0ul);
+    const bool has_f16 = (pc.out_norm_f16_va != 0ul);
+    ConstBufVec4 nwb   = ConstBufVec4(pc.next_nw_va);
+    CohBufVec4   cb4   = CohBufVec4(pc.out_cur_va);
+    BufVec4      nb4   = BufVec4(pc.out_norm_va);
+    BufVec4      eb4   = BufVec4(pc.export_norm_va);
+    BufF16Vec4   fb4   = BufF16Vec4(pc.out_norm_f16_va);
+    for (uint i4 = tid; i4 < N4; i4 += 128u) {
+        vec4 wv = nwb.v[i4];
+        for (uint m = 0u; m < pc.M; ++m) {
+            const uint off4 = m * N4 + i4;
+            vec4 ov = (cb4.v[off4] * sh_ir[m]) * wv;
+            nb4.v[off4] = ov;
+            if (has_exp) eb4.v[off4] = ov;
+            if (has_f16) fb4.v[off4] = f16vec4(ov);
+        }
+    }
+}
+
+#elif DSPARK_FUSED_MODE == 16
+// ============================================================================
+// Mode 16 (Wave 14): 128T (32 ActSGs/core!) Lock-Free Fused Coalesced W_qkv GEMV
+//                    + Head-Local Q/K RMSNorm + RoPE + [FWHT64/128] + F16/Q8_0 KV-Store!
+//   - Compiled with -DBATCH_CAP=4|5; requires head_dim == 128 (16 WGs = 128 rows / head)
+//   - Grid: (tot_rows / 8, 1, 1), Local: (128, 1, 1) [4 SGs, 2,052 B SRAM -> 32 ActSGs/core!]
+//   - Eliminates STRONG_USC barrier + separate qkv_rope dispatch on all 3 Draft layers!
+// ============================================================================
+#ifndef BATCH_CAP
+#define BATCH_CAP 4
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define QKV_SHARED_KV (1u << 0)
+#define QKV_HAS_ROPE  (1u << 1)
+#define QKV_ROPE_NEOX (1u << 2)
+#define QKV_FWHT_K    (1u << 3)
+#define QKV_FWHT_V    (1u << 4)
+#define QKV_KV_Q8_0   (1u << 5)
+#define QKV_K_IDS_I64 (1u << 6)
+#define QKV_V_IDS_I64 (1u << 7)
+#define QKV_FWHT64_K  (1u << 8)
+#define QKV_FWHT64_V  (1u << 9)
+
+layout(push_constant) uniform PushArgs {
+    uint64_t w_qkv_va;
+    uint64_t x_f16_va;
+    uint64_t qkv_raw_va;
+    uint64_t done_heads_va;
+    uint64_t q_norm_va;
+    uint64_t k_norm_va;
+    uint64_t inp_pos_va;
+    uint64_t rope_freq_va;
+    uint64_t q_out_va;
+    uint64_t k_store_va;
+    uint64_t v_store_va;
+    uint64_t k_idxs_va;
+    uint64_t v_idxs_va;
+    uint     M;
+    uint     K;
+    uint     tot_rows;
+    uint     n_head_q;
+    uint     n_head_kv;
+    uint     rope_n_dims;
+    uint     k_store_nb1_B;
+    uint     v_store_nb1_B;
+    uint     k_ids_nb0_B;
+    uint     v_ids_nb0_B;
+    uint     flags;
+    float    rms_eps;
+    float    theta_scale;
+    float    freq_scale;
+    float    attn_factor;
+    uint     pad0;
+} pc;
+
+shared float sh_h[4][128]; // 2,048 B: 4 parallel token streams per head (0 inter-SG barriers!)
+shared uint  sh_is_last;
+
+void fwht128_reg16(inout float reg[4], uint ln) {
+    const float sc = 0.08838834764831845;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
+    [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            float a = reg[k];
+            float b = subgroupShuffleXor(a, h);
+            reg[k] = ((ln & h) == 0u) ? (a + b) : (b - a);
+        }
+    }
+    float a0 = reg[0], a1 = reg[1], a2 = reg[2], a3 = reg[3];
+    float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+    reg[0] = b0 + b2; reg[1] = b1 + b3;
+    reg[2] = b0 - b2; reg[3] = b1 - b3;
+}
+
+void fwht64_reg16(inout float reg[4], uint ln) {
+    const float sc = 0.125;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
+    [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            float a = reg[k];
+            float b = subgroupShuffleXor(a, h);
+            reg[k] = ((ln & h) == 0u) ? (a + b) : (b - a);
+        }
+    }
+    float a0 = reg[0], a1 = reg[1], a2 = reg[2], a3 = reg[3];
+    reg[0] = a0 + a1; reg[1] = a0 - a1;
+    reg[2] = a2 + a3; reg[3] = a2 - a3;
+}
+
+void store_kv_head16(uint64_t row_va, uint head, bool kv_q8, uint sg_id, uint ln) {
+    if (!kv_q8) {
+        uint64_t h_va = row_va + uint64_t(head * 128u) * 2ul;
+        BufF16 hb = BufF16(h_va);
+        for (uint i = ln; i < 128u; i += 32u) {
+            hb.v[i] = float16_t(sh_h[sg_id][i]);
+        }
+    } else {
+        uint64_t h_va = row_va + uint64_t(head * 4u) * 34ul;
+        for (uint b = 0u; b < 4u; ++b) {
+            float val  = sh_h[sg_id][b * 32u + ln];
+            float amax = subgroupMax(abs(val));
+            float d    = amax * (1.0 / 127.0);
+            float id   = (d != 0.0) ? (1.0 / d) : 0.0;
+            int   q    = clamp(int(round(val * id)), -127, 127);
+            uint64_t bva = h_va + uint64_t(b) * 34ul;
+            if (ln == 0u) BufF16(bva).v[0] = float16_t(d);
+            int q_hi = subgroupShuffleXor(q, 1u);
+            if ((ln & 1u) == 0u) {
+                BufU16(bva + 2ul).v[ln >> 1u] =
+                    uint16_t((uint(q) & 0xFFu) | ((uint(q_hi) & 0xFFu) << 8u));
+            }
+        }
+    }
+}
+
+void main() {
+    const uint tid       = gl_LocalInvocationID.x;
+    const uint lane      = gl_SubgroupInvocationID; // 0..31
+    const uint sg_id     = gl_SubgroupID;           // 0..3
+    const uint row_in_wg = sg_id * 2u + (lane >> 4u);
+    const uint row       = gl_WorkGroupID.x * 8u + row_in_wg;
+    const uint lane16    = lane & 15u;
+    const uint d_slot    = lane16 >> 1u;
+    const uint n_chunks  = pc.K >> 8u;
+    const uint n_tok     = max(pc.M, 1u);
+
+    if (row < pc.tot_rows && n_chunks > 0u) {
+        const uint K4    = pc.K >> 2u;
+        const uint rchk0 = row * n_chunks;
+
+        AgxBufQ8_8Blk   wb = AgxBufQ8_8Blk(pc.w_qkv_va);
+        ConstBufF16Vec4 xb = ConstBufF16Vec4(pc.x_f16_va);
+
+        float acc[BATCH_CAP];
+        [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+            acc[m] = 0.0;
+        }
+
+        uvec4 qv = wb.blk[rchk0].qs[lane16];
+        float d  = float(unpackFloat2x16(uint(wb.blk[rchk0].d[d_slot])).x) * 128.0;
+
+        for (uint c = 0u; c + 1u < n_chunks; ++c) {
+            const uvec4 qv_n = wb.blk[rchk0 + c + 1u].qs[lane16];
+            const float d_n  = float(unpackFloat2x16(uint(wb.blk[rchk0 + c + 1u].d[d_slot])).x) * 128.0;
+
+            const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+            const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+            const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+            const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+            const uint c4 = c * 64u + lane16 * 4u;
+
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+                const uint xo = min(m, n_tok - 1u) * K4 + c4;
+                const f16vec4 x0 = xb.v[xo + 0u];
+                const f16vec4 x1 = xb.v[xo + 1u];
+                const f16vec4 x2 = xb.v[xo + 2u];
+                const f16vec4 x3 = xb.v[xo + 3u];
+                f16vec2 dp2 = w0.xy * x0.xy;
+                dp2 = fma(w0.zw, x0.zw, dp2);
+                dp2 = fma(w1.xy, x1.xy, dp2);
+                dp2 = fma(w1.zw, x1.zw, dp2);
+                dp2 = fma(w2.xy, x2.xy, dp2);
+                dp2 = fma(w2.zw, x2.zw, dp2);
+                dp2 = fma(w3.xy, x3.xy, dp2);
+                dp2 = fma(w3.zw, x3.zw, dp2);
+                acc[m] = fma(float(dp2.x + dp2.y), d, acc[m]);
+            }
+            qv = qv_n;
+            d  = d_n;
+        }
+
+        {
+            const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+            const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+            const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+            const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+            const uint c4 = (n_chunks - 1u) * 64u + lane16 * 4u;
+
+            [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+                const uint xo = min(m, n_tok - 1u) * K4 + c4;
+                const f16vec4 x0 = xb.v[xo + 0u];
+                const f16vec4 x1 = xb.v[xo + 1u];
+                const f16vec4 x2 = xb.v[xo + 2u];
+                const f16vec4 x3 = xb.v[xo + 3u];
+                f16vec2 dp2 = w0.xy * x0.xy;
+                dp2 = fma(w0.zw, x0.zw, dp2);
+                dp2 = fma(w1.xy, x1.xy, dp2);
+                dp2 = fma(w1.zw, x1.zw, dp2);
+                dp2 = fma(w2.xy, x2.xy, dp2);
+                dp2 = fma(w2.zw, x2.zw, dp2);
+                dp2 = fma(w3.xy, x3.xy, dp2);
+                dp2 = fma(w3.zw, x3.zw, dp2);
+                acc[m] = fma(float(dp2.x + dp2.y), d, acc[m]);
+            }
+        }
+
+        CohBufF32 qb = CohBufF32(pc.qkv_raw_va);
+        [[unroll]] for (uint m = 0u; m < uint(BATCH_CAP); ++m) {
+            acc[m] += subgroupShuffleXor(acc[m], 1u);
+            acc[m] += subgroupShuffleXor(acc[m], 2u);
+            acc[m] += subgroupShuffleXor(acc[m], 4u);
+            acc[m] += subgroupShuffleXor(acc[m], 8u);
+            if (lane16 == 0u && m < pc.M) {
+                qb.v[m * pc.tot_rows + row] = acc[m];
+            }
+        }
+    }
+
+    const uint h_idx = gl_WorkGroupID.x >> 4u; // 16 WGs = 128 rows = 1 head
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    barrier();
+    if (tid == 0u) {
+        const uint cnt_off = h_idx * 32u;
+        uint prev = atomicAdd(CohBufU32(pc.done_heads_va).v[cnt_off], 1u,
+                              gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                              gl_SemanticsAcquireRelease);
+        uint last = (prev + 1u == 16u) ? 1u : 0u;
+        if (last != 0u) {
+            atomicStore(CohBufU32(pc.done_heads_va).v[cnt_off], 0u,
+                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        sh_is_last = last;
+    }
+    barrier();
+    if (sh_is_last == 0u) return;
+
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
+    const uint Hq        = pc.n_head_q;
+    const uint Hkv       = pc.n_head_kv;
+    const bool is_q      = (h_idx < Hq);
+    const bool is_k      = (!is_q && h_idx < Hq + Hkv);
+    const uint head      = is_q ? h_idx : (is_k ? (h_idx - Hq) : (h_idx - Hq - Hkv));
+    const bool shared_kv = (pc.flags & QKV_SHARED_KV) != 0u;
+    const bool kv_q8     = (pc.flags & QKV_KV_Q8_0) != 0u;
+
+    // 4 SGs process all M tokens of this head in parallel (0 inter-SG barriers!)
+    for (uint tok = sg_id; tok < pc.M; tok += 4u) {
+        const uint64_t src_va = pc.qkv_raw_va + uint64_t(tok * pc.tot_rows + h_idx * 128u) * 4ul;
+
+        // 1. Load + RMSNorm (Q, K, or shared_kv V)
+        const bool do_norm = is_q || is_k || shared_kv;
+        const uint64_t nw_va = is_q ? pc.q_norm_va : (is_k ? pc.k_norm_va : 0ul);
+        float ss = 0.0;
+        for (uint i = lane; i < 128u; i += 32u) {
+            float x = CohBufF32(src_va).v[i];
+            sh_h[sg_id][i] = x;
+            ss += x * x;
+        }
+        if (do_norm) {
+            float ir = inversesqrt(subgroupAdd(ss) * (1.0 / 128.0) + pc.rms_eps);
+            for (uint i = lane; i < 128u; i += 32u) {
+                float v = sh_h[sg_id][i] * ir;
+                if (nw_va != 0ul) v *= ConstBufF32(nw_va).v[i];
+                sh_h[sg_id][i] = v;
+            }
+        }
+        subgroupMemoryBarrierShared();
+
+        // 2. RoPE (Q & K only)
+        if ((is_q || is_k) && (pc.flags & QKV_HAS_ROPE) != 0u) {
+            const bool  is_neox = (pc.flags & QKV_ROPE_NEOX) != 0u;
+            const uint  half_r  = pc.rope_n_dims >> 1u;
+            const float pos     = float(ConstBufI32(pc.inp_pos_va).v[tok]);
+            for (uint pair = lane; pair < half_r; pair += 32u) {
+                uint i0 = is_neox ? pair : (2u * pair);
+                uint i1 = is_neox ? (pair + half_r) : (2u * pair + 1u);
+                float freq = pow(pc.theta_scale, float(pair)) * pc.freq_scale;
+                if (pc.rope_freq_va != 0ul) freq /= ConstBufF32(pc.rope_freq_va).v[pair];
+                float theta = pos * freq;
+                float ct = cos(theta) * pc.attn_factor;
+                float st = sin(theta) * pc.attn_factor;
+                float x0 = sh_h[sg_id][i0];
+                float x1 = sh_h[sg_id][i1];
+                sh_h[sg_id][i0] = x0 * ct - x1 * st;
+                sh_h[sg_id][i1] = x0 * st + x1 * ct;
+            }
+            subgroupMemoryBarrierShared();
+        }
+
+        // 3. Optional FWHT128 / FWHT64
+        const bool do_fwht128 = (is_q || is_k) ? ((pc.flags & QKV_FWHT_K) != 0u) : ((pc.flags & QKV_FWHT_V) != 0u);
+        const bool do_fwht64  = (is_q || is_k) ? ((pc.flags & QKV_FWHT64_K) != 0u) : ((pc.flags & QKV_FWHT64_V) != 0u);
+        if (do_fwht128 || do_fwht64) {
+            float reg[4];
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] = sh_h[sg_id][k * 32u + lane];
+            if (do_fwht64) fwht64_reg16(reg, lane);
+            else           fwht128_reg16(reg, lane);
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) sh_h[sg_id][k * 32u + lane] = reg[k];
+            subgroupMemoryBarrierShared();
+        }
+
+        // 4. Write Q out OR store K/V into cache via SET_ROWS index
+        if (is_q) {
+            const uint64_t dst_va = pc.q_out_va + uint64_t((tok * Hq + head) * 128u) * 4ul;
+            BufF32 db = BufF32(dst_va);
+            for (uint i = lane; i < 128u; i += 32u) {
+                db.v[i] = sh_h[sg_id][i];
+            }
+        } else {
+            const bool ids_i64 = is_k ? ((pc.flags & QKV_K_IDS_I64) != 0u) : ((pc.flags & QKV_V_IDS_I64) != 0u);
+            const uint64_t iva = is_k ? pc.k_idxs_va : pc.v_idxs_va;
+            const uint     nb0 = is_k ? pc.k_ids_nb0_B : pc.v_ids_nb0_B;
+            const uint64_t iv_tok = iva + uint64_t(tok) * uint64_t(nb0);
+            int64_t dst_row = ids_i64 ? ConstBufI64(iv_tok).v[0] : int64_t(ConstBufI32(iv_tok).v[0]);
+            if (dst_row >= 0l) {
+                const uint64_t st_va  = is_k ? pc.k_store_va    : pc.v_store_va;
+                const uint     st_nb1 = is_k ? pc.k_store_nb1_B : pc.v_store_nb1_B;
+                store_kv_head16(st_va + uint64_t(dst_row) * uint64_t(st_nb1), head, kv_q8, sg_id, lane);
+            }
+
+            // If QKV_SHARED_KV (no separate wv), also produce V head (unweighted RMSNorm + V-FWHT -> v_store)!
+            if (is_k && shared_kv) {
+                float ss_v = 0.0;
+                for (uint i = lane; i < 128u; i += 32u) {
+                    float x = CohBufF32(src_va).v[i];
+                    sh_h[sg_id][i] = x;
+                    ss_v += x * x;
+                }
+                float ir_v = inversesqrt(subgroupAdd(ss_v) * (1.0 / 128.0) + pc.rms_eps);
+                for (uint i = lane; i < 128u; i += 32u) {
+                    sh_h[sg_id][i] *= ir_v;
+                }
+                subgroupMemoryBarrierShared();
+
+                const bool v_fwht128 = (pc.flags & QKV_FWHT_V) != 0u;
+                const bool v_fwht64  = (pc.flags & QKV_FWHT64_V) != 0u;
+                if (v_fwht128 || v_fwht64) {
+                    float reg[4];
+                    [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] = sh_h[sg_id][k * 32u + lane];
+                    if (v_fwht64) fwht64_reg16(reg, lane);
+                    else          fwht128_reg16(reg, lane);
+                    [[unroll]] for (uint k = 0u; k < 4u; ++k) sh_h[sg_id][k * 32u + lane] = reg[k];
+                    subgroupMemoryBarrierShared();
+                }
+
+                const bool v_i64 = (pc.flags & QKV_V_IDS_I64) != 0u;
+                const uint64_t viv = pc.v_idxs_va + uint64_t(tok) * uint64_t(pc.v_ids_nb0_B);
+                int64_t v_dst = v_i64 ? ConstBufI64(viv).v[0] : int64_t(ConstBufI32(viv).v[0]);
+                if (v_dst >= 0l) {
+                    store_kv_head16(pc.v_store_va + uint64_t(v_dst) * uint64_t(pc.v_store_nb1_B), head, kv_q8, sg_id, lane);
+                }
+            }
+        }
     }
 }
 #endif

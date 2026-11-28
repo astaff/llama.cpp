@@ -161,6 +161,45 @@ bool agx_moe_dispatch_fused_situ_down(agx_moe_runner *           runner,
                                       const agx_moe_stage_args & args,
                                       agx_barrier_mode           post_barrier = AGX_BARRIER_STRONG_USC);
 
+// Wave 14 prefill helpers: overlapped F32->F16 X pre-conversion, split down-reduce,
+// and fused BF16 down-reduce + static ffn_post_conv.
+bool agx_moe_dispatch_cvt_x_f16(agx_moe_runner * r,
+                                agx_cdm_stream * stream,
+                                uint64_t         ffn_x_va,
+                                uint32_t         n_tokens,
+                                uint32_t         n_embd,
+                                agx_barrier_mode post_barrier = AGX_BARRIER_STRONG_USC);
+
+bool agx_moe_dispatch_fused_prefill_opt(agx_moe_runner *           r,
+                                        agx_cdm_stream *           stream,
+                                        const agx_moe_stage_args & args,
+                                        bool                       preconverted_x_f16,
+                                        bool                       skip_down_reduce,
+                                        agx_barrier_mode           post_barrier = AGX_BARRIER_STRONG_USC);
+
+bool agx_moe_dispatch_down_reduce_bf16_sconv(agx_moe_runner * r,
+                                             agx_cdm_stream * stream,
+                                             uint64_t         topk_ids_va,
+                                             uint64_t         topk_w_va,
+                                             uint64_t         past_va,
+                                             uint64_t         w_va,
+                                             uint64_t         cell_va,
+                                             uint64_t         post_add_va,
+                                             uint64_t         dst_va,
+                                             uint32_t         n_t,
+                                             uint32_t         n_ch,
+                                             uint32_t         top_k,
+                                             uint32_t         n_expert,
+                                             uint32_t         ids_row_stride,
+                                             float            exp_scale0,
+                                             uint32_t         past_nb1,
+                                             uint32_t         w_nb1,
+                                             float            res_scale,
+                                             float            res_bias,
+                                             uint32_t         cell_n_slots,
+                                             uint32_t         cell_slot_nb1,
+                                             agx_barrier_mode post_barrier = AGX_BARRIER_STRONG_USC);
+
 // Generic ggml `GGML_OP_MUL_MAT_ID` dispatch helper for `agx-graph-exec.cpp` / `test-backend-ops`.
 bool agx_moe_supports_mul_mat_id(const struct ggml_tensor * dst);
 bool agx_moe_dispatch_mul_mat_id(agx_moe_runner *           runner,

@@ -1876,6 +1876,402 @@ struct ctrl_norm_cat_push {
 };
 static_assert(sizeof(ctrl_norm_cat_push) <= AGX_MAX_PUSH_BYTES, "ctrl_norm_cat_push > 256B");
 
+// Wave 14 Fused 2-Wave Native-FP32 8x8 Coopmat `control()` Kernels:
+//   Wave 1 (`k_glsl_ctrl_norm_down`): per-token RMSNorm(cur) + RMSNorm(msg) + W_down -> SLC-pinned gate[rank, M]
+//   Wave 2 (`k_glsl_ctrl_up_mix`):    W_forget & W_gain (from sh_gate) + inline mix + optional trailing weighted RMSNorm
+// Eliminates 96 STRONG_USC barriers, 288 dispatches, and ~25.3 GB streaming DRAM on pp2048!
+// Grid: (ceil(n_tokens / 16), 1, 1), Local: (128, 1, 1).
+static const char * k_glsl_ctrl_norm_down = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer ConstBufF32  { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly  buffer ConstBufVec2 { vec2  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly  buffer ConstBufVec4 { vec4  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer BufF32W      { float v[]; };
+
+layout(push_constant, scalar) uniform PushArgs {
+    uint64_t cur_va;
+    uint64_t msg_va;
+    uint64_t w_down_va;
+    uint64_t gate_va;
+    uint     n_embd;
+    uint     rank;
+    uint     n_tokens;
+    float    eps;
+    uint     cur_nb0;
+    uint     cur_nb1;
+    uint     msg_nb0;
+    uint     msg_nb1;
+} pc;
+
+shared float sh_inv[32];
+shared float sh_x[32 * 17];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg  = tid >> 5u;
+    const uint ln  = tid & 31u;
+    const uint t0  = gl_WorkGroupID.x * 16u;
+    if (t0 >= pc.n_tokens) return;
+
+    const uint D     = pc.n_embd;
+    const uint R     = pc.rank;
+    const uint D4    = D >> 2u;
+    const uint c_nb0 = (pc.cur_nb0 > 0u) ? pc.cur_nb0 : 1u;
+    const uint c_nb1 = (pc.cur_nb1 > 0u) ? pc.cur_nb1 : D;
+    const uint m_nb0 = (pc.msg_nb0 > 0u) ? pc.msg_nb0 : 1u;
+    const uint m_nb1 = (pc.msg_nb1 > 0u) ? pc.msg_nb1 : D;
+
+    const bool cur_v4 = (c_nb0 == 1u) && ((c_nb1 & 3u) == 0u) && ((pc.cur_va & 15ul) == 0ul);
+    const bool msg_v4 = (m_nb0 == 1u) && ((m_nb1 & 3u) == 0u) && ((pc.msg_va & 15ul) == 0ul);
+
+    [[dont_unroll]] for (uint ti = 0u; ti < 4u; ++ti) {
+        const uint mt  = sg * 4u + ti;
+        const uint tok = t0 + mt;
+        float ss_c = 0.0;
+        float ss_m = 0.0;
+        if (tok < pc.n_tokens) {
+            if (cur_v4) {
+                ConstBufVec4 cb = ConstBufVec4(pc.cur_va + uint64_t(tok * c_nb1) * 4ul);
+                for (uint i4 = ln; i4 < D4; i4 += 32u) {
+                    vec4 x = cb.v[i4];
+                    ss_c += dot(x, x);
+                }
+            } else {
+                ConstBufF32 cb = ConstBufF32(pc.cur_va + uint64_t(tok * c_nb1) * 4ul);
+                for (uint d = ln; d < D; d += 32u) {
+                    float x = cb.v[d * c_nb0];
+                    ss_c += x * x;
+                }
+            }
+            if (msg_v4) {
+                ConstBufVec4 mb = ConstBufVec4(pc.msg_va + uint64_t(tok * m_nb1) * 4ul);
+                for (uint i4 = ln; i4 < D4; i4 += 32u) {
+                    vec4 x = mb.v[i4];
+                    ss_m += dot(x, x);
+                }
+            } else {
+                ConstBufF32 mb = ConstBufF32(pc.msg_va + uint64_t(tok * m_nb1) * 4ul);
+                for (uint d = ln; d < D; d += 32u) {
+                    float x = mb.v[d * m_nb0];
+                    ss_m += x * x;
+                }
+            }
+        }
+        ss_c = subgroupAdd(ss_c);
+        ss_m = subgroupAdd(ss_m);
+        if (ln == 0u) {
+            sh_inv[mt]       = (tok < pc.n_tokens) ? inversesqrt(ss_c / float(D) + pc.eps) : 0.0;
+            sh_inv[16u + mt] = (tok < pc.n_tokens) ? inversesqrt(ss_m / float(D) + pc.eps) : 0.0;
+        }
+    }
+    barrier();
+
+    const uint lr        = ((ln >> 1u) & 3u) | ((ln >> 2u) & 4u);
+    const uint lc0       = ((ln & 1u) << 1u) | ((ln >> 1u) & 4u);
+    const uint mt_ld     = tid >> 3u;
+    const uint dk4       = tid & 7u;
+    const uint tok_ld    = t0 + mt_ld;
+    const bool tok_ld_ok = (tok_ld < pc.n_tokens);
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C00 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C01 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C10 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C11 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+    const uint r0       = sg * 8u + lr;
+    const uint r1       = (4u + sg) * 8u + lr;
+    const bool r0_ok    = (r0 < R);
+    const bool r1_ok    = (r1 < R);
+    const uint w_row_v2 = D;
+    ConstBufVec2 wb     = ConstBufVec2(pc.w_down_va);
+
+    [[dont_unroll]] for (uint half_i = 0u; half_i < 2u; ++half_i) {
+        const uint64_t src_va = (half_i == 0u) ? pc.cur_va : pc.msg_va;
+        const uint     s_nb0  = (half_i == 0u) ? c_nb0 : m_nb0;
+        const uint     s_nb1  = (half_i == 0u) ? c_nb1 : m_nb1;
+        const bool     is_v4  = (half_i == 0u) ? cur_v4 : msg_v4;
+        const float    inv_s  = sh_inv[half_i * 16u + mt_ld];
+        const uint     w_half = half_i * (D >> 1u);
+
+        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
+            if (d0 != 0u || half_i != 0u) {
+                barrier();
+            }
+            const uint dc = d0 + (dk4 << 2u);
+            vec4 xv = vec4(0.0);
+            if (tok_ld_ok && dc < D) {
+                if (is_v4) {
+                    xv = ConstBufVec4(src_va + uint64_t(tok_ld * s_nb1) * 4ul).v[dc >> 2u] * inv_s;
+                } else {
+                    ConstBufF32 sf = ConstBufF32(src_va + uint64_t(tok_ld * s_nb1) * 4ul);
+                    xv = vec4(sf.v[(dc + 0u) * s_nb0], sf.v[(dc + 1u) * s_nb0],
+                              sf.v[(dc + 2u) * s_nb0], sf.v[(dc + 3u) * s_nb0]) * inv_s;
+                }
+            }
+            const uint sh_k = dk4 << 2u;
+            sh_x[(sh_k + 0u) * 17u + mt_ld] = xv.x;
+            sh_x[(sh_k + 1u) * 17u + mt_ld] = xv.y;
+            sh_x[(sh_k + 2u) * 17u + mt_ld] = xv.z;
+            sh_x[(sh_k + 3u) * 17u + mt_ld] = xv.w;
+            barrier();
+
+            const uint k_lim = min(32u, D - d0);
+            [[dont_unroll]] for (uint kk = 0u; kk < k_lim; kk += 8u) {
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1;
+                coopMatLoad(B0, sh_x, kk * 17u + 0u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B1, sh_x, kk * 17u + 8u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+
+                const uint col_v2 = w_half + ((d0 + kk + lc0) >> 1u);
+                if (r0_ok) {
+                    vec2 wp = wb.v[r0 * w_row_v2 + col_v2];
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> A0;
+                    A0[0] = wp.x; A0[1] = wp.y;
+                    C00 = coopMatMulAdd(A0, B0, C00);
+                    C01 = coopMatMulAdd(A0, B1, C01);
+                }
+                if (r1_ok) {
+                    vec2 wp = wb.v[r1 * w_row_v2 + col_v2];
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> A1;
+                    A1[0] = wp.x; A1[1] = wp.y;
+                    C10 = coopMatMulAdd(A1, B0, C10);
+                    C11 = coopMatMulAdd(A1, B1, C11);
+                }
+            }
+        }
+    }
+
+    BufF32W gb = BufF32W(pc.gate_va);
+    const uint m0 = t0 + lc0;
+    const uint m1 = m0 + 1u;
+    const uint m2 = t0 + 8u + lc0;
+    const uint m3 = m2 + 1u;
+    if (r0_ok) {
+        if (m0 < pc.n_tokens) gb.v[m0 * R + r0] = C00[0];
+        if (m1 < pc.n_tokens) gb.v[m1 * R + r0] = C00[1];
+        if (m2 < pc.n_tokens) gb.v[m2 * R + r0] = C01[0];
+        if (m3 < pc.n_tokens) gb.v[m3 * R + r0] = C01[1];
+    }
+    if (r1_ok) {
+        if (m0 < pc.n_tokens) gb.v[m0 * R + r1] = C10[0];
+        if (m1 < pc.n_tokens) gb.v[m1 * R + r1] = C10[1];
+        if (m2 < pc.n_tokens) gb.v[m2 * R + r1] = C11[0];
+        if (m3 < pc.n_tokens) gb.v[m3 * R + r1] = C11[1];
+    }
+}
+)GLSL";
+
+struct ctrl_norm_down_push {
+    uint64_t cur_va, msg_va, w_down_va, gate_va;
+    uint32_t n_embd, rank, n_tokens;
+    float    eps;
+    uint32_t cur_nb0, cur_nb1, msg_nb0, msg_nb1;
+};
+static_assert(sizeof(ctrl_norm_down_push) <= AGX_MAX_PUSH_BYTES, "ctrl_norm_down_push > 256B");
+
+static const char * k_glsl_ctrl_up_mix = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer ConstBufF32  { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly buffer ConstBufVec2 { vec2  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)           buffer BufF32RW     { float v[]; };
+
+layout(push_constant, scalar) uniform PushArgs {
+    uint64_t cur_va;
+    uint64_t msg_va;
+    uint64_t gate_va;
+    uint64_t w_forget_va;
+    uint64_t w_gain_va;
+    uint64_t norm_w_va;
+    uint64_t out_va;
+    uint     n_embd;
+    uint     rank;
+    uint     n_tokens;
+    float    eps_norm;
+    uint     cur_nb0;
+    uint     cur_nb1;
+    uint     msg_nb0;
+    uint     msg_nb1;
+} pc;
+
+shared float sh_gate[64 * 17];
+shared float sh_ss[4 * 16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg  = tid >> 5u;
+    const uint ln  = tid & 31u;
+    const uint t0  = gl_WorkGroupID.x * 16u;
+    if (t0 >= pc.n_tokens) return;
+
+    const uint D     = pc.n_embd;
+    const uint R     = pc.rank;
+    const uint R2    = R >> 1u;
+    const uint c_nb0 = (pc.cur_nb0 > 0u) ? pc.cur_nb0 : 1u;
+    const uint c_nb1 = (pc.cur_nb1 > 0u) ? pc.cur_nb1 : D;
+    const uint m_nb0 = (pc.msg_nb0 > 0u) ? pc.msg_nb0 : 1u;
+    const uint m_nb1 = (pc.msg_nb1 > 0u) ? pc.msg_nb1 : D;
+
+    ConstBufF32 gb = ConstBufF32(pc.gate_va);
+    [[dont_unroll]] for (uint mt = sg; mt < 16u; mt += 4u) {
+        const uint tok    = t0 + mt;
+        const bool tok_ok = (tok < pc.n_tokens);
+        const uint row_b  = tok * R;
+        for (uint r = ln; r < R; r += 32u) {
+            sh_gate[r * 17u + mt] = tok_ok ? gb.v[row_b + r] : 0.0;
+        }
+    }
+    barrier();
+
+    const uint lr  = ((ln >> 1u) & 3u) | ((ln >> 2u) & 4u);
+    const uint lc0 = ((ln & 1u) << 1u) | ((ln >> 1u) & 4u);
+    const uint m0  = t0 + lc0;
+    const uint m1  = m0 + 1u;
+    const uint m2  = t0 + 8u + lc0;
+    const uint m3  = m2 + 1u;
+    const bool ok0 = (m0 < pc.n_tokens);
+    const bool ok1 = (m1 < pc.n_tokens);
+    const bool ok2 = (m2 < pc.n_tokens);
+    const bool ok3 = (m3 < pc.n_tokens);
+
+    ConstBufVec2 wf = ConstBufVec2(pc.w_forget_va);
+    ConstBufVec2 wg = ConstBufVec2(pc.w_gain_va);
+    ConstBufF32  cb = ConstBufF32(pc.cur_va);
+    ConstBufF32  mb = ConstBufF32(pc.msg_va);
+    BufF32RW     ob = BufF32RW(pc.out_va);
+
+    const uint c_b0 = m0 * c_nb1, c_b1 = m1 * c_nb1, c_b2 = m2 * c_nb1, c_b3 = m3 * c_nb1;
+    const uint m_b0 = m0 * m_nb1, m_b1 = m1 * m_nb1, m_b2 = m2 * m_nb1, m_b3 = m3 * m_nb1;
+    const uint o_b0 = m0 * D,     o_b1 = m1 * D,     o_b2 = m2 * D,     o_b3 = m3 * D;
+
+    float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0, ss3 = 0.0;
+
+    [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
+        const uint d    = d0 + sg * 8u + lr;
+        const bool d_ok = (d < D);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> F0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> F1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> G0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> G1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+        const uint w_row = d * R2;
+        [[dont_unroll]] for (uint r8 = 0u; r8 < R; r8 += 8u) {
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1;
+            coopMatLoad(B0, sh_gate, r8 * 17u + 0u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(B1, sh_gate, r8 * 17u + 8u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+
+            const uint w_idx = w_row + ((r8 + lc0) >> 1u);
+            vec2 fp = d_ok ? wf.v[w_idx] : vec2(0.0);
+            vec2 gp = d_ok ? wg.v[w_idx] : vec2(0.0);
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Af, Ag;
+            Af[0] = fp.x; Af[1] = fp.y;
+            Ag[0] = gp.x; Ag[1] = gp.y;
+
+            F0 = coopMatMulAdd(Af, B0, F0);
+            F1 = coopMatMulAdd(Af, B1, F1);
+            G0 = coopMatMulAdd(Ag, B0, G0);
+            G1 = coopMatMulAdd(Ag, B1, G1);
+        }
+
+        if (d_ok) {
+            const uint c_off = d * c_nb0;
+            const uint m_off = d * m_nb0;
+            if (ok0) {
+                float c = cb.v[c_b0 + c_off];
+                float m = mb.v[m_b0 + m_off];
+                float y = (c - tanh(F0[0]) * c) + tanh(G0[0]) * m;
+                ob.v[o_b0 + d] = y;
+                ss0 += y * y;
+            }
+            if (ok1) {
+                float c = cb.v[c_b1 + c_off];
+                float m = mb.v[m_b1 + m_off];
+                float y = (c - tanh(F0[1]) * c) + tanh(G0[1]) * m;
+                ob.v[o_b1 + d] = y;
+                ss1 += y * y;
+            }
+            if (ok2) {
+                float c = cb.v[c_b2 + c_off];
+                float m = mb.v[m_b2 + m_off];
+                float y = (c - tanh(F1[0]) * c) + tanh(G1[0]) * m;
+                ob.v[o_b2 + d] = y;
+                ss2 += y * y;
+            }
+            if (ok3) {
+                float c = cb.v[c_b3 + c_off];
+                float m = mb.v[m_b3 + m_off];
+                float y = (c - tanh(F1[1]) * c) + tanh(G1[1]) * m;
+                ob.v[o_b3 + d] = y;
+                ss3 += y * y;
+            }
+        }
+    }
+
+    if (pc.norm_w_va != 0ul) {
+        ss0 += subgroupShuffleXor(ss0, 2u); ss0 += subgroupShuffleXor(ss0, 4u); ss0 += subgroupShuffleXor(ss0, 16u);
+        ss1 += subgroupShuffleXor(ss1, 2u); ss1 += subgroupShuffleXor(ss1, 4u); ss1 += subgroupShuffleXor(ss1, 16u);
+        ss2 += subgroupShuffleXor(ss2, 2u); ss2 += subgroupShuffleXor(ss2, 4u); ss2 += subgroupShuffleXor(ss2, 16u);
+        ss3 += subgroupShuffleXor(ss3, 2u); ss3 += subgroupShuffleXor(ss3, 4u); ss3 += subgroupShuffleXor(ss3, 16u);
+        if (lr == 0u) {
+            sh_ss[sg * 16u + lc0]       = ss0;
+            sh_ss[sg * 16u + lc0 + 1u]  = ss1;
+            sh_ss[sg * 16u + 8u + lc0]  = ss2;
+            sh_ss[sg * 16u + 9u + lc0]  = ss3;
+        }
+        barrier();
+        if (tid < 16u) {
+            float tot = sh_ss[tid] + sh_ss[16u + tid] + sh_ss[32u + tid] + sh_ss[48u + tid];
+            sh_ss[tid] = inversesqrt(tot / float(D) + pc.eps_norm);
+        }
+        barrier();
+
+        const float sc0 = sh_ss[lc0];
+        const float sc1 = sh_ss[lc0 + 1u];
+        const float sc2 = sh_ss[8u + lc0];
+        const float sc3 = sh_ss[9u + lc0];
+        ConstBufF32 nwb = ConstBufF32(pc.norm_w_va);
+        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
+            const uint d = d0 + sg * 8u + lr;
+            if (d < D) {
+                const float nw = nwb.v[d];
+                if (ok0) ob.v[o_b0 + d] = (ob.v[o_b0 + d] * sc0) * nw;
+                if (ok1) ob.v[o_b1 + d] = (ob.v[o_b1 + d] * sc1) * nw;
+                if (ok2) ob.v[o_b2 + d] = (ob.v[o_b2 + d] * sc2) * nw;
+                if (ok3) ob.v[o_b3 + d] = (ob.v[o_b3 + d] * sc3) * nw;
+            }
+        }
+    }
+}
+)GLSL";
+
+struct ctrl_up_mix_push {
+    uint64_t cur_va, msg_va, gate_va, w_forget_va, w_gain_va, norm_w_va, out_va;
+    uint32_t n_embd, rank, n_tokens;
+    float    eps_norm;
+    uint32_t cur_nb0, cur_nb1, msg_nb0, msg_nb1;
+};
+static_assert(sizeof(ctrl_up_mix_push) <= AGX_MAX_PUSH_BYTES, "ctrl_up_mix_push > 256B");
+
 // Fused Inkling 2 `mix()` depth-mix attention (+ optional CONCAT & inline RMS_NORM on extra state):
 //   if extra_va != 0: state S-1 comes from extra_va (optionally RMS-normalized inline with extra_eps),
 //                     while states 0..S-2 come from states_va (eliminating CONCAT + RMS_NORM!).

@@ -31,6 +31,52 @@
 
 #include "agx-graph-shaders.h"
 
+// Wave 14 internal MoE prefill fusion helpers (defined in agx-moe.cpp)
+bool agx_moe_dispatch_cvt_x_f16(agx_moe_runner * r,
+                                agx_cdm_stream * stream,
+                                uint64_t         ffn_x_va,
+                                uint32_t         n_tokens,
+                                uint32_t         n_embd,
+                                agx_barrier_mode post_barrier);
+bool agx_moe_dispatch_fused_prefill_opt(agx_moe_runner *           r,
+                                        agx_cdm_stream *           stream,
+                                        const agx_moe_stage_args & args,
+                                        bool                       preconverted_x_f16,
+                                        bool                       skip_down_reduce,
+                                        agx_barrier_mode           post_barrier);
+bool agx_moe_dispatch_down_reduce_bf16_sconv(agx_moe_runner * r,
+                                             agx_cdm_stream * stream,
+                                             uint64_t         topk_ids_va,
+                                             uint64_t         topk_w_va,
+                                             uint64_t         past_va,
+                                             uint64_t         w_va,
+                                             uint64_t         cell_va,
+                                             uint64_t         post_add_va,
+                                             uint64_t         dst_va,
+                                             uint32_t         n_t,
+                                             uint32_t         n_ch,
+                                             uint32_t         top_k,
+                                             uint32_t         n_expert,
+                                             uint32_t         ids_row_stride,
+                                             float            exp_scale0,
+                                             uint32_t         past_nb1,
+                                             uint32_t         w_nb1,
+                                             float            res_scale,
+                                             float            res_bias,
+                                             uint32_t         cell_n_slots,
+                                             uint32_t         cell_slot_nb1,
+                                             agx_barrier_mode post_barrier);
+
+struct agx_moe_reduce_sconv_payload {
+    uint64_t topk_ids_va, topk_w_va, past_va, w_va, cell_va, post_add_va, dst_va;
+    uint32_t n_t, n_ch, top_k, n_expert, ids_row_stride;
+    float    exp_scale0;
+    uint32_t past_nb1, w_nb1;
+    float    res_scale, res_bias;
+    uint32_t cell_n_slots, cell_slot_nb1;
+};
+static_assert(sizeof(agx_moe_reduce_sconv_payload) <= 160u, "agx_moe_reduce_sconv_payload > 160B");
+
 // ============================================================================
 // Graph Executor State & Lazy Kernel Compilation
 // ============================================================================
@@ -178,6 +224,8 @@ enum agx_exec_kind : uint8_t {
     ITEM_SOFTCAP,
     ITEM_CTRL_NORM_CAT,
     ITEM_CTRL_MIX,
+    ITEM_CTRL_NORM_DOWN,
+    ITEM_CTRL_UP_MIX,
     ITEM_ROW_REDUCE,
     ITEM_BIN_OP,
     ITEM_MIX_ATTN,
@@ -189,7 +237,9 @@ enum agx_exec_kind : uint8_t {
     ITEM_REL_BIAS,
     ITEM_REL_SAVE_TMP,
     ITEM_DSPARK_MARKOV_W4,
+    ITEM_MOE_CVT_X,
     ITEM_FUSED_MOE,
+    ITEM_MOE_REDUCE_SCONV,
     ITEM_FA_MASK_BOUNDS,
     ITEM_FLASH_ATTN,
     ITEM_GEMM_REDIRECT,
@@ -265,6 +315,8 @@ struct agx_graph_exec_state {
     const agx_kernel * k_add_id              = nullptr;
     const agx_kernel * k_ctrl_mix            = nullptr;
     const agx_kernel * k_ctrl_norm_cat       = nullptr;
+    const agx_kernel * k_ctrl_norm_down      = nullptr;
+    const agx_kernel * k_ctrl_up_mix         = nullptr;
     const agx_kernel * k_mix_attn            = nullptr;
     const agx_kernel * k_moe_wsum            = nullptr;
     const agx_kernel * k_prep_norm_fwht_store = nullptr;
@@ -289,6 +341,8 @@ struct agx_graph_exec_state {
     size_t                      redirect_tmp_cap_B = 0;
     agx_bo *                    ctrl_pipe_bo   = nullptr;
     size_t                      ctrl_pipe_cap_B = 0;
+    agx_bo *                    ctrl_gate_bo   = nullptr;
+    size_t                      ctrl_gate_cap_B = 0;
     agx_graph_exec_stats        stats          = {};
     bool                        initialized    = false;
     bool                        precompiled_llm = false;
@@ -319,6 +373,8 @@ static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
         st->k_add_id               = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_add_id",               k_glsl_add_id,               opts);
         st->k_ctrl_mix             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_mix",             k_glsl_ctrl_mix,             opts);
         st->k_ctrl_norm_cat        = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_cat",        k_glsl_ctrl_norm_cat,        opts);
+        st->k_ctrl_norm_down       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_down_w14",   k_glsl_ctrl_norm_down,       opts);
+        st->k_ctrl_up_mix          = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_up_mix_w14",      k_glsl_ctrl_up_mix,          opts);
         st->k_mix_attn             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_mix_attn_w12",          k_glsl_mix_attn,             opts);
         st->k_moe_wsum             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_moe_wsum",             k_glsl_moe_wsum,             opts);
         st->k_prep_norm_fwht_store = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_prep_norm_fwht_store", k_glsl_prep_norm_fwht_store, opts);
@@ -331,6 +387,7 @@ static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
                                       st->k_softmax && st->k_get_rows && st->k_set_rows && st->k_concat_pad &&
                                       st->k_ssm_conv && st->k_rope && st->k_topk_argsort && st->k_glu &&
                                       st->k_add_id && st->k_ctrl_mix && st->k_ctrl_norm_cat &&
+                                      st->k_ctrl_norm_down && st->k_ctrl_up_mix &&
                                       st->k_mix_attn && st->k_moe_wsum && st->k_prep_norm_fwht_store &&
                                       st->k_full_shortconv && st->k_sconv_prep_store &&
                                       st->k_router_topk_norm && st->k_rel_bias_gather && st->k_fa_mask_bounds);
@@ -780,8 +837,11 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
                 exec_nd.push_back(nd);
             }
         }
+        constexpr int64_t k_ctrl_fused_min_m = 768;
         size_t n_ctrl_cand = 0u;
         size_t m1 = 0u, m2 = 0u, m3 = 0u, m7 = 0u;
+        bool any_ctrl_fused = false;
+        bool all_ctrl_fused = true;
         for (size_t e = 0; e + 10u < exec_nd.size(); ++e) {
             const struct ggml_tensor * nd = exec_nd[e];
             if (nd->op != GGML_OP_CONCAT || nd->ne[1] != 2 || nd->ne[3] != 1) continue;
@@ -796,9 +856,30 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
                 m2 = std::max(m2, ggml_nbytes(c2));
                 m3 = std::max(m3, ggml_nbytes(c3));
                 m7 = std::max(m7, ggml_nbytes(c7));
+                const struct ggml_tensor * wd = c2->src[0];
+                const struct ggml_tensor * wf = c3->src[0];
+                const struct ggml_tensor * wg = c7->src[0];
+                const int64_t D = nd->ne[0], M = nd->ne[2], R = wd ? wd->ne[1] : 0;
+                const bool fused_ok = (M >= k_ctrl_fused_min_m && D > 0 && D <= 3840 && (D & 7) == 0 &&
+                    R >= 8 && R <= 64 && (R & 7) == 0 && wd && wf && wg &&
+                    wd->type == GGML_TYPE_F32 && wf->type == GGML_TYPE_F32 && wg->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(wd) && ggml_is_contiguous(wf) && ggml_is_contiguous(wg) &&
+                    wd->ne[0] == 2 * D && wd->ne[2] == 1 && wd->ne[3] == 1 &&
+                    wf->ne[0] == R && wf->ne[1] == D && wf->ne[2] == 1 && wf->ne[3] == 1 &&
+                    wg->ne[0] == R && wg->ne[1] == D && wg->ne[2] == 1 && wg->ne[3] == 1);
+                if (fused_ok) any_ctrl_fused = true;
+                else          all_ctrl_fused = false;
             }
         }
-        if (n_ctrl_cand >= 2u && m1 > 0u && m2 > 0u && m3 > 0u && m7 > 0u) {
+        if (n_ctrl_cand >= 2u && m2 > 0u && any_ctrl_fused) {
+            const size_t gate_total_B = agx_align_up(m2, AGX_PAGE_SIZE) * 3u;
+            if (gate_total_B <= 32u * 1024u * 1024u && (!st->ctrl_gate_bo || st->ctrl_gate_cap_B < gate_total_B)) {
+                if (st->ctrl_gate_bo) agx_bo_free(ctx->drm, st->ctrl_gate_bo);
+                st->ctrl_gate_bo    = agx_bo_alloc(ctx->drm, gate_total_B, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "ge-ctrl-gate");
+                st->ctrl_gate_cap_B = st->ctrl_gate_bo ? gate_total_B : 0u;
+            }
+        }
+        if (n_ctrl_cand >= 2u && !all_ctrl_fused && m1 > 0u && m2 > 0u && m3 > 0u && m7 > 0u) {
             const size_t bank_B  = agx_align_up(m1, AGX_PAGE_SIZE) + agx_align_up(m2, AGX_PAGE_SIZE)
                                  + agx_align_up(m3, AGX_PAGE_SIZE) + agx_align_up(m7, AGX_PAGE_SIZE);
             const size_t total_B = bank_B * 3u;
@@ -841,6 +922,11 @@ void agx_graph_exec_cleanup(agx_backend_context * ctx) {
             agx_bo_free(ctx->drm, st->ctrl_pipe_bo);
             st->ctrl_pipe_bo = nullptr;
             st->ctrl_pipe_cap_B = 0;
+        }
+        if (st->ctrl_gate_bo) {
+            agx_bo_free(ctx->drm, st->ctrl_gate_bo);
+            st->ctrl_gate_bo = nullptr;
+            st->ctrl_gate_cap_B = 0;
         }
         delete st;
         ctx->graph_exec_state = nullptr;
@@ -1356,7 +1442,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     uint64_t g_prep_store = 0, g_full_sconv = 0, g_router = 0, g_rel_bias = 0, g_cont_abs = 0, g_fused_moe = 0;
     uint64_t g_sprep = 0, g_fa_epi = 0, g_mix_rms = 0, g_rel_bskip = 0;
     uint64_t g_ctrl_ovlp = 0, g_redir = 0, g_ctrl_pipe = 0, g_wfi_bar = 0, g_sr_batch = 0;
-    uint64_t g_inl_rel = 0, g_rs_rb = 0;
+    uint64_t g_inl_rel = 0, g_rs_rb = 0, g_ctrl_f2 = 0, g_moe_rsconv = 0, g_moe_cvtx = 0;
     std::vector<uint8_t> alias_scratch_locked(n_exec, 0u);
     std::vector<agx_exec_item> pre_items;
 
@@ -1437,12 +1523,16 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     // Breaks gallocr VA sharing across the 3 independent Q/K/V `control()` streams per looped layer
     // so all 3 execute in 4 lockstep waves (3x NORM_CAT -> 3x W_down -> 6x W_fg -> 3x CTRL_MIX),
     // eliminating up to ~192 strong_usc barriers on pp512/pp2048!
-    constexpr size_t k_ctrl_pipe_banks = 3u;
+    constexpr size_t  k_ctrl_pipe_banks  = 3u;
+    constexpr int64_t k_ctrl_fused_min_m = 768;
     size_t ctrl_n1_B = 0u, ctrl_n2_B = 0u, ctrl_n3_B = 0u, ctrl_n7_B = 0u, ctrl_bank_B = 0u;
+    size_t ctrl_gate_bank_B = 0u;
     size_t ctrl_pipe_rr = 0u;
     if (!no_fusion && n_exec >= 32u) {
         size_t n_ctrl_cand = 0u;
         size_t m1 = 0u, m2 = 0u, m3 = 0u, m7 = 0u;
+        bool any_ctrl_fused = false;
+        bool all_ctrl_fused = true;
         for (size_t e = 0; e + 10u < n_exec; ++e) {
             const struct ggml_tensor * nd = cgraph->nodes[st->exec_nodes[e]];
             if (!nd || nd->op != GGML_OP_CONCAT || nd->ne[1] != 2 || nd->ne[3] != 1) continue;
@@ -1457,9 +1547,36 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 m2 = std::max(m2, ggml_nbytes(c2));
                 m3 = std::max(m3, ggml_nbytes(c3));
                 m7 = std::max(m7, ggml_nbytes(c7));
+                const struct ggml_tensor * wd = c2->src[0];
+                const struct ggml_tensor * wf = c3->src[0];
+                const struct ggml_tensor * wg = c7->src[0];
+                const int64_t D = nd->ne[0], M = nd->ne[2], R = wd ? wd->ne[1] : 0;
+                const bool fused_ok = (M >= k_ctrl_fused_min_m && D > 0 && D <= 3840 && (D & 7) == 0 &&
+                    R >= 8 && R <= 64 && (R & 7) == 0 && wd && wf && wg &&
+                    wd->type == GGML_TYPE_F32 && wf->type == GGML_TYPE_F32 && wg->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(wd) && ggml_is_contiguous(wf) && ggml_is_contiguous(wg) &&
+                    wd->ne[0] == 2 * D && wd->ne[2] == 1 && wd->ne[3] == 1 &&
+                    wf->ne[0] == R && wf->ne[1] == D && wf->ne[2] == 1 && wf->ne[3] == 1 &&
+                    wg->ne[0] == R && wg->ne[1] == D && wg->ne[2] == 1 && wg->ne[3] == 1);
+                if (fused_ok) any_ctrl_fused = true;
+                else          all_ctrl_fused = false;
             }
         }
-        if (n_ctrl_cand >= 2u && m1 > 0u && m2 > 0u && m3 > 0u && m7 > 0u) {
+        if (n_ctrl_cand >= 2u && m2 > 0u && any_ctrl_fused) {
+            const size_t s2 = agx_align_up(m2, AGX_PAGE_SIZE);
+            const size_t gate_total_B = s2 * k_ctrl_pipe_banks;
+            if (gate_total_B <= 32u * 1024u * 1024u) {
+                if (!st->ctrl_gate_bo || st->ctrl_gate_cap_B < gate_total_B) {
+                    if (st->ctrl_gate_bo) agx_bo_free(ctx->drm, st->ctrl_gate_bo);
+                    st->ctrl_gate_bo    = agx_bo_alloc(ctx->drm, gate_total_B, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "ge-ctrl-gate");
+                    st->ctrl_gate_cap_B = st->ctrl_gate_bo ? gate_total_B : 0u;
+                }
+                if (st->ctrl_gate_bo) {
+                    ctrl_gate_bank_B = s2;
+                }
+            }
+        }
+        if (n_ctrl_cand >= 2u && !all_ctrl_fused && m1 > 0u && m2 > 0u && m3 > 0u && m7 > 0u) {
             const size_t s1 = agx_align_up(m1, AGX_PAGE_SIZE);
             const size_t s2 = agx_align_up(m2, AGX_PAGE_SIZE);
             const size_t s3 = agx_align_up(m3, AGX_PAGE_SIZE);
@@ -2221,11 +2338,33 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             auto dst_ok_with = [&](const struct ggml_tensor * d, const struct ggml_tensor * s, uint32_t nb0) -> bool {
                                 return (nb0 > 1u) ? va_disjoint(d, s) : va_same_or_disjoint(d, s);
                             };
+                            auto dst_ok_fused = [&](const struct ggml_tensor * d, const struct ggml_tensor * s,
+                                                    uint32_t nb0, uint32_t nb1) -> bool {
+                                return (nb0 == 1u && nb1 == (uint32_t) n_embd) ? va_same_or_disjoint(d, s) : va_disjoint(d, s);
+                            };
 
                             const size_t n1_bytes = ggml_nbytes(n1);
                             const size_t n2_bytes = ggml_nbytes(n2);
                             const size_t n3_bytes = ggml_nbytes(n3);
                             const size_t n7_bytes = ggml_nbytes(n7);
+                            const uint64_t wd_va = agx_tensor_gpu_va(w_down);
+                            const uint64_t wf_va = agx_tensor_gpu_va(w_forget);
+                            const uint64_t wg_va = agx_tensor_gpu_va(w_gain);
+                            const bool can_ctrl_fused =
+                                st->ctrl_gate_bo != nullptr && ctrl_gate_bank_B > 0u &&
+                                n2_bytes > 0u && n2_bytes <= ctrl_gate_bank_B &&
+                                n_tokens >= k_ctrl_fused_min_m && (n_embd & 7) == 0 &&
+                                rank >= 8 && rank <= 64 && (rank & 7) == 0 &&
+                                w_down->type == GGML_TYPE_F32 && w_forget->type == GGML_TYPE_F32 && w_gain->type == GGML_TYPE_F32 &&
+                                ggml_is_contiguous(w_down) && ggml_is_contiguous(w_forget) && ggml_is_contiguous(w_gain) &&
+                                w_down->ne[2] == 1 && w_down->ne[3] == 1 &&
+                                w_forget->ne[2] == 1 && w_forget->ne[3] == 1 &&
+                                w_gain->ne[2] == 1 && w_gain->ne[3] == 1 &&
+                                wd_va != 0ull && wf_va != 0ull && wg_va != 0ull &&
+                                ((wd_va | wf_va | wg_va) & 7ull) == 0ull &&
+                                va_disjoint(final_dst, w_forget) && va_disjoint(final_dst, w_gain) &&
+                                (!norm_w || va_disjoint(final_dst, norm_w));
+
                             const bool can_ctrl_pipe =
                                 st->ctrl_pipe_bo != nullptr && ctrl_bank_B > 0u &&
                                 n1_bytes > 0u && n1_bytes <= ctrl_n1_B &&
@@ -2248,8 +2387,13 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 can_redir_n7 = any_free;
                             }
 
-                            auto check_ctrl_va = [&](const struct ggml_tensor * ca, uint32_t c_nb0,
-                                                     const struct ggml_tensor * ma, uint32_t m_nb0) -> bool {
+                            auto check_ctrl_va = [&](const struct ggml_tensor * ca, uint32_t c_nb0, uint32_t c_nb1,
+                                                     const struct ggml_tensor * ma, uint32_t m_nb0, uint32_t m_nb1) -> bool {
+                                if (can_ctrl_fused &&
+                                    dst_ok_fused(final_dst, ca, c_nb0, c_nb1) &&
+                                    dst_ok_fused(final_dst, ma, m_nb0, m_nb1)) {
+                                    return true;
+                                }
                                 if (can_ctrl_pipe &&
                                     dst_ok_with(final_dst, ca, c_nb0) &&
                                     dst_ok_with(final_dst, ma, m_nb0)) {
@@ -2271,12 +2415,12 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                        va_same_or_disjoint(final_dst, n7);
                             };
 
-                            if (!check_ctrl_va(cur_act, cur_nb0, msg_act, msg_nb0) && (ec_cur >= 0 || ec_msg >= 0)) {
+                            if (!check_ctrl_va(cur_act, cur_nb0, cur_nb1, msg_act, msg_nb0, msg_nb1) && (ec_cur >= 0 || ec_msg >= 0)) {
                                 // Try dropping only the conflicting CONT absorption(s) before giving up both
                                 if (ec_cur >= 0 && ec_msg >= 0) {
-                                    if (check_ctrl_va(cur, 1u, msg_act, msg_nb0)) {
+                                    if (check_ctrl_va(cur, 1u, (uint32_t) n_embd, msg_act, msg_nb0, msg_nb1)) {
                                         cur_act = cur; cur_nb0 = 1u; cur_nb1 = (uint32_t) n_embd; ec_cur = -1;
-                                    } else if (check_ctrl_va(cur_act, cur_nb0, msg, 1u)) {
+                                    } else if (check_ctrl_va(cur_act, cur_nb0, cur_nb1, msg, 1u, (uint32_t) n_embd)) {
                                         msg_act = msg; msg_nb0 = 1u; msg_nb1 = (uint32_t) n_embd; ec_msg = -1;
                                     } else {
                                         cur_act = cur; cur_nb0 = 1u; cur_nb1 = (uint32_t) n_embd; ec_cur = -1;
@@ -2288,7 +2432,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 }
                             }
 
-                            const bool va_safe = check_ctrl_va(cur_act, cur_nb0, msg_act, msg_nb0);
+                            const bool va_safe = check_ctrl_va(cur_act, cur_nb0, cur_nb1, msg_act, msg_nb0, msg_nb1);
 
                             if (va_safe) {
                                 if (ec_cur >= 0) {
@@ -2306,12 +2450,89 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
                                 const uint32_t slice_beg = (uint32_t) st->items.size();
                                 const uint32_t extra_cov = (ec_cur >= 0 ? 1u : 0u) + (ec_msg >= 0 ? 1u : 0u);
+                                const bool use_ctrl_fused =
+                                    can_ctrl_fused &&
+                                    dst_ok_fused(final_dst, cur_act, cur_nb0, cur_nb1) &&
+                                    dst_ok_fused(final_dst, msg_act, msg_nb0, msg_nb1);
                                 const bool use_ctrl_pipe =
+                                    !use_ctrl_fused &&
                                     can_ctrl_pipe &&
                                     dst_ok_with(final_dst, cur_act, cur_nb0) &&
                                     dst_ok_with(final_dst, msg_act, msg_nb0);
 
-                                if (use_ctrl_pipe) {
+                                if (use_ctrl_fused) {
+                                    // Wave 14 Fused 2-Wave Native-FP32 8x8 Coopmat control():
+                                    //   Wave 1: ITEM_CTRL_NORM_DOWN (cur+msg RMSNorm + W_down -> SLC-pinned gate)
+                                    //   Wave 2: ITEM_CTRL_UP_MIX    (W_forget & W_gain + mix + optional RMSNorm)
+                                    const size_t bank = ctrl_pipe_rr++ % k_ctrl_pipe_banks;
+                                    const uint64_t va_n2 = st->ctrl_gate_bo->gpu_va + bank * ctrl_gate_bank_B;
+                                    const agx_va_range r_n2 = { va_n2, va_n2 + n2_bytes };
+                                    const uint32_t wg_m16 = ((uint32_t) n_tokens + 15u) / 16u;
+                                    g_ctrl_pipe++;
+                                    g_ctrl_ovlp++;
+                                    g_ctrl_f2++;
+
+                                    {
+                                        ctrl_norm_down_push ndpc{};
+                                        ndpc.cur_va    = agx_tensor_gpu_va(cur_act);
+                                        ndpc.msg_va    = agx_tensor_gpu_va(msg_act);
+                                        ndpc.w_down_va = wd_va;
+                                        ndpc.gate_va   = va_n2;
+                                        ndpc.n_embd    = (uint32_t) n_embd;
+                                        ndpc.rank      = (uint32_t) rank;
+                                        ndpc.n_tokens  = (uint32_t) n_tokens;
+                                        ndpc.eps       = eps_ctrl;
+                                        ndpc.cur_nb0   = cur_nb0;
+                                        ndpc.cur_nb1   = cur_nb1;
+                                        ndpc.msg_nb0   = msg_nb0;
+                                        ndpc.msg_nb1   = msg_nb1;
+                                        agx_exec_item it{};
+                                        it.kind          = ITEM_CTRL_NORM_DOWN;
+                                        it.gx            = wg_m16;
+                                        it.gy            = 1u;
+                                        it.gz            = 1u;
+                                        it.nodes_covered = 3u + extra_cov;
+                                        it.add_read(tensor_va_range(cur_act));
+                                        it.add_read(tensor_va_range(msg_act));
+                                        it.add_read(tensor_va_range(w_down));
+                                        it.add_write(r_n2);
+                                        it.set_push(ndpc);
+                                        st->items.push_back(it);
+                                    }
+                                    {
+                                        ctrl_up_mix_push umpc{};
+                                        umpc.cur_va      = agx_tensor_gpu_va(cur_act);
+                                        umpc.msg_va      = agx_tensor_gpu_va(msg_act);
+                                        umpc.gate_va     = va_n2;
+                                        umpc.w_forget_va = wf_va;
+                                        umpc.w_gain_va   = wg_va;
+                                        umpc.norm_w_va   = norm_w ? agx_tensor_gpu_va(norm_w) : 0ull;
+                                        umpc.out_va      = agx_tensor_gpu_va(final_dst);
+                                        umpc.n_embd      = (uint32_t) n_embd;
+                                        umpc.rank        = (uint32_t) rank;
+                                        umpc.n_tokens    = (uint32_t) n_tokens;
+                                        umpc.eps_norm    = eps_norm;
+                                        umpc.cur_nb0     = cur_nb0;
+                                        umpc.cur_nb1     = cur_nb1;
+                                        umpc.msg_nb0     = msg_nb0;
+                                        umpc.msg_nb1     = msg_nb1;
+                                        agx_exec_item it{};
+                                        it.kind          = ITEM_CTRL_UP_MIX;
+                                        it.gx            = wg_m16;
+                                        it.gy            = 1u;
+                                        it.gz            = 1u;
+                                        it.nodes_covered = (uint32_t) (advance + 1u - 3u);
+                                        it.add_read(tensor_va_range(cur_act));
+                                        it.add_read(tensor_va_range(msg_act));
+                                        it.add_read(r_n2);
+                                        it.add_read(tensor_va_range(w_forget));
+                                        it.add_read(tensor_va_range(w_gain));
+                                        if (norm_w) it.add_read(tensor_va_range(norm_w));
+                                        it.add_write(tensor_va_range(final_dst));
+                                        it.set_push(umpc);
+                                        st->items.push_back(it);
+                                    }
+                                } else if (use_ctrl_pipe) {
                                     const size_t bank = ctrl_pipe_rr++ % k_ctrl_pipe_banks;
                                     const uint64_t b0 = st->ctrl_pipe_bo->gpu_va + bank * ctrl_bank_B;
                                     const uint64_t va_n1 = b0;
@@ -3243,22 +3464,29 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             }
 
                             struct ggml_tensor * out0_t = with_rms ? mix_outs_t[0] : mm2;
+                            const bool fused_q4 = (Q_mix <= 4) && ((D_mix & 3) == 0) &&
+                                                  (((bs_va | ex_va | oq_va) & 15ull) == 0ull);
+                            const uint32_t S_base_mix = (uint32_t) states->ne[1] - (extra_t ? 1u : 0u);
+                            auto mix_out_safe_vs_inputs = [&](const struct ggml_tensor * oq, bool single_dm_out) -> bool {
+                                const uint64_t oq_out_va = agx_tensor_gpu_va(oq);
+                                const bool inplace_ok = fused_q4 && single_dm_out;
+                                const bool ex_ok = !extra_t || va_disjoint(extra_t, oq) || (inplace_ok && oq_out_va == ex_va);
+                                const bool bs_ok = !base_states || va_disjoint(base_states, oq) ||
+                                                   (inplace_ok && S_base_mix == 1u && oq_out_va == bs_va);
+                                return ex_ok && bs_ok && va_disjoint(orig_q, oq);
+                            };
                             uint8_t mix_amask = 0u;
                             uint32_t n_alias_slots = 0u;
                             if (with_rms && n_outs >= 2) {
                                 for (int qj = 0; qj < n_outs; ++qj) {
                                     const struct ggml_tensor * oq = mix_outs_t[qj];
-                                    if ((base_states && !va_disjoint(base_states, oq)) ||
-                                        (extra_t     && !va_disjoint(extra_t, oq)) ||
-                                        !va_disjoint(orig_q, oq)) {
+                                    if (!mix_out_safe_vs_inputs(oq, true)) {
                                         mix_amask |= (uint8_t) (2u << qj);
                                         n_alias_slots++;
                                     }
                                 }
                             } else {
-                                if ((base_states && !va_disjoint(base_states, out0_t)) ||
-                                    (extra_t     && !va_disjoint(extra_t, out0_t)) ||
-                                    !va_disjoint(orig_q, out0_t) ||
+                                if (!mix_out_safe_vs_inputs(out0_t, with_rms || Q_mix == 1) ||
                                     (with_rms && mix_nw_t[0] && !va_disjoint(mix_nw_t[0], out0_t))) {
                                     mix_amask     = 1u;
                                     n_alias_slots = 1u;
@@ -3298,8 +3526,6 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
                                 agx_exec_item it{};
                                 it.kind          = ITEM_MIX_ATTN;
-                                const bool fused_q4 = (mpc.n_queries <= 4u) && ((mpc.n_embd & 3u) == 0u) &&
-                                                      (((mpc.states_va | mpc.extra_va | mpc.queries_va) & 15ull) == 0ull);
                                 it.gx            = fused_q4 ? 1u : mpc.n_queries;
                                 it.gy            = mpc.n_tokens;
                                 it.gz            = 1u;
@@ -3632,7 +3858,21 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                     agx_va_range out_r  = tensor_va_range(prev_add);
                                     int32_t      out_ex = st->exec_idx_map.get(prev_add);
 
-                                    const bool moe_alias = !va_disjoint(x_in, prev_add) ||
+                                    const bool is_repacked_gu = (gu_layout == AGX_WEIGHT_NVFP4_REPACKED ||
+                                                                 gu_layout == AGX_WEIGHT_Q8_0_REPACKED);
+                                    const bool is_repacked_dn = (dn_layout == AGX_WEIGHT_NVFP4_REPACKED ||
+                                                                 dn_layout == AGX_WEIGHT_Q8_0_REPACKED);
+                                    const size_t dn_scratch_B = (size_t) M * (size_t) top_k * (size_t) n_embd *
+                                                                (is_repacked_dn ? sizeof(uint16_t) : sizeof(float));
+                                    const bool m8_mma_ok = (M >= 2 && M <= 8) && is_repacked_gu && is_repacked_dn &&
+                                        (n_embd & 3) == 0 && (n_ff & 3) == 0 &&
+                                        (gu_layout != AGX_WEIGHT_NVFP4_REPACKED || (n_embd >= 64 && (n_embd & 63) == 0)) &&
+                                        (dn_layout != AGX_WEIGHT_NVFP4_REPACKED || (n_ff >= 64 && (n_ff & 63) == 0));
+                                    // Direct s5/s6 (M<=4) and zero-atomic noscatter (down_bo) finish reading x_in
+                                    // before writing moe_out_va (separated by STRONG_USC barriers), so x_in == prev_add is safe!
+                                    const bool x_alias_safe = (M <= 4) ||
+                                        ((m8_mma_ok || M >= (int64_t) AGX_MOE_GEMM_MIN_M) && dn_scratch_B <= 256u * 1024u * 1024u);
+                                    const bool moe_alias = (!x_alias_safe && !va_disjoint(x_in, prev_add)) ||
                                                            !va_disjoint(ids, prev_add) ||
                                                            !va_disjoint(weights, prev_add);
                                     const int32_t anc = find_safe_anchor(fset, n_fset, all_ins, all_prods, n_ins,
@@ -3675,10 +3915,18 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         ma.gate_up_scale_va = gu_m.w_s ? agx_tensor_gpu_va(gu_m.w_s) : 0ull;
                                         ma.down_scale_va    = dn_m.w_s ? agx_tensor_gpu_va(dn_m.w_s) : 0ull;
 
+                                        // Wave 14: Overlap F32->F16 X pre-conversion with router GEMM (Wave R1)!
+                                        const bool emit_cvt_x =
+                                            M >= 64 && is_repacked_gu && is_repacked_dn &&
+                                            (n_embd & 3) == 0 && (ma.ffn_x_va & 15ull) == 0ull &&
+                                            ((size_t) M * (size_t) n_embd * sizeof(uint16_t) <= 24u * 1024u * 1024u) &&
+                                            (dn_scratch_B <= 256u * 1024u * 1024u);
+
                                         agx_exec_item it{};
                                         it.kind             = ITEM_FUSED_MOE;
                                         it.nodes_covered    = (uint32_t) n_fset + abs_cnt;
                                         it.uses_moe_scratch = true;
+                                        it.u0               = emit_cvt_x ? 1u : 0u; // bit0=preconverted_x_f16, bit1=skip_down_reduce
                                         it.moe_args         = ma;
                                         if (moe_alias) {
                                             const uint32_t out_floats = ma.n_tokens * ma.n_embd;
@@ -3689,7 +3937,24 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         }
                                         for (int r = 0; r < n_ins; ++r) it.add_read(all_ins[r]);
                                         it.add_write(out_r);
-                                        commit_single_item(anc, fset, n_fset, it);
+                                        if (emit_cvt_x) {
+                                            agx_exec_item cvt_it{};
+                                            cvt_it.kind             = ITEM_MOE_CVT_X;
+                                            cvt_it.nodes_covered    = 0u;
+                                            cvt_it.uses_moe_scratch = true;
+                                            cvt_it.va0              = ma.ffn_x_va;
+                                            cvt_it.u0               = ma.n_tokens;
+                                            cvt_it.u1               = ma.n_embd;
+                                            cvt_it.add_read(tensor_va_range(x_in));
+                                            const uint32_t sbeg = (uint32_t) st->items.size();
+                                            st->items.push_back(cvt_it);
+                                            st->items.push_back(it);
+                                            anchors[(size_t) anc] = { sbeg, 2u };
+                                            for (int k = 0; k < n_fset; ++k) consumed[(size_t) fset[k]] = 1u;
+                                            g_moe_cvtx++;
+                                        } else {
+                                            commit_single_item(anc, fset, n_fset, it);
+                                        }
                                         st->stats.fused_moe_wsum_hits++;
                                         g_fused_moe++;
                                         continue;
@@ -4275,6 +4540,136 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
                                                                      extra_ins, n_extra, outs, outs_ex, n_outs);
                                 if (anc >= 0) {
+                                    // Wave 14: Fuse BF16 MoE down-reduce DIRECTLY into static n_conv=4 ffn_post_conv!
+                                    // Eliminates 48 STRONG_USC barriers, 48 dispatches, and 1.81 GB F32 moe_out DRAM on pp2048!
+                                    const uint64_t fdst_va = agx_tensor_gpu_va(final_dst);
+                                    const uint64_t padd_va = post_add_t ? agx_tensor_gpu_va(post_add_t) : 0ull;
+                                    if (!dyn_ok && n_conv == 4 && n_s == 1 && (n_ch & 3) == 0 && n_t >= 32 &&
+                                        va_disjoint(past, final_dst) && va_same_or_disjoint(post_add_t, final_dst) &&
+                                        ((fdst_va | padd_va) & 15ull) == 0ull &&
+                                        (cur->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                        st->use_map.get(cur) == 2u &&
+                                        (cur_3d == cur || (cur_3d->op == GGML_OP_RESHAPE &&
+                                                           (cur_3d->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                                           st->use_map.get(cur_3d) == 1u))) {
+                                        const int32_t e_cur_p = st->exec_idx_map.get(cur);
+                                        const uint64_t cur_va_orig = agx_tensor_gpu_va(cur);
+                                        int32_t anc_moe = -1;
+                                        if (e_cur_p >= 0 && e_cur_p < anc) {
+                                            const size_t j_lo = (e_cur_p > 48) ? (size_t) (e_cur_p - 48) : 0u;
+                                            for (size_t j = (size_t) e_cur_p + 1u; j-- > j_lo; ) {
+                                                if (anchors[j].cnt >= 1u) {
+                                                    const auto & tail_it = st->items[anchors[j].beg + anchors[j].cnt - 1u];
+                                                    if (tail_it.kind == ITEM_FUSED_MOE &&
+                                                        tail_it.moe_args.moe_out_va == cur_va_orig) {
+                                                        anc_moe = (int32_t) j;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (anc_moe >= 0 && anc_moe < anc) {
+                                            auto & prod_it = st->items[anchors[(size_t) anc_moe].beg + anchors[(size_t) anc_moe].cnt - 1u];
+                                            const auto & ma = prod_it.moe_args;
+                                            const bool dn_bf16_ok =
+                                                (prod_it.u0 & 2u) == 0u &&
+                                                ma.n_tokens == (uint32_t) n_t && ma.n_embd == (uint32_t) n_ch &&
+                                                !ma.accumulate_out && ma.res_va == 0ull &&
+                                                (ma.down_layout == AGX_WEIGHT_NVFP4_REPACKED ||
+                                                 ma.down_layout == AGX_WEIGHT_Q8_0_REPACKED) &&
+                                                ((size_t) ma.n_tokens * (size_t) ma.top_k * (size_t) ma.n_embd * sizeof(uint16_t)
+                                                 <= 256u * 1024u * 1024u);
+                                            if (dn_bf16_ok) {
+                                                const uint32_t istr = ma.ids_row_stride ? ma.ids_row_stride : ma.top_k;
+                                                agx_va_range ids_r = {
+                                                    ma.topk_ids_va,
+                                                    ma.topk_ids_va + ((size_t) (ma.n_tokens - 1u) * istr + ma.top_k) * sizeof(int32_t)
+                                                };
+                                                agx_va_range w_r = ma.topk_w_va
+                                                    ? agx_va_range{ ma.topk_w_va, ma.topk_w_va + (size_t) ma.n_tokens * ma.top_k * sizeof(float) }
+                                                    : agx_va_range{ 0ull, 0ull };
+                                                for (uint8_t ri = 0; ri < prod_it.n_reads; ++ri) {
+                                                    if (prod_it.reads[ri].beg == ma.topk_ids_va) ids_r = prod_it.reads[ri];
+                                                    if (ma.topk_w_va && prod_it.reads[ri].beg == ma.topk_w_va) w_r = prod_it.reads[ri];
+                                                }
+                                                const agx_va_range dst_r  = tensor_va_range(final_dst);
+                                                const agx_va_range cell_r = cell_n ? tensor_va_range(cell_n) : agx_va_range{ 0ull, 0ull };
+                                                bool bridge_ok = !va_range_overlap(dst_r, ids_r) && !va_range_overlap(dst_r, w_r) &&
+                                                                 !va_range_overlap(cell_r, ids_r) && !va_range_overlap(cell_r, w_r);
+                                                for (size_t j = (size_t) anc_moe + 1u; bridge_ok && j < (size_t) anc; ++j) {
+                                                    if (in_idx_set(j, fset, fn)) continue;
+                                                    if (j < e) {
+                                                        for (uint32_t k = 0u; k < anchors[j].cnt; ++k) {
+                                                            const auto & mid = st->items[anchors[j].beg + k];
+                                                            if (mid.uses_moe_scratch) { bridge_ok = false; break; }
+                                                            for (uint8_t wi = 0u; wi < mid.n_writes; ++wi) {
+                                                                if (va_range_overlap(mid.writes[wi], ids_r) ||
+                                                                    va_range_overlap(mid.writes[wi], w_r)) {
+                                                                    bridge_ok = false;
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if (!consumed[j]) {
+                                                        const struct ggml_tensor * ndj = cgraph->nodes[st->exec_nodes[j]];
+                                                        if ((ndj && ndj->op == GGML_OP_MUL_MAT_ID) ||
+                                                            va_range_overlap(raw_vas[j].w, ids_r) ||
+                                                            va_range_overlap(raw_vas[j].w, w_r)) {
+                                                            bridge_ok = false;
+                                                        }
+                                                    }
+                                                }
+                                                if (bridge_ok) {
+                                                    // Stop ITEM_FUSED_MOE after down_bo BF16 write; consume down_bo directly here!
+                                                    prod_it.u0                |= 2u;
+                                                    prod_it.n_writes           = 0u;
+                                                    prod_it.uses_alias_scratch = false;
+                                                    prod_it.alias_flags        = 0u;
+                                                    prod_it.alias_floats0      = 0u;
+                                                    prod_it.alias_tmp_need_B   = 0u;
+
+                                                    agx_moe_reduce_sconv_payload rp{};
+                                                    rp.topk_ids_va    = ma.topk_ids_va;
+                                                    rp.topk_w_va      = ma.topk_w_va;
+                                                    rp.past_va        = agx_tensor_gpu_va(past);
+                                                    rp.w_va           = agx_tensor_gpu_va(w);
+                                                    rp.cell_va        = cell_n     ? agx_tensor_gpu_va(cell_n) : 0ull;
+                                                    rp.post_add_va    = padd_va;
+                                                    rp.dst_va         = fdst_va;
+                                                    rp.n_t            = (uint32_t) n_t;
+                                                    rp.n_ch           = (uint32_t) n_ch;
+                                                    rp.top_k          = ma.top_k;
+                                                    rp.n_expert       = ma.n_expert;
+                                                    rp.ids_row_stride = ma.ids_row_stride;
+                                                    rp.exp_scale0     = ma.exp_scale0;
+                                                    rp.past_nb1       = (uint32_t) (past->nb[1] / 4u);
+                                                    rp.w_nb1          = (uint32_t) (w->nb[1] / 4u);
+                                                    read_scale_params(sc_res, &rp.res_scale, &rp.res_bias);
+                                                    rp.cell_n_slots   = cpy_n ? 1u : (cell_sr_n ? (uint32_t) cell_sr_kw : 0u);
+                                                    rp.cell_slot_nb1  = cell_sr_n ? (uint32_t) (cell_sr_n->nb[1] / 4u) : 0u;
+
+                                                    agx_exec_item it{};
+                                                    it.kind             = ITEM_MOE_REDUCE_SCONV;
+                                                    it.nodes_covered    = (uint32_t) fn;
+                                                    it.uses_moe_scratch = true;
+                                                    it.add_read(tensor_va_range(past));
+                                                    it.add_read(tensor_va_range(w));
+                                                    if (post_add_t) it.add_read(tensor_va_range(post_add_t));
+                                                    it.add_read(ids_r);
+                                                    if (w_r.beg < w_r.end) it.add_read(w_r);
+                                                    for (int ow = 0; ow < n_outs; ++ow) it.add_write(outs[ow]);
+                                                    it.set_push(rp);
+                                                    commit_single_item(anc, fset, fn, it);
+                                                    st->stats.fused_full_sconv_hits++;
+                                                    g_full_sconv++;
+                                                    g_moe_rsconv++;
+                                                    if (cell_sr_n) g_rs_rb++;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     bool use_sconv_alias = sconv_alias_dst;
                                     agx_va_range cur_redir_r = { 0, 0 };
                                     if (use_sconv_alias && st->redirect_tmp_bo &&
@@ -4299,9 +4694,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                                 const uint64_t cur_va_orig = agx_tensor_gpu_va(cur);
                                                 const size_t j_lo = (e_cur_p > 48) ? (size_t) (e_cur_p - 48) : 0u;
                                                 for (size_t j = (size_t) e_cur_p + 1u; j-- > j_lo; ) {
-                                                    if (anchors[j].cnt == 1u &&
-                                                        st->items[anchors[j].beg].kind == ITEM_FUSED_MOE &&
-                                                        st->items[anchors[j].beg].moe_args.moe_out_va == cur_va_orig) {
+                                                    if (anchors[j].cnt >= 1u &&
+                                                        st->items[anchors[j].beg + anchors[j].cnt - 1u].kind == ITEM_FUSED_MOE &&
+                                                        st->items[anchors[j].beg + anchors[j].cnt - 1u].moe_args.moe_out_va == cur_va_orig) {
                                                         anc_cur = (int32_t) j;
                                                         break;
                                                     }
@@ -4310,7 +4705,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         }
                                         if (anc_cur >= 0 && anc_cur < anc &&
                                             try_reserve_redir_slot((size_t) anc_cur, (size_t) anc, ggml_nbytes(cur), &cur_redir_r)) {
-                                            auto & prod_it = st->items[anchors[(size_t) anc_cur].beg];
+                                            auto & prod_it = st->items[anchors[(size_t) anc_cur].beg + anchors[(size_t) anc_cur].cnt - 1u];
                                             if (prod_it.kind == ITEM_GENERIC_NODE || prod_it.kind == ITEM_GEMM_REDIRECT) {
                                                 prod_it.kind      = ITEM_GEMM_REDIRECT;
                                                 prod_it.va0       = cur_redir_r.beg;
@@ -5460,11 +5855,14 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     //   into waves -> 1 STRONG_USC barrier per wave instead of per node!
     // ------------------------------------------------------------------------
     std::vector<uint32_t> sched_order(n_items);
+    std::vector<uint32_t> wave_off;
     uint32_t num_waves = 0u;
 
     if (force_barrier || n_items <= 2u) {
         for (size_t u = 0; u < n_items; ++u) sched_order[u] = (uint32_t) u;
         num_waves = (uint32_t) n_items;
+        wave_off.resize(num_waves + 1u);
+        for (uint32_t w = 0u; w <= num_waves; ++w) wave_off[w] = w;
     } else {
         // 1. Build sorted disjoint union of all written VA ranges so read-only weights are skipped in O(log W)
         std::vector<agx_va_range> all_w;
@@ -5549,13 +5947,31 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             }
         }
 
-        // 3. Stable counting sort into wave order
+        // 3. Stable counting sort into wave order, preserving exact [wave_off[w], wave_off[w+1]) bounds
         num_waves = max_lvl + 1u;
-        std::vector<uint32_t> bucket_off(num_waves + 1u, 0u);
-        for (size_t u = 0; u < n_items; ++u) bucket_off[item_lvl[u] + 1u]++;
-        for (uint32_t w = 1u; w <= num_waves; ++w) bucket_off[w] += bucket_off[w - 1u];
+        wave_off.assign(num_waves + 1u, 0u);
+        for (size_t u = 0; u < n_items; ++u) wave_off[item_lvl[u] + 1u]++;
+        for (uint32_t w = 1u; w <= num_waves; ++w) wave_off[w] += wave_off[w - 1u];
+        std::vector<uint32_t> bucket_cur = wave_off;
         for (size_t u = 0; u < n_items; ++u) {
-            sched_order[bucket_off[item_lvl[u]]++] = (uint32_t) u;
+            sched_order[bucket_cur[item_lvl[u]]++] = (uint32_t) u;
+        }
+        // Within each wave, place single-dispatch items before multi-dispatch items (e.g. ITEM_FUSED_MOE)
+        // so single-dispatch work overlaps concurrently with MoE bucketing before MoE's internal barrier!
+        auto is_multi_disp = [&](uint32_t u) -> bool {
+            const auto & it = st->ordered_items[u];
+            return it.alias_flags != 0u ||
+                   it.kind == ITEM_FUSED_MOE ||
+                   it.kind == ITEM_DSPARK_MARKOV_W4 ||
+                   (it.kind == ITEM_GENERIC_NODE && it.node && it.node->op == GGML_OP_MUL_MAT_ID);
+        };
+        for (uint32_t w = 0u; w < num_waves; ++w) {
+            const uint32_t wb = wave_off[w];
+            const uint32_t we = wave_off[w + 1u];
+            if (we - wb > 1u) {
+                std::stable_partition(sched_order.begin() + wb, sched_order.begin() + we,
+                                      [&](uint32_t u) { return !is_multi_disp(u); });
+            }
         }
         st->stats.wave_sched_waves += num_waves;
     }
@@ -5608,26 +6024,34 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     bool used_attn_scratch  = false;
     bool used_alias_scratch = false;
 
-    auto ensure_item_ready = [&](const agx_exec_item & it) {
-        bool need_strong   = force_barrier;
-        bool need_weak_war = false;
-        if (!need_strong && has_dispatched) {
+    auto item_hazard = [&](const agx_exec_item & it, bool * out_strong, bool * out_war) {
+        bool ns = force_barrier;
+        bool nw = false;
+        if (!ns && has_dispatched) {
             if ((it.uses_moe_scratch   && used_moe_scratch) ||
                 (it.uses_attn_scratch  && used_attn_scratch) ||
                 (it.uses_alias_scratch && used_alias_scratch)) {
-                need_strong = true;
+                ns = true;
             }
-            for (uint8_t r = 0; !need_strong && r < it.n_reads; ++r) {
-                if (ranges_overlap(dirty_vas, it.reads[r])) need_strong = true;
+            for (uint8_t r = 0; !ns && r < it.n_reads; ++r) {
+                if (ranges_overlap(dirty_vas, it.reads[r])) ns = true;
             }
-            for (uint8_t w = 0; !need_strong && w < it.n_writes; ++w) {
+            for (uint8_t w = 0; !ns && w < it.n_writes; ++w) {
                 if (ranges_overlap(dirty_vas, it.writes[w])) {
-                    need_strong = true;
+                    ns = true;
                 } else if (ranges_overlap(read_vas, it.writes[w])) {
-                    need_weak_war = true;
+                    nw = true;
                 }
             }
         }
+        *out_strong = ns;
+        *out_war    = nw;
+    };
+
+    auto ensure_item_ready = [&](const agx_exec_item & it, bool wave_bar_already_emitted) {
+        bool need_strong   = false;
+        bool need_weak_war = false;
+        item_hazard(it, &need_strong, &need_weak_war);
         if (need_strong && has_dispatched) {
             agx_cdm_barrier_usc(stream);
             dirty_vas.clear();
@@ -5642,7 +6066,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             agx_cdm_barrier_wfi(stream);
             read_vas.clear();
             g_wfi_bar++;
-        } else if (has_dispatched) {
+        } else if (has_dispatched && !wave_bar_already_emitted) {
             st->stats.barriers_elided++;
         }
     };
@@ -5656,9 +6080,42 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         if (it.uses_alias_scratch) used_alias_scratch = true;
     };
 
-    for (size_t idx = 0; idx < n_items; ++idx) {
+    // Wave-aware barrier coalescing (Wave 14): scan all items in wave w up-front so a WAR-only item
+    // followed by a RAW/WAW/scratch item in the same wave emits ONE STRONG_USC instead of WFI + STRONG_USC!
+    for (uint32_t w = 0u; w < num_waves; ++w) {
+        const uint32_t wbeg = wave_off[w];
+        const uint32_t wend = wave_off[w + 1u];
+        if (wbeg >= wend) continue;
+
+        bool wave_bar_emitted = false;
+        if (has_dispatched && !force_barrier) {
+            bool wave_strong = false;
+            bool wave_war    = false;
+            for (uint32_t k = wbeg; k < wend && !wave_strong; ++k) {
+                bool ns = false, nw = false;
+                item_hazard(st->ordered_items[sched_order[k]], &ns, &nw);
+                wave_strong |= ns;
+                wave_war    |= nw;
+            }
+            if (wave_strong) {
+                agx_cdm_barrier_usc(stream);
+                dirty_vas.clear();
+                read_vas.clear();
+                used_moe_scratch   = false;
+                used_attn_scratch  = false;
+                used_alias_scratch = false;
+                wave_bar_emitted   = true;
+            } else if (wave_war) {
+                agx_cdm_barrier_wfi(stream);
+                read_vas.clear();
+                g_wfi_bar++;
+                wave_bar_emitted = true;
+            }
+        }
+
+        for (size_t idx = wbeg; idx < wend; ++idx) {
         const agx_exec_item & it = st->ordered_items[sched_order[idx]];
-        ensure_item_ready(it);
+        ensure_item_ready(it, wave_bar_emitted && idx == wbeg);
 
         bool ok = false;
         switch (it.kind) {
@@ -5685,6 +6142,16 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
             case ITEM_CTRL_MIX:
                 ok = agx_cdm_dispatch(stream, st->k_ctrl_mix, it.gx, it.gy, it.gz,
+                                      it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
+            case ITEM_CTRL_NORM_DOWN:
+                ok = agx_cdm_dispatch(stream, st->k_ctrl_norm_down, it.gx, it.gy, it.gz,
+                                      it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
+            case ITEM_CTRL_UP_MIX:
+                ok = agx_cdm_dispatch(stream, st->k_ctrl_up_mix, it.gx, it.gy, it.gz,
                                       it.push, it.push_bytes, AGX_BARRIER_NONE);
                 break;
 
@@ -5851,6 +6318,15 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                                                da.n_blocks, da.block_drafts, AGX_BARRIER_NONE);
             } break;
 
+            case ITEM_MOE_CVT_X: {
+                if (!ctx->moe_state) {
+                    ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
+                    if (!ctx->moe_state) return GGML_STATUS_FAILED;
+                }
+                auto * mr = static_cast<agx_moe_runner *>(ctx->moe_state);
+                ok = agx_moe_dispatch_cvt_x_f16(mr, stream, it.va0, it.u0, it.u1, AGX_BARRIER_NONE);
+            } break;
+
             case ITEM_FUSED_MOE: {
                 if (!ctx->moe_state) {
                     ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
@@ -5858,16 +6334,37 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 }
                 auto * mr = static_cast<agx_moe_runner *>(ctx->moe_state);
                 agx_moe_stage_args ma = it.moe_args;
+                const bool pre_x_f16   = (it.u0 & 1u) != 0u;
+                const bool skip_reduce = (it.u0 & 2u) != 0u;
                 if (it.alias_flags != 0u) {
                     const uint64_t final_out_va = ma.moe_out_va;
                     ma.moe_out_va = st->alias_tmp_bo->gpu_va;
-                    ok = agx_moe_dispatch_fused_situ_down(mr, stream, ma, AGX_BARRIER_STRONG_USC);
+                    ok = (pre_x_f16 || skip_reduce)
+                        ? agx_moe_dispatch_fused_prefill_opt(mr, stream, ma, pre_x_f16, skip_reduce, AGX_BARRIER_STRONG_USC)
+                        : agx_moe_dispatch_fused_situ_down(mr, stream, ma, AGX_BARRIER_STRONG_USC);
                     if (ok) {
                         ok = emit_f32_copy(st->alias_tmp_bo->gpu_va, final_out_va, it.alias_floats0, AGX_BARRIER_NONE);
                     }
                 } else {
-                    ok = agx_moe_dispatch_fused_situ_down(mr, stream, ma, AGX_BARRIER_NONE);
+                    ok = (pre_x_f16 || skip_reduce)
+                        ? agx_moe_dispatch_fused_prefill_opt(mr, stream, ma, pre_x_f16, skip_reduce, AGX_BARRIER_NONE)
+                        : agx_moe_dispatch_fused_situ_down(mr, stream, ma, AGX_BARRIER_NONE);
                 }
+            } break;
+
+            case ITEM_MOE_REDUCE_SCONV: {
+                if (!ctx->moe_state) return GGML_STATUS_FAILED;
+                auto * mr = static_cast<agx_moe_runner *>(ctx->moe_state);
+                agx_moe_reduce_sconv_payload rp{};
+                std::memcpy(&rp, it.push, sizeof(rp));
+                ok = agx_moe_dispatch_down_reduce_bf16_sconv(
+                    mr, stream,
+                    rp.topk_ids_va, rp.topk_w_va, rp.past_va, rp.w_va,
+                    rp.cell_va, rp.post_add_va, rp.dst_va,
+                    rp.n_t, rp.n_ch, rp.top_k, rp.n_expert,
+                    rp.ids_row_stride, rp.exp_scale0,
+                    rp.past_nb1, rp.w_nb1, rp.res_scale, rp.res_bias,
+                    rp.cell_n_slots, rp.cell_slot_nb1, AGX_BARRIER_NONE);
             } break;
 
             case ITEM_GENERIC_NODE: {
@@ -6330,6 +6827,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         }
         record_item_dispatch(it);
         st->stats.nodes_executed += it.nodes_covered;
+        }
     }
 
     const auto t_enc_end = std::chrono::steady_clock::now();
@@ -6356,7 +6854,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         const uint64_t d_sub   = cdm_after.submits             - cdm_before.submits;
         std::fprintf(stderr,
                      "[ggml-agx STATS] nodes=%d exec=%zu items=%zu waves=%u wave_sched=%d dispatches=%llu submits=%llu usc_bar=%llu wfi_bar=%llu elided=%llu "
-                     "cpu_enc=%.2fms gpu=%.2fms fusions(prep=%llu sconv=%llu rel=%llu rtr=%llu cont=%llu rms=%llu situ=%llu ctrl=%llu mix=%llu moe=%llu wsum=%llu ssm=%llu mnorm=%llu clip=%llu sc=%llu addsc=%llu sigm=%llu sprep=%llu faepi=%llu mrms=%llu relb=%llu covlp=%llu redir=%llu cpipe=%llu srb=%llu inlrel=%llu rsrb=%llu)\n",
+                     "cpu_enc=%.2fms gpu=%.2fms fusions(prep=%llu sconv=%llu rel=%llu rtr=%llu cont=%llu rms=%llu situ=%llu ctrl=%llu mix=%llu moe=%llu wsum=%llu ssm=%llu mnorm=%llu clip=%llu sc=%llu addsc=%llu sigm=%llu sprep=%llu faepi=%llu mrms=%llu relb=%llu covlp=%llu redir=%llu cpipe=%llu cf2=%llu mrs=%llu mcx=%llu srb=%llu inlrel=%llu rsrb=%llu)\n",
                      cgraph->n_nodes, n_exec, n_items, num_waves, (force_barrier || n_items <= 2u) ? 0 : 1,
                      (unsigned long long) d_disp, (unsigned long long) d_sub,
                      (unsigned long long) d_usc, (unsigned long long) g_wfi_bar, (unsigned long long) d_elide,
@@ -6374,7 +6872,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                      (unsigned long long) g_sprep, (unsigned long long) g_fa_epi,
                      (unsigned long long) g_mix_rms, (unsigned long long) g_rel_bskip,
                      (unsigned long long) g_ctrl_ovlp, (unsigned long long) g_redir,
-                     (unsigned long long) g_ctrl_pipe, (unsigned long long) g_sr_batch,
+                     (unsigned long long) g_ctrl_pipe, (unsigned long long) g_ctrl_f2,
+                     (unsigned long long) g_moe_rsconv, (unsigned long long) g_moe_cvtx,
+                     (unsigned long long) g_sr_batch,
                      (unsigned long long) g_inl_rel, (unsigned long long) g_rs_rb);
     }
 

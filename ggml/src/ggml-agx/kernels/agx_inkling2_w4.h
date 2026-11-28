@@ -7,7 +7,7 @@
 // Pillar 3: C++ Push/Descriptor Structs Matching:
 //   - inline Wave 12 QKV-Prep / SWA RelMask / Banded RelBias shaders
 //   - kernels/agx_inkling2_stage_prep.comp (STAGE_MODE=1)
-//   - kernels/agx_inkling2_dspark_mtp.comp (DSPARK_FUSED_MODE=1..14)
+//   - kernels/agx_inkling2_dspark_mtp.comp (DSPARK_FUSED_MODE=1..16)
 //   - kernels/agx_inkling2_hybrid_b1.comp (HYBRID_MODE=0..4)
 //   - kernels/agx_inkling2_attn_in_b1.comp (BATCH_M=1,4,5,8)
 // ============================================================================
@@ -256,9 +256,12 @@ struct agx_w7_dspark_inp_block_push {
     float    embd_scale;
     float    rms_eps;
     uint32_t pad0;
-    uint64_t out_norm_f16_va; // Wave 9: optional FP16 mirror of out_norm_va for direct-L1 Q8 GEMV
+    uint64_t out_norm_f16_va;  // Wave 9: optional FP16 mirror of out_norm_va for direct-L1 Q8 GEMV
+    uint64_t zero_counters_va; // Wave 14: optional 128B-strided lock-free counter array to zero on tok==0
+    uint32_t zero_counters_n;  // Wave 14: number of 128B counter slots to zero (0 -> skip)
+    uint32_t pad1;
 };
-static_assert(sizeof(agx_w7_dspark_inp_block_push) <= 256, "agx_w7_dspark_inp_block_push > 256B");
+static_assert(sizeof(agx_w7_dspark_inp_block_push) == 120, "agx_w7_dspark_inp_block_push must be 120B");
 
 #define AGX_W7_DSPARK_QKV_SHARED_KV   (1u << 0)
 #define AGX_W7_DSPARK_QKV_HAS_ROPE    (1u << 1)
@@ -363,6 +366,62 @@ struct agx_w9_q8_gemv_m_push {
     uint32_t pad0;
 };
 static_assert(sizeof(agx_w9_q8_gemv_m_push) == 56, "agx_w9_q8_gemv_m_push must be 56B");
+
+// Wave 14: Fused 32-ActSG Q8_0_8BLK Direct-L1 FP16 GEMV + ResAdd + [out_scale] + Next RMSNorm + FP16-Mirror
+// (DSPARK_FUSED_MODE=15, BATCH_CAP=4|5): eliminates STRONG_USC + va_wo_out round-trip!
+struct agx_w14_dspark_gemv_res_norm_push {
+    uint64_t w_va;
+    uint64_t x_f16_va;        // F16 [M, K]
+    uint64_t res_va;          // F32 [M, N] residual to add
+    uint64_t out_sc_va;       // optional F32 [1] layer_output_scale (0 -> 1.0)
+    uint64_t next_nw_va;      // F32 [N] RMSNorm weight (0 -> skip norm)
+    uint64_t out_cur_va;      // F32 [M, N] residual sum output
+    uint64_t out_norm_va;     // F32 [M, N] normalized output (0 -> skip norm)
+    uint64_t export_norm_va;  // optional F32 [M, N] second normalized output
+    uint64_t out_norm_f16_va; // optional F16 [M, N] FP16 mirror of out_norm_va
+    uint64_t ss_va;           // scratch F32 [n_wg, 32] (128B per WG)
+    uint64_t done_cnt_va;     // isolated 128B atomic counter (zeroed by Step 0, self-reset)
+    uint32_t M;               // 1..5
+    uint32_t N;               // D (multiple of 8, <= 3072)
+    uint32_t K;               // multiple of 256
+    float    rms_eps;
+};
+static_assert(sizeof(agx_w14_dspark_gemv_res_norm_push) == 104, "agx_w14_dspark_gemv_res_norm_push must be 104B");
+
+// Wave 14: Fused 32-ActSG Q8_0_8BLK Coalesced W_qkv + Head-Local Q/K RMSNorm + RoPE + [FWHT] + KV-Store
+// (DSPARK_FUSED_MODE=16, BATCH_CAP=4|5, head_dim=128): eliminates STRONG_USC + qkv_rope dispatch!
+struct agx_w14_dspark_qkv_rope_fused_push {
+    uint64_t w_qkv_va;
+    uint64_t x_f16_va;       // F16 [M, K]
+    uint64_t qkv_raw_va;     // F32 [M, tot_rows] SLC coherent staging
+    uint64_t done_heads_va;  // [<= 64] x 128B isolated atomic counters (zeroed by Step 0, self-reset)
+    uint64_t q_norm_va;
+    uint64_t k_norm_va;
+    uint64_t inp_pos_va;
+    uint64_t rope_freq_va;
+    uint64_t q_out_va;
+    uint64_t k_store_va;
+    uint64_t v_store_va;
+    uint64_t k_idxs_va;
+    uint64_t v_idxs_va;
+    uint32_t M;              // 1..5
+    uint32_t K;              // D (multiple of 256)
+    uint32_t tot_rows;       // (Hq + (shared_kv ? Hkv : 2*Hkv)) * 128
+    uint32_t n_head_q;
+    uint32_t n_head_kv;
+    uint32_t rope_n_dims;
+    uint32_t k_store_nb1_B;
+    uint32_t v_store_nb1_B;
+    uint32_t k_ids_nb0_B;
+    uint32_t v_ids_nb0_B;
+    uint32_t flags;          // AGX_W7_DSPARK_QKV_* flags
+    float    rms_eps;
+    float    theta_scale;
+    float    freq_scale;
+    float    attn_factor;
+    uint32_t pad0;
+};
+static_assert(sizeof(agx_w14_dspark_qkv_rope_fused_push) == 168, "agx_w14_dspark_qkv_rope_fused_push must be 168B");
 
 // Wave 8 DSpark MTP Silicon-Ceiling Accelerators (agx_inkling2_dspark_mtp.comp DSPARK_FUSED_MODE=9..11)
 #define AGX_W8_WTYPE_Q4_32          5u
