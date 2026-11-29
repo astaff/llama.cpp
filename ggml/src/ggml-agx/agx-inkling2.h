@@ -205,6 +205,11 @@ bool agx_dspark_dispatch_markov_head_w4(agx_inkling2_engine *          eng,
                                         uint32_t                       block_drafts,
                                         agx_barrier_mode               post_barrier = AGX_BARRIER_STRONG_USC);
 
+// Wave 34A: Zero-realloc adaptive Markov early-stop hint (0 = run full block_drafts).
+// Consumed once by the next agx_dspark_dispatch_markov_head_w7 call.
+extern "C" void     agx_inkling2_set_dspark_active_drafts(uint32_t n);
+extern "C" uint32_t agx_inkling2_consume_dspark_active_drafts(void);
+
 // Graph auto-discovery + 48-pass megakernel execution (called by ggml-agx.cpp
 // before falling back to generic agx_graph_compute). Returns true iff executed.
 extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_cgraph * cgraph);

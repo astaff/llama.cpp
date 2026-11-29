@@ -1405,6 +1405,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<int32_t> adapt_cur_n_max;
     std::vector<int32_t> adapt_n_draft_last;
 
+    using agx_set_active_drafts_fn = void (*)(uint32_t);
+    agx_set_active_drafts_fn agx_set_active_drafts = nullptr;
+
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -1453,6 +1456,13 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         adapt_ema_acc     .assign(n_seq, k_adapt_init_acc);
         adapt_ema_trials  .assign(n_seq, k_adapt_init_tr);
+
+        if (ggml_backend_reg_t agx_reg = ggml_backend_reg_by_name("AGX")) {
+            void * fn_p = ggml_backend_reg_get_proc_address(agx_reg, "agx_set_dspark_active_drafts");
+            if (fn_p) {
+                std::memcpy(&agx_set_active_drafts, &fn_p, sizeof(agx_set_active_drafts));
+            }
+        }
         adapt_n_rounds    .assign(n_seq, 0);
         adapt_cur_n_max   .assign(n_seq, this->params.n_max);
         adapt_n_draft_last.assign(n_seq, 0);
@@ -1582,6 +1592,19 @@ public:
 
         if (batch.size() == 0) {
             return;
+        }
+
+        if (agx_set_active_drafts) {
+            const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+            uint32_t max_draft_end = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_draft_cur = std::clamp<int32_t>(adapt_cur_n_max[seq_id], 0, n_block[seq_id] - i_draft_beg);
+                max_draft_end = std::max<uint32_t>(max_draft_end, (uint32_t) (i_draft_beg + n_draft_cur));
+            }
+            agx_set_active_drafts(max_draft_end);
         }
 
         // decode all sequence's noise block in a single batch

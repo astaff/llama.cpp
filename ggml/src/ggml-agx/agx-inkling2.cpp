@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1539,6 +1540,7 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w8_dspark_inject_mix        = nullptr;
     const agx_kernel * k_w11_dspark_inject_mix_fused = nullptr;
     const agx_kernel * k_w8_dspark_inject_kv         = nullptr;
+    const agx_kernel * k_w9_q8_gemv_m3_f16           = nullptr;
     const agx_kernel * k_w9_q8_gemv_m4_f16           = nullptr;
     const agx_kernel * k_w9_q8_gemv_m5_f16           = nullptr;
     const agx_kernel * k_w9_q8_gemv_m8_f16           = nullptr;
@@ -1557,6 +1559,7 @@ struct agx_inkling2_engine {
 
     // 40-WG SENSE_BARRIER Hybrid Megakernel kernels (B=1 512T & M=2..8 256T)
     const agx_kernel * k_w5_attn_in_b1               = nullptr;
+    const agx_kernel * k_w9_attn_in_m3_f16           = nullptr;
     const agx_kernel * k_w9_attn_in_m4_f16           = nullptr;
     const agx_kernel * k_w9_attn_in_m5_f16           = nullptr;
     const agx_kernel * k_w9_attn_in_m8_f16           = nullptr;
@@ -1883,6 +1886,8 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
     eng->k_w8_dspark_inject_mix      = compile_file("agx_w8_dspark_inject_mix",      "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=10");
     eng->k_w11_dspark_inject_mix_fused = compile_file("agx_w11_dspark_inject_mix_fused", "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=14");
     eng->k_w8_dspark_inject_kv       = compile_file("agx_w11_dspark_inject_kv",      "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=11");
+    eng->k_w9_q8_gemv_m3_f16         = compile_file_defs("agx_w34_q8_gemv_m3_f16", "agx_inkling2_dspark_mtp.comp",
+                                                         { "DSPARK_FUSED_MODE=12", "BATCH_CAP=3" });
     eng->k_w9_q8_gemv_m4_f16         = compile_file_defs("agx_w15_q8_gemv_m4_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=4" });
     eng->k_w9_q8_gemv_m5_f16         = compile_file_defs("agx_w15_q8_gemv_m5_f16", "agx_inkling2_dspark_mtp.comp",
@@ -1988,6 +1993,7 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
             opts.defines.emplace_back(m_def);
             return agx_compiler_compile_file(comp, name, "agx_inkling2_attn_in_b1.comp", opts);
         };
+        eng->k_w9_attn_in_m3_f16 = compile_ain_m("agx_w34_attn_in_m3_f16", "BATCH_M=3");
         eng->k_w9_attn_in_m4_f16 = compile_ain_m("agx_w15_attn_in_m4_f16", "BATCH_M=4");
         eng->k_w9_attn_in_m5_f16 = compile_ain_m("agx_w15_attn_in_m5_f16", "BATCH_M=5");
         eng->k_w9_attn_in_m8_f16 = compile_ain_m("agx_w15_attn_in_m8_f16", "BATCH_M=8");
@@ -2375,8 +2381,11 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
     uint64_t cur_state_va = pre_ran_step1_gru ? (L.dspark_state + 4096ull) : L.dspark_state;
     bool pending_slot0_merge = false;
 
-    for (uint32_t i = i_beg; i < block_drafts; ++i) {
-        const bool is_last   = (i + 1u == block_drafts);
+    const uint32_t active_hint = agx_inkling2_consume_dspark_active_drafts();
+    const uint32_t eff_drafts  = (active_hint > i_beg && active_hint < block_drafts) ? active_hint : block_drafts;
+
+    for (uint32_t i = i_beg; i < eff_drafts; ++i) {
+        const bool is_last   = (i + 1u == eff_drafts);
         const bool cur_topk  = step_has_topk(i);
         const bool need_draw = (rnn_state_va != 0ull || !is_last || cur_topk);
 
@@ -5819,6 +5828,16 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
 
 } // namespace
 
+static std::atomic<uint32_t> g_dspark_active_drafts{0u};
+
+extern "C" void agx_inkling2_set_dspark_active_drafts(uint32_t n) {
+    g_dspark_active_drafts.store(n, std::memory_order_relaxed);
+}
+
+extern "C" uint32_t agx_inkling2_consume_dspark_active_drafts(void) {
+    return g_dspark_active_drafts.exchange(0u, std::memory_order_relaxed);
+}
+
 extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_cgraph * cgraph) {
     if (!ctx || !ctx->drm || !ctx->stream || !ctx->compiler || !cgraph) {
         return false;
@@ -6863,8 +6882,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         if (!emit_step0()) return false;
         agx_slc_arena_reset_sense_barrier(slc, 40u);
 
-        const agx_kernel * k_attn_m = (M <= 4u) ? eng->k_w9_attn_in_m4_f16
-                                    : ((M == 5u) ? eng->k_w9_attn_in_m5_f16 : eng->k_w9_attn_in_m8_f16);
+        const agx_kernel * k_attn_m = (M <= 3u && eng->k_w9_attn_in_m3_f16) ? eng->k_w9_attn_in_m3_f16
+                                    : ((M <= 4u) ? eng->k_w9_attn_in_m4_f16
+                                    : ((M == 5u) ? eng->k_w9_attn_in_m5_f16 : eng->k_w9_attn_in_m8_f16));
         const uint32_t     m_bkt    = (M <= 4u) ? 0u : ((M == 5u) ? 1u : 2u);
 
         for (uint32_t v = 0u; v < 48u; ++v) {
@@ -7056,8 +7076,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
 
             // Stage 1b: FlashAttention (+ fused FWHT64 + sigmoid(qgate) + OUT_F16!) -> slc->attn_out
             const uint64_t     qgate_cont_va  = need_pack_qgate ? L.qgate_compact : raw_va[1];
-            const agx_kernel * k_w31_wo_f16   = (M <= 4u) ? eng->k_w9_q8_gemv_m4_f16
-                                              : ((M == 5u) ? eng->k_w9_q8_gemv_m5_f16 : eng->k_w9_q8_gemv_m8_f16);
+            const agx_kernel * k_w31_wo_f16   = (M <= 3u && eng->k_w9_q8_gemv_m3_f16) ? eng->k_w9_q8_gemv_m3_f16
+                                              : ((M <= 4u) ? eng->k_w9_q8_gemv_m4_f16
+                                              : ((M == 5u) ? eng->k_w9_q8_gemv_m5_f16 : eng->k_w9_q8_gemv_m8_f16));
             const bool         wo_q8_3072     = (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
             const bool         use_w10_wo_f16 = !eng->w17_hm3.ok && wo_q8_3072;

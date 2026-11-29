@@ -887,6 +887,8 @@ static ggml_backend_feature * agx_reg_get_features(ggml_backend_reg_t reg) {
     return features;
 }
 
+extern "C" void agx_inkling2_set_dspark_active_drafts(uint32_t n);
+
 static void * agx_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     (void) reg;
     if (!name) {
@@ -901,6 +903,14 @@ static void * agx_reg_get_proc_address(ggml_backend_reg_t reg, const char * name
     }
     if (std::strcmp(name, "ggml_backend_get_features") == 0) {
         ggml_backend_get_features_t fn = agx_reg_get_features;
+        void * p = nullptr;
+        static_assert(sizeof(p) == sizeof(fn), "function pointer size mismatch");
+        std::memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (std::strcmp(name, "agx_set_dspark_active_drafts") == 0) {
+        using fn_t = void (*)(uint32_t);
+        fn_t fn = agx_inkling2_set_dspark_active_drafts;
         void * p = nullptr;
         static_assert(sizeof(p) == sizeof(fn), "function pointer size mismatch");
         std::memcpy(&p, &fn, sizeof(p));
