@@ -33,8 +33,9 @@ struct agx_w17_hm4_kernels {
     const agx_kernel * k_stage0_nl  = nullptr; // HM4_STAGE=0, HAS_LOOP=0
     const agx_kernel * k_stage01_lp = nullptr; // HM4_STAGE=0, HAS_LOOP=1 (Wave 19 fused S0+S1)
     const agx_kernel * k_stage2[3]  = {};      // HM4_STAGE=2, HAS_LOOP=1, [0:M<=4, 1:M==5, 2:M=6..8]
-    const agx_kernel * k_stage3     = nullptr; // HM4_STAGE=3, HAS_LOOP=1
-    const agx_kernel * k_rollback   = nullptr; // HM4_STAGE=4, HAS_LOOP=0
+    const agx_kernel * k_stage3      = nullptr; // HM4_STAGE=3, HAS_LOOP=1 (Wave 30: 216-WG x 256T 40-core 3x ctrl_up_mix)
+    const agx_kernel * k_stage3_norm = nullptr; // HM4_STAGE=5, HAS_LOOP=1 (Wave 30: (3*M+6)-WG x 512T batch_rmsnorm + rb)
+    const agx_kernel * k_rollback    = nullptr; // HM4_STAGE=4, HAS_LOOP=0
     bool               compiled     = false;
 };
 
@@ -63,16 +64,18 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
     k->k_stage2[0]  = compile_variant("agx_w17_hm4_s2_m4",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=4" });
     k->k_stage2[1]  = compile_variant("agx_w17_hm4_s2_m5",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=5" });
     k->k_stage2[2]  = compile_variant("agx_w17_hm4_s2_m8",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=8" });
-    k->k_stage3     = compile_variant("agx_w17_hm4_s3",     { "HM4_STAGE=3", "HAS_LOOP=1" });
-    k->k_rollback   = compile_variant("agx_w17_hm4_rb",     { "HM4_STAGE=4", "HAS_LOOP=0" });
+    k->k_stage3      = compile_variant("agx_w30_hm4_s3_up216", { "HM4_STAGE=3", "HAS_LOOP=1" });
+    k->k_stage3_norm = compile_variant("agx_w30_hm4_s3_norm",  { "HM4_STAGE=5", "HAS_LOOP=1" });
+    k->k_rollback    = compile_variant("agx_w17_hm4_rb",       { "HM4_STAGE=4", "HAS_LOOP=0" });
 
-    k->compiled = (k->k_stage0_nl  != nullptr) &&
-                  (k->k_stage01_lp != nullptr) &&
-                  (k->k_stage2[0]  != nullptr) &&
-                  (k->k_stage2[1]  != nullptr) &&
-                  (k->k_stage2[2]  != nullptr) &&
-                  (k->k_stage3     != nullptr) &&
-                  (k->k_rollback   != nullptr);
+    k->compiled = (k->k_stage0_nl   != nullptr) &&
+                  (k->k_stage01_lp  != nullptr) &&
+                  (k->k_stage2[0]   != nullptr) &&
+                  (k->k_stage2[1]   != nullptr) &&
+                  (k->k_stage2[2]   != nullptr) &&
+                  (k->k_stage3      != nullptr) &&
+                  (k->k_stage3_norm != nullptr) &&
+                  (k->k_rollback    != nullptr);
     return k->compiled;
 }
 
@@ -126,10 +129,17 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
         return false;
     }
 
-    // Stage 3: fused 3x ctrl_up_mix + batch_rmsnorm -> x_{q,k,v} + FP16 (+ 6 concurrent rollback WGs)
+    // Stage 3a (Wave 30): 40-core 216-WG x 256T 3x ctrl_up_mix (reads W once across M<=8 -> ctrl_gain[0..2])
+    ppc.n_wg = 216u;
+    if (!agx_cdm_dispatch(stream, k->k_stage3, 216u, 1u, 1u,
+                          &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+        return false;
+    }
+
+    // Stage 3b (Wave 30): (3*M+6)-WG x 512T in-register batch_rmsnorm -> x_{q,k,v} + FP16 (+ 6 concurrent rollback WGs)
     const uint32_t s3_wgs = 3u * M + 6u;
     ppc.n_wg = s3_wgs;
-    if (!agx_cdm_dispatch(stream, k->k_stage3, s3_wgs, 1u, 1u,
+    if (!agx_cdm_dispatch(stream, k->k_stage3_norm, s3_wgs, 1u, 1u,
                           &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
         return false;
     }
