@@ -30,7 +30,7 @@
 #define AGX_KV_PAGE_MASK        (AGX_KV_PAGE_TOKENS - 1u)
 #define AGX_KV_MAX_FULL_TOKENS  1048576u
 #define AGX_KV_MAX_FULL_PAGES   (AGX_KV_MAX_FULL_TOKENS / AGX_KV_PAGE_TOKENS) // 16384
-#define AGX_KV_MAX_SPLITS       64u
+#define AGX_KV_MAX_SPLITS       128u
 
 enum agx_kv_dtype : uint32_t {
     AGX_KV_F8_E4M3      = 0, // 1 B/elem (128 B/head -> 1 cache line)

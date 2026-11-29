@@ -69,6 +69,14 @@
 #define GQA_GRP 1
 #endif
 
+#ifndef M1_TK4
+#define M1_TK4 0
+#endif
+
+#ifndef P2_WIDE
+#define P2_WIDE 0
+#endif
+
 #if HEAD_DIM == 64
 #define VEC_T          vec2
 #define ELEMS_PER_LANE 2u
@@ -80,7 +88,13 @@
 #endif
 
 #if PASS_MODE == 0
+#if M1_TK4 == 1
+layout(local_size_x = 32, local_size_y = 3, local_size_z = 1) in;
+#else
 layout(local_size_x = 32, local_size_y = N_SG, local_size_z = 1) in;
+#endif
+#elif PASS_MODE == 1 && P2_WIDE == 1
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 #elif PASS_MODE == 3 || PASS_MODE == 4
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 #else
@@ -373,9 +387,11 @@ void get_sink_info(uint tok, uint h_q, out bool has_sink, out float eff_sink) {
 
 #if PASS_MODE == 0
 
+#if M1_TK4 == 0
 shared float sh_m[N_SG];
 shared float sh_l[N_SG];
 shared VEC_T sh_o[N_SG][32];
+#endif
 
 #if HEAD_DIM == 128
 vec4 load_paged_kv(uint64_t page_va, uint v_or_k_off_B, uint sc_off_B, uint in_page, uint h_kv, uint lane) {
@@ -519,7 +535,197 @@ vec4 load_ext_v(uint64_t base_va, uint nb1, uint nb2, uint kv_idx, uint h_kv, ui
 }
 #endif
 
-#if GQA_GRP == 3 && HEAD_DIM == 128
+#if M1_TK4 == 1 && GQA_GRP == 3 && HEAD_DIM == 128
+// ============================================================================
+// Wave 38A: Split-K GQA=3 M=1 FlashAttention (TG=(32,3,1), TK=4 prefetch,
+//           interleaved striding, 0 B shared memory, ZERO WG barriers,
+//           blocks=16..128 for BOTH Global and SWA!)
+// ============================================================================
+vec4 m1_load_q(uint64_t q_va, uint lane) {
+    if ((pc.flags & FLAG_Q_F16) != 0u) {
+        uvec2 qp = BufUvec2(q_va).d[lane];
+        return vec4(unpackHalf2x16(qp.x), unpackHalf2x16(qp.y)) * pc.kq_scale;
+    }
+    BufF32 qb = BufF32(q_va);
+    uint o = lane * 4u;
+    return vec4(qb.d[o + 0u], qb.d[o + 1u], qb.d[o + 2u], qb.d[o + 3u]) * pc.kq_scale;
+}
+
+void main() {
+    const uint lane  = gl_LocalInvocationID.x;
+    const uint g     = gl_LocalInvocationID.y;
+    const uint h_kv  = gl_WorkGroupID.x;
+    const uint split = gl_WorkGroupID.z;
+
+    if (h_kv >= pc.n_head_kv || split >= pc.n_splits) {
+        return;
+    }
+
+    const uint h_q = h_kv * 3u + g;
+    const uint64_t q_row_va = pc.q_va + uint64_t(h_q) * uint64_t(pc.q_nb2);
+    const vec4 q = m1_load_q(q_row_va, lane);
+
+    const bool has_banded   = (pc.flags & FLAG_BANDED_REL_BIAS) != 0u && (pc.rel_table_va != 0ul) && (pc.rel_pos_pack_va != 0ul);
+    const bool has_mask_f16 = (pc.flags & FLAG_HAS_MASK_F16) != 0u && (pc.kq_mask_va != 0ul);
+    const bool has_mask_f32 = (pc.flags & FLAG_HAS_MASK_F32) != 0u && (pc.kq_mask_va != 0ul);
+    const bool has_softcap  = (pc.flags & FLAG_SOFTCAP) != 0u && (pc.logit_softcap != 0.0f);
+
+    const uint h_mask = (pc.ext_mask_ne2 > 1u) ? h_q : 0u;
+    const uint64_t mask_row_va = pc.kq_mask_va + uint64_t(h_mask) * uint64_t(pc.ext_mask_nb2);
+
+    const int      b_pos_q   = has_banded ? BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off] : 0;
+    const uint64_t b_rt_va   = has_banded ? (pc.rel_table_va + uint64_t(h_q) * uint64_t(pc.rel_table_len) * 4ul) : 0ul;
+    const uint     b_rel_lim = min(pc.n_rel_extent, pc.rel_table_len);
+
+    const float neg_inf = -3.402823466e+38f * 0.5f;
+    float m = neg_inf;
+    float l = 0.0f;
+    vec4  o = vec4(0.0f);
+
+    uint b = split;
+    const uint step = pc.n_splits;
+    const uint step2 = step * 2u;
+    const uint step3 = step * 3u;
+    const uint step4 = step * 4u;
+
+    for (; b + step3 < pc.n_kv; b += step4) {
+        const uint kv0 = b;
+        const uint kv1 = b + step;
+        const uint kv2 = b + step2;
+        const uint kv3 = b + step3;
+
+        float mv0 = 0.0f, mv1 = 0.0f, mv2 = 0.0f, mv3 = 0.0f;
+        if (has_mask_f16) {
+            BufF16 mb = BufF16(mask_row_va);
+            mv0 = float(mb.d[kv0]);
+            mv1 = float(mb.d[kv1]);
+            mv2 = float(mb.d[kv2]);
+            mv3 = float(mb.d[kv3]);
+        } else if (has_mask_f32) {
+            BufF32 mb = BufF32(mask_row_va);
+            mv0 = mb.d[kv0];
+            mv1 = mb.d[kv1];
+            mv2 = mb.d[kv2];
+            mv3 = mb.d[kv3];
+        }
+
+        const bool ok0 = (mv0 > -1.0e29f);
+        const bool ok1 = (mv1 > -1.0e29f);
+        const bool ok2 = (mv2 > -1.0e29f);
+        const bool ok3 = (mv3 > -1.0e29f);
+        if (!ok0 && !ok1 && !ok2 && !ok3) {
+            continue;
+        }
+
+        // Prefetch all 4 K vectors before any dot product
+        vec4 k0 = ok0 ? load_ext_k(pc.k_or_pt_va, pc.ext_k_nb1, pc.ext_k_nb2, kv0, h_kv, lane) : vec4(0.0f);
+        vec4 k1 = ok1 ? load_ext_k(pc.k_or_pt_va, pc.ext_k_nb1, pc.ext_k_nb2, kv1, h_kv, lane) : vec4(0.0f);
+        vec4 k2 = ok2 ? load_ext_k(pc.k_or_pt_va, pc.ext_k_nb1, pc.ext_k_nb2, kv2, h_kv, lane) : vec4(0.0f);
+        vec4 k3 = ok3 ? load_ext_k(pc.k_or_pt_va, pc.ext_k_nb1, pc.ext_k_nb2, kv3, h_kv, lane) : vec4(0.0f);
+
+        // Prefetch banded relative bias
+        float rb0 = 0.0f, rb1 = 0.0f, rb2 = 0.0f, rb3 = 0.0f;
+        if (has_banded) {
+            BufI32 pb_pos = BufI32(pc.rel_pos_pack_va);
+            BufF32 rt_buf = BufF32(b_rt_va);
+            uint bd0 = uint(b_pos_q - pb_pos.d[pc.rel_cp_off + kv0]);
+            uint bd1 = uint(b_pos_q - pb_pos.d[pc.rel_cp_off + kv1]);
+            uint bd2 = uint(b_pos_q - pb_pos.d[pc.rel_cp_off + kv2]);
+            uint bd3 = uint(b_pos_q - pb_pos.d[pc.rel_cp_off + kv3]);
+            if (ok0 && bd0 < b_rel_lim) rb0 = rt_buf.d[bd0];
+            if (ok1 && bd1 < b_rel_lim) rb1 = rt_buf.d[bd1];
+            if (ok2 && bd2 < b_rel_lim) rb2 = rt_buf.d[bd2];
+            if (ok3 && bd3 < b_rel_lim) rb3 = rt_buf.d[bd3];
+        }
+
+        float s0 = subgroupAdd(dot(q, k0));
+        float s1 = subgroupAdd(dot(q, k1));
+        float s2 = subgroupAdd(dot(q, k2));
+        float s3 = subgroupAdd(dot(q, k3));
+        if (has_softcap) {
+            s0 = pc.logit_softcap * tanh(s0);
+            s1 = pc.logit_softcap * tanh(s1);
+            s2 = pc.logit_softcap * tanh(s2);
+            s3 = pc.logit_softcap * tanh(s3);
+        }
+        s0 = ok0 ? (s0 + mv0 + rb0) : neg_inf;
+        s1 = ok1 ? (s1 + mv1 + rb1) : neg_inf;
+        s2 = ok2 ? (s2 + mv2 + rb2) : neg_inf;
+        s3 = ok3 ? (s3 + mv3 + rb3) : neg_inf;
+
+        // Prefetch all 4 V vectors (zero-filled if masked to prevent NaN)
+        vec4 v0 = ok0 ? load_ext_v(pc.v_va, pc.ext_v_nb1, pc.ext_v_nb2, kv0, h_kv, lane) : vec4(0.0f);
+        vec4 v1 = ok1 ? load_ext_v(pc.v_va, pc.ext_v_nb1, pc.ext_v_nb2, kv1, h_kv, lane) : vec4(0.0f);
+        vec4 v2 = ok2 ? load_ext_v(pc.v_va, pc.ext_v_nb1, pc.ext_v_nb2, kv2, h_kv, lane) : vec4(0.0f);
+        vec4 v3 = ok3 ? load_ext_v(pc.v_va, pc.ext_v_nb1, pc.ext_v_nb2, kv3, h_kv, lane) : vec4(0.0f);
+
+        // Batched online softmax
+        float m_blk = max(max(s0, s1), max(s2, s3));
+        if (m_blk > -1.0e29f) {
+            float m_new = max(m, m_blk);
+            float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
+            float p0 = (s0 > -1.0e29f) ? exp(s0 - m_new) : 0.0f;
+            float p1 = (s1 > -1.0e29f) ? exp(s1 - m_new) : 0.0f;
+            float p2 = (s2 > -1.0e29f) ? exp(s2 - m_new) : 0.0f;
+            float p3 = (s3 > -1.0e29f) ? exp(s3 - m_new) : 0.0f;
+            o = o * alpha + v0 * p0 + v1 * p1 + v2 * p2 + v3 * p3;
+            l = l * alpha + (p0 + p1 + p2 + p3);
+            m = m_new;
+        }
+    }
+
+    // Tail loop (< 4 keys)
+    for (; b < pc.n_kv; b += step) {
+        float mv = 0.0f;
+        if (has_mask_f16) {
+            mv = float(BufF16(mask_row_va).d[b]);
+            if (!(mv > -1.0e29f)) {
+                continue;
+            }
+        } else if (has_mask_f32) {
+            mv = BufF32(mask_row_va).d[b];
+            if (!(mv > -1.0e29f)) {
+                continue;
+            }
+        }
+
+        vec4 k_reg = load_ext_k(pc.k_or_pt_va, pc.ext_k_nb1, pc.ext_k_nb2, b, h_kv, lane);
+        float rb = 0.0f;
+        if (has_banded) {
+            uint bd = uint(b_pos_q - BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + b]);
+            if (bd < b_rel_lim) {
+                rb = BufF32(b_rt_va).d[bd];
+            }
+        }
+
+        float s = subgroupAdd(dot(q, k_reg));
+        if (has_softcap) {
+            s = pc.logit_softcap * tanh(s);
+        }
+        s += mv + rb;
+
+        vec4 v_reg = load_ext_v(pc.v_va, pc.ext_v_nb1, pc.ext_v_nb2, b, h_kv, lane);
+        float m_new = max(m, s);
+        float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
+        float p_w   = exp(s - m_new);
+        o = o * alpha + v_reg * p_w;
+        l = l * alpha + p_w;
+        m = m_new;
+    }
+
+    // Direct partial write (ZERO barrier, ZERO shared memory)
+    const uint base = (h_q * pc.n_splits + split) * PARTIAL_STRIDE;
+    BufF32W pb = BufF32W(pc.partial_va);
+    pb.d[base + lane * 4u + 0u] = o.x;
+    pb.d[base + lane * 4u + 1u] = o.y;
+    pb.d[base + lane * 4u + 2u] = o.z;
+    pb.d[base + lane * 4u + 3u] = o.w;
+    if (lane == 0u) {
+        pb.d[base + 128u] = m;
+        pb.d[base + 129u] = l;
+    }
+}
+#elif GQA_GRP == 3 && HEAD_DIM == 128
 // ============================================================================
 // Wave 10 GQA=3 Grouped Split-K Flash-Decode (grid.x = n_head_kv):
 //   - Shares 1x DRAM K/V load, 1x mask load, and 1x tile64_minmax/cell_pos load
@@ -2531,6 +2737,88 @@ void main() {
 
 #elif PASS_MODE == 1
 
+#if P2_WIDE == 1
+// Phase 2 Wide: 128T (4 SGs/head) Split-K Reduction for n_splits >= 32
+shared float sh_p2_m[4];
+shared float sh_p2_l[4];
+shared VEC_T sh_p2_o[4][32];
+
+void main() {
+    const uint lane       = gl_LocalInvocationID.x;
+    const uint sg         = gl_LocalInvocationID.y;
+    const uint h_q        = gl_WorkGroupID.x;
+    const uint tok_global = gl_WorkGroupID.y;
+    const uint n_batches  = max(1u, pc.n_batches);
+
+    if (h_q >= pc.n_head_q || tok_global >= pc.n_tokens * n_batches) {
+        return;
+    }
+
+    const uint batch = (n_batches > 1u) ? (tok_global / pc.n_tokens) : 0u;
+    const uint tok   = (n_batches > 1u) ? (tok_global - batch * pc.n_tokens) : tok_global;
+
+    BufF32 pb = BufF32(pc.partial_va);
+    const uint head_base = (tok_global * pc.n_head_q + h_q) * pc.n_splits * PARTIAL_STRIDE;
+
+    float m_sg = -3.402823466e+38f * 0.5f;
+    float l_sg = 0.0f;
+    VEC_T o_sg = VEC_T(0.0f);
+
+    for (uint s = sg; s < pc.n_splits; s += 4u) {
+        uint off = head_base + s * PARTIAL_STRIDE;
+        float ls = pb.d[off + uint(HEAD_DIM) + 1u];
+        if (ls > 0.0f) {
+            float ms = pb.d[off + uint(HEAD_DIM) + 0u];
+            uint d_off = off + lane * ELEMS_PER_LANE;
+#if HEAD_DIM == 64
+            VEC_T os = vec2(pb.d[d_off + 0u], pb.d[d_off + 1u]);
+#else
+            VEC_T os = vec4(pb.d[d_off + 0u], pb.d[d_off + 1u],
+                            pb.d[d_off + 2u], pb.d[d_off + 3u]);
+#endif
+            float m_new = max(m_sg, ms);
+            float w_old = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            float w_cur = exp(ms - m_new);
+            o_sg = o_sg * w_old + os * w_cur;
+            l_sg = l_sg * w_old + ls * w_cur;
+            m_sg = m_new;
+        }
+    }
+
+    if (lane == 0u) {
+        sh_p2_m[sg] = m_sg;
+        sh_p2_l[sg] = l_sg;
+    }
+    sh_p2_o[sg][lane] = o_sg;
+    barrier();
+
+    if (sg == 0u) {
+        bool  has_sink;
+        float eff_sink;
+        get_sink_info(tok_global, h_q, has_sink, eff_sink);
+
+        float m_tot = has_sink ? eff_sink : (-3.402823466e+38f * 0.5f);
+        for (uint i = 0u; i < 4u; ++i) {
+            if (sh_p2_l[i] > 0.0f) {
+                m_tot = max(m_tot, sh_p2_m[i]);
+            }
+        }
+
+        float l_tot = has_sink ? exp(eff_sink - m_tot) : 0.0f;
+        VEC_T o_tot = VEC_T(0.0f);
+        for (uint i = 0u; i < 4u; ++i) {
+            if (sh_p2_l[i] > 0.0f) {
+                float w = exp(sh_p2_m[i] - m_tot);
+                l_tot += sh_p2_l[i] * w;
+                o_tot += sh_p2_o[i][lane] * w;
+            }
+        }
+
+        VEC_T out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : VEC_T(0.0f);
+        apply_epilogue_and_store(out_v, batch, tok, h_q, lane);
+    }
+}
+#else
 // Phase 2: Split-K Reduction (1 simdgroup per (h_q, tok_global))
 void main() {
     const uint lane       = gl_LocalInvocationID.x;
@@ -2583,6 +2871,7 @@ void main() {
     VEC_T out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : VEC_T(0.0f);
     apply_epilogue_and_store(out_v, batch, tok, h_q, lane);
 }
+#endif // P2_WIDE
 
 #elif PASS_MODE == 2
 
