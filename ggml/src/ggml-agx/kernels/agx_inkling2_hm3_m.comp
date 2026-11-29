@@ -264,6 +264,14 @@ layout(push_constant) uniform PushArgs {
 
 #define D_FLD(va, f) (W5PassDescBuf(va).d.f)
 
+vec4 decode_bf16_uvec2(uvec2 p) {
+    return vec4(
+        uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+        uintBitsToFloat(p.x & 0xFFFF0000u),
+        uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+        uintBitsToFloat(p.y & 0xFFFF0000u));
+}
+
 // ============================================================================
 // HM3_STAGE == 0: Parallel M-WG (HAS_LOOP=0) or 2*M-WG (HAS_LOOP=1)
 //   stage_post_attn + residual + ffn_depth_mix + (ffn_norm | FFN ctrl norm_cat)
@@ -523,20 +531,21 @@ void main() {
     const uint64_t desc_va = pc.descs_va;
     const uint     n_tok   = min(D_FLD(desc_va, n_tokens), 8u);
     BufVec4R       xb      = BufVec4R(D_FLD(desc_va, ctrl_cat_va)[0]);
-    ConstBufVec4   wb      = ConstBufVec4(D_FLD(desc_va, ctrl_down_w_va)[3] + uint64_t(row) * 4608ul * 4ul);
+    ConstBufUvec2  wb      = ConstBufUvec2(D_FLD(desc_va, ctrl_down_w_va)[3] + uint64_t(row) * 4608ul * 2ul);
 
     float acc[BATCH_M];
     [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) acc[m] = 0.0;
 
     // Unified branchless 2x software-pipelined DRAM prefetch across K4 = 1152 (4*256 + 128)
-    vec4 w_cur = wb.v[tid];
+    uvec2 p_cur = wb.v[tid];
     [[dont_unroll]] for (uint k_cur = tid; k_cur < 1152u; k_cur += 256u) {
-        const vec4 w_nxt = wb.v[min(k_cur + 256u, 1151u)];
+        const uvec2 p_nxt = wb.v[min(k_cur + 256u, 1151u)];
+        const vec4  w_cur = decode_bf16_uvec2(p_cur);
         [[unroll]] for (uint m = 0u; m < BATCH_M; ++m) {
             const uint tm = (m < n_tok) ? m : 0u;
             acc[m] += dot(w_cur, xb.v[tm * 1152u + k_cur]);
         }
-        w_cur = w_nxt;
+        p_cur = p_nxt;
     }
 
     // Subgroup -> WG reduction across 8 SGs
@@ -588,14 +597,14 @@ void main() {
     const uint     row     = (wg << 5u) + (sg << 2u) + r_sg; // 0..2303 exact
     const uint     k0      = l8 << 2u;
     const uint     k1      = (l8 + 8u) << 2u;
-    const uint64_t row_off = uint64_t(row) * 256ul;
+    const uint64_t row_off = uint64_t(row) * 128ul;
 
-    ConstBufVec4 gw = ConstBufVec4(D_FLD(desc_va, ctrl_gain_w_va)[3]   + row_off);
-    ConstBufVec4 fw = ConstBufVec4(D_FLD(desc_va, ctrl_forget_w_va)[3] + row_off);
-    const vec4   g0 = gw.v[l8];
-    const vec4   g1 = gw.v[l8 + 8u];
-    const vec4   f0 = fw.v[l8];
-    const vec4   f1 = fw.v[l8 + 8u];
+    ConstBufUvec2 gw = ConstBufUvec2(D_FLD(desc_va, ctrl_gain_w_va)[3]   + row_off);
+    ConstBufUvec2 fw = ConstBufUvec2(D_FLD(desc_va, ctrl_forget_w_va)[3] + row_off);
+    const vec4    g0 = decode_bf16_uvec2(gw.v[l8]);
+    const vec4    g1 = decode_bf16_uvec2(gw.v[l8 + 8u]);
+    const vec4    f0 = decode_bf16_uvec2(fw.v[l8]);
+    const vec4    f1 = decode_bf16_uvec2(fw.v[l8 + 8u]);
 
     BufF32R cur_b = BufF32R(D_FLD(desc_va, qkv_in_va)[0]);
     BufF32R msg_b = BufF32R(D_FLD(desc_va, h_msg_va));
@@ -687,14 +696,6 @@ void main() {
 #elif HM3_STAGE == 3
 
 shared float sh_red[BATCH_M][4]; // <= 128 B
-
-vec4 decode_bf16_uvec2(uvec2 p) {
-    return vec4(
-        uintBitsToFloat((p.x & 0xFFFFu) << 16u),
-        uintBitsToFloat(p.x & 0xFFFF0000u),
-        uintBitsToFloat((p.y & 0xFFFFu) << 16u),
-        uintBitsToFloat(p.y & 0xFFFF0000u));
-}
 
 void main() {
     const uint     wg      = gl_WorkGroupID.x;

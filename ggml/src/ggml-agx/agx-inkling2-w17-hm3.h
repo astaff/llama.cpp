@@ -19,10 +19,10 @@
 
 struct agx_w17_hm3_kernels {
     const agx_kernel * k_stage0[2]     = {};      // [has_loop]: stage_post_attn + res + depth_mix + (ffn_norm | norm_cat)
-    const agx_kernel * k_stage1[5]     = {};      // [m_bkt]:    FFN ctrl_down[3] (64 WGs x 256T, 1-pass M<=8)
+    const agx_kernel * k_stage1[6]     = {};      // [m_bkt]:    FFN ctrl_down[3] (64 WGs x 256T, 1-pass M<=8)
     const agx_kernel * k_stage2        = nullptr; // Wave 30:    40-core 72-WG x 256T FFN ctrl_up_mix (1x W read across M<=8!)
     const agx_kernel * k_stage2_norm   = nullptr; // Wave 30:    M-WG x 256T in-register FFN RMSNorm -> x_q + x_q_f16
-    const agx_kernel * k_stage3_rtr[5] = {};      // [m_bkt]:    Router GEMM (128 WGs x 128T, 1-pass M<=8)
+    const agx_kernel * k_stage3_rtr[6] = {};      // [m_bkt]:    Router GEMM (128 WGs x 128T, 1-pass M<=8)
     const agx_kernel * k_stage3_top8   = nullptr; //             Bitonic Top-8 + 9-WG WAR-safe cell_va[2] rollback
     bool               compiled        = false;
     bool               ok              = false;
@@ -31,9 +31,10 @@ struct agx_w17_hm3_kernels {
 static inline uint32_t agx_w17_hm3_m_bucket(uint32_t M) {
     if (M <= 1u) return 0u;
     if (M == 2u) return 1u;
-    if (M <= 4u) return 2u;
-    if (M == 5u) return 3u;
-    return 4u;
+    if (M == 3u) return 2u;
+    if (M == 4u) return 3u;
+    if (M == 5u) return 4u;
+    return 5u;
 }
 
 static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels * k) {
@@ -57,22 +58,24 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     k->k_stage0[1]     = compile_hm3("agx_w17_hm3_s0_lp",      0, 1, 0);
     k->k_stage1[0]     = compile_hm3("agx_w35_hm3_s1_m1",      1, 1, 1);
     k->k_stage1[1]     = compile_hm3("agx_w17_hm3_s1_m2",      1, 1, 2);
-    k->k_stage1[2]     = compile_hm3("agx_w17_hm3_s1_m4",      1, 1, 4);
-    k->k_stage1[3]     = compile_hm3("agx_w17_hm3_s1_m5",      1, 1, 5);
-    k->k_stage1[4]     = compile_hm3("agx_w17_hm3_s1_m8",      1, 1, 8);
+    k->k_stage1[2]     = compile_hm3("agx_w37_hm3_s1_m3",      1, 1, 3);
+    k->k_stage1[3]     = compile_hm3("agx_w17_hm3_s1_m4",      1, 1, 4);
+    k->k_stage1[4]     = compile_hm3("agx_w17_hm3_s1_m5",      1, 1, 5);
+    k->k_stage1[5]     = compile_hm3("agx_w17_hm3_s1_m8",      1, 1, 8);
     k->k_stage2        = compile_hm3("agx_w30_hm3_s2_up72",    2, 1, 0);
     k->k_stage2_norm   = compile_hm3("agx_w30_hm3_s2_norm",    5, 1, 0);
     k->k_stage3_rtr[0] = compile_hm3("agx_w35_hm3_s3_rtr_m1",  3, 0, 1);
     k->k_stage3_rtr[1] = compile_hm3("agx_w17_hm3_s3_rtr_m2",  3, 0, 2);
-    k->k_stage3_rtr[2] = compile_hm3("agx_w17_hm3_s3_rtr_m4",  3, 0, 4);
-    k->k_stage3_rtr[3] = compile_hm3("agx_w17_hm3_s3_rtr_m5",  3, 0, 5);
-    k->k_stage3_rtr[4] = compile_hm3("agx_w17_hm3_s3_rtr_m8",  3, 0, 8);
+    k->k_stage3_rtr[2] = compile_hm3("agx_w37_hm3_s3_rtr_m3",  3, 0, 3);
+    k->k_stage3_rtr[3] = compile_hm3("agx_w17_hm3_s3_rtr_m4",  3, 0, 4);
+    k->k_stage3_rtr[4] = compile_hm3("agx_w17_hm3_s3_rtr_m5",  3, 0, 5);
+    k->k_stage3_rtr[5] = compile_hm3("agx_w17_hm3_s3_rtr_m8",  3, 0, 8);
     k->k_stage3_top8   = compile_hm3("agx_w17_hm3_s3_top8_rb", 4, 0, 0);
 
     k->ok = k->k_stage0[0] && k->k_stage0[1] &&
-            k->k_stage1[0] && k->k_stage1[1] && k->k_stage1[2] && k->k_stage1[3] && k->k_stage1[4] &&
+            k->k_stage1[0] && k->k_stage1[1] && k->k_stage1[2] && k->k_stage1[3] && k->k_stage1[4] && k->k_stage1[5] &&
             k->k_stage2 && k->k_stage2_norm &&
-            k->k_stage3_rtr[0] && k->k_stage3_rtr[1] && k->k_stage3_rtr[2] && k->k_stage3_rtr[3] && k->k_stage3_rtr[4] &&
+            k->k_stage3_rtr[0] && k->k_stage3_rtr[1] && k->k_stage3_rtr[2] && k->k_stage3_rtr[3] && k->k_stage3_rtr[4] && k->k_stage3_rtr[5] &&
             k->k_stage3_top8;
     return k->ok;
 }

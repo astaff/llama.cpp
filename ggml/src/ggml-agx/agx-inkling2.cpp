@@ -1497,6 +1497,13 @@ struct agx_w4_bound_model {
     uint64_t tok_embd_va       = 0;
     uint64_t output_va         = 0;
     agx_w4_layer_coalesced layers[AGX_INKLING2_MAX_PHYS_LAYERS];
+
+    // Wave 37A: Load-time BF16 (RNE) loop controllers (-113.25 MB/step)
+    agx_bo * ctrl_bf16_bo              = nullptr;
+    bool     ctrl_bf16_valid           = false;
+    uint64_t ctrl_down_bf16_va[12][4]  = {};
+    uint64_t ctrl_gain_bf16_va[12][4]  = {};
+    uint64_t ctrl_forget_bf16_va[12][4] = {};
 };
 
 // Wave 7: DSpark Draft Megakernel max supported layers
@@ -1546,6 +1553,7 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w9_q8_gemv_m5_f16           = nullptr;
     const agx_kernel * k_w9_q8_gemv_m8_f16           = nullptr;
     const agx_kernel * k_w12_q8_lm_softcap_m1_f16    = nullptr;
+    const agx_kernel * k_w12_q8_lm_softcap_m3_f16    = nullptr;
     const agx_kernel * k_w12_q8_lm_softcap_m4_f16    = nullptr;
     const agx_kernel * k_w12_q8_lm_softcap_m5_f16    = nullptr;
     const agx_kernel * k_w12_q8_lm_softcap_m8_f16    = nullptr;
@@ -1727,6 +1735,11 @@ void agx_inkling2_engine_destroy(agx_inkling2_engine * eng) {
                 eng->w4_model.layers[i].valid = false;
             }
         }
+        if (eng->w4_model.ctrl_bf16_bo) {
+            agx_bo_free(eng->ctx->drm, eng->w4_model.ctrl_bf16_bo);
+            eng->w4_model.ctrl_bf16_bo    = nullptr;
+            eng->w4_model.ctrl_bf16_valid = false;
+        }
         if (eng->dspark_bound.w2_q4_bo) {
             agx_bo_free(eng->ctx->drm, eng->dspark_bound.w2_q4_bo);
         }
@@ -1901,6 +1914,8 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=8" });
     eng->k_w12_q8_lm_softcap_m1_f16  = compile_file_defs("agx_w35_q8_lm_softcap_m1_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=1", "SOFTCAP_EPILOGUE=1" });
+    eng->k_w12_q8_lm_softcap_m3_f16  = compile_file_defs("agx_w37_q8_lm_softcap_m3_f16", "agx_inkling2_dspark_mtp.comp",
+                                                         { "DSPARK_FUSED_MODE=12", "BATCH_CAP=3", "SOFTCAP_EPILOGUE=1" });
     eng->k_w12_q8_lm_softcap_m4_f16  = compile_file_defs("agx_w15_q8_lm_softcap_m4_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=4", "SOFTCAP_EPILOGUE=1" });
     eng->k_w12_q8_lm_softcap_m5_f16  = compile_file_defs("agx_w15_q8_lm_softcap_m5_f16", "agx_inkling2_dspark_mtp.comp",
@@ -3785,6 +3800,17 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
     return true;
 }
 
+static inline uint16_t agx_f32_to_bf16_rne(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | (((u & 0x007FFFFFu) != 0u) ? 0x0040u : 0u));
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
 static bool ensure_w4_bound_model(agx_inkling2_engine * eng, const agx_inkling2_model_tensors & W) {
     const uint64_t tok_va = agx_tensor_gpu_va(W.tok_embd);
     const uint64_t out_va = agx_tensor_gpu_va(W.output);
@@ -3792,13 +3818,21 @@ static bool ensure_w4_bound_model(agx_inkling2_engine * eng, const agx_inkling2_
         return true;
     }
 
-    // Free any previously bound model's coalesced W_attn_in BOs
+    // Free any previously bound model's coalesced W_attn_in BOs and BF16 loop controllers
     for (uint32_t ip = 0; ip < AGX_INKLING2_MAX_PHYS_LAYERS; ++ip) {
         if (eng->w4_model.layers[ip].valid) {
             agx_repack_coalesced_free(eng->ctx->drm, &eng->w4_model.layers[ip].w_attn_in);
             eng->w4_model.layers[ip] = agx_w4_layer_coalesced{};
         }
     }
+    if (eng->w4_model.ctrl_bf16_bo) {
+        agx_bo_free(eng->ctx->drm, eng->w4_model.ctrl_bf16_bo);
+        eng->w4_model.ctrl_bf16_bo = nullptr;
+    }
+    eng->w4_model.ctrl_bf16_valid = false;
+    std::memset(eng->w4_model.ctrl_down_bf16_va,   0, sizeof(eng->w4_model.ctrl_down_bf16_va));
+    std::memset(eng->w4_model.ctrl_gain_bf16_va,   0, sizeof(eng->w4_model.ctrl_gain_bf16_va));
+    std::memset(eng->w4_model.ctrl_forget_bf16_va, 0, sizeof(eng->w4_model.ctrl_forget_bf16_va));
     eng->w4_model.bound = false;
 
     for (uint32_t ip = 0; ip < 24u; ++ip) {
@@ -3841,6 +3875,66 @@ static bool ensure_w4_bound_model(agx_inkling2_engine * eng, const agx_inkling2_
                         C.q_prefix_rows += C.row_cnt[m];
                     }
                 }
+            }
+        }
+    }
+
+    // Wave 37A: Load-time F32 -> BF16 (RNE) conversion of all 12 * 4 loop controllers (54.0 MiB SLC-stream RO BO)
+    {
+        bool all_ctrl_f32 = true;
+        for (uint32_t l = 0; l < 12u && all_ctrl_f32; ++l) {
+            const auto & LP = W.loop_layers[l];
+            for (uint32_t c = 0; c < 4u; ++c) {
+                const ggml_tensor * td = LP.ctrl_down[c];
+                const ggml_tensor * tg = LP.ctrl_gain[c];
+                const ggml_tensor * tf = LP.ctrl_forget[c];
+                if (!td || !tg || !tf ||
+                    td->type != GGML_TYPE_F32 || tg->type != GGML_TYPE_F32 || tf->type != GGML_TYPE_F32 ||
+                    !td->data || !tg->data || !tf->data ||
+                    !ggml_is_contiguous(td) || !ggml_is_contiguous(tg) || !ggml_is_contiguous(tf) ||
+                    td->ne[0] != 4608 || td->ne[1] != 64 ||
+                    tg->ne[0] != 64   || tg->ne[1] != 2304 ||
+                    tf->ne[0] != 64   || tf->ne[1] != 2304) {
+                    all_ctrl_f32 = false;
+                    break;
+                }
+            }
+        }
+        if (all_ctrl_f32) {
+            constexpr size_t k_down_elems = 4608u * 64u;
+            constexpr size_t k_up_elems   = 64u * 2304u;
+            constexpr size_t k_down_bytes = k_down_elems * sizeof(uint16_t); // 589,824 B
+            constexpr size_t k_up_bytes   = k_up_elems   * sizeof(uint16_t); // 294,912 B
+            constexpr size_t k_total_bytes = 12u * 4u * (k_down_bytes + 2u * k_up_bytes); // 56,623,104 B (54.0 MiB)
+            static_assert(k_total_bytes == 56623104u, "w37_ctrl_bf16 size mismatch");
+
+            agx_bo * bo = agx_bo_alloc(eng->ctx->drm, k_total_bytes,
+                                       AGX_BO_SLC_STREAM | AGX_BO_READONLY, "w37_ctrl_bf16");
+            if (bo && bo->cpu_ptr && bo->gpu_va != 0ull) {
+                auto * dst_u8  = static_cast<uint8_t *>(bo->cpu_ptr);
+                size_t cur_off = 0u;
+                auto convert_tensor = [&](const ggml_tensor * t, size_t n_elems, uint64_t * out_va) {
+                    const auto * src = static_cast<const float *>(t->data);
+                    auto *       dst = reinterpret_cast<uint16_t *>(dst_u8 + cur_off);
+                    for (size_t i = 0; i < n_elems; ++i) {
+                        dst[i] = agx_f32_to_bf16_rne(src[i]);
+                    }
+                    *out_va = bo->gpu_va + static_cast<uint64_t>(cur_off);
+                    cur_off += n_elems * sizeof(uint16_t);
+                };
+                for (uint32_t l = 0; l < 12u; ++l) {
+                    const auto & LP = W.loop_layers[l];
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        convert_tensor(LP.ctrl_down[c],   k_down_elems, &eng->w4_model.ctrl_down_bf16_va[l][c]);
+                        convert_tensor(LP.ctrl_gain[c],   k_up_elems,   &eng->w4_model.ctrl_gain_bf16_va[l][c]);
+                        convert_tensor(LP.ctrl_forget[c], k_up_elems,   &eng->w4_model.ctrl_forget_bf16_va[l][c]);
+                    }
+                }
+                eng->w4_model.ctrl_bf16_bo    = bo;
+                eng->w4_model.ctrl_bf16_valid = true;
+            } else {
+                if (bo) agx_bo_free(eng->ctx->drm, bo);
+                AGX_LOG_WARN("agx-inkling2: w37_ctrl_bf16 BO alloc failed; falling back to F32 loop controllers");
             }
         }
     }
@@ -6691,6 +6785,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             return false;
         }
 
+        const bool use_ctrl_bf16 = eng->w4_model.ctrl_bf16_valid && eng->w17_hm3.ok && eng->w17_hm4.compiled;
+
         agx_w5_pass_desc mdescs[48]{};
         std::vector<uint64_t> m_blocks;
         m_blocks.reserve(6);
@@ -6774,10 +6870,19 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     d.qkv_mix_n_blocks = (uint32_t) m_blocks.size();
                     if (!d.qkv_mix_bptrs_va) return false;
                 }
-                for (int c = 0; c < 4; ++c) {
-                    d.ctrl_down_w_va[c]   = agx_tensor_gpu_va(loop->ctrl_down[c]);
-                    d.ctrl_gain_w_va[c]   = agx_tensor_gpu_va(loop->ctrl_gain[c]);
-                    d.ctrl_forget_w_va[c] = agx_tensor_gpu_va(loop->ctrl_forget[c]);
+                if (use_ctrl_bf16) {
+                    const uint32_t li = P.ip - 6u;
+                    for (int c = 0; c < 4; ++c) {
+                        d.ctrl_down_w_va[c]   = eng->w4_model.ctrl_down_bf16_va[li][c];
+                        d.ctrl_gain_w_va[c]   = eng->w4_model.ctrl_gain_bf16_va[li][c];
+                        d.ctrl_forget_w_va[c] = eng->w4_model.ctrl_forget_bf16_va[li][c];
+                    }
+                } else {
+                    for (int c = 0; c < 4; ++c) {
+                        d.ctrl_down_w_va[c]   = agx_tensor_gpu_va(loop->ctrl_down[c]);
+                        d.ctrl_gain_w_va[c]   = agx_tensor_gpu_va(loop->ctrl_gain[c]);
+                        d.ctrl_forget_w_va[c] = agx_tensor_gpu_va(loop->ctrl_forget[c]);
+                    }
                 }
                 d.attn_norm_w_va[0] = agx_tensor_gpu_va(P.is_swa ? layer.attn_norm : layer.attn_q_inp_norm);
                 d.attn_norm_w_va[1] = agx_tensor_gpu_va(P.is_swa ? layer.attn_norm : layer.attn_k_inp_norm);
@@ -6860,7 +6965,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 if (!d.ffn_bptrs_va) return false;
             }
 
-            const bool fuse_wo = !eng->w17_hm3.ok && (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
+            const bool fuse_wo = !use_ctrl_bf16 && (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
                                  (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
             d.flags = (P.is_swa         ? AGX_W5_PFLAG_IS_SWA            : 0u) |
                       (need_qkv_mix     ? AGX_W5_PFLAG_NEED_QKV_MIX      : 0u) |
@@ -7094,8 +7199,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                               : ((M == 5u) ? eng->k_w9_q8_gemv_m5_f16 : eng->k_w9_q8_gemv_m8_f16)));
             const bool         wo_q8_3072     = (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
-            const bool         use_w10_wo_f16 = !eng->w17_hm3.ok && wo_q8_3072;
-            const bool         use_w31_wo_f16 =  eng->w17_hm3.ok && wo_q8_3072 && (k_w31_wo_f16 != nullptr);
+            const bool         use_w10_wo_f16 = !use_ctrl_bf16 && wo_q8_3072;
+            const bool         use_w31_wo_f16 =  use_ctrl_bf16 && wo_q8_3072 && (k_w31_wo_f16 != nullptr);
             const bool         use_wo_out_f16 = use_w10_wo_f16 || use_w31_wo_f16;
             {
                 const uint32_t n_str = G.n_stream;
@@ -7226,7 +7331,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
 
             // Stage 1c (Fused W_o) + Stage 2a + FFN Loop Ctrl + Stage 2b (Router):
             // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=3)
-            if (eng->w17_hm3.ok) {
+            if (use_ctrl_bf16) {
                 if (!agx_w17_hm3_dispatch(stream, &eng->w17_hm3, w5m_descs_gpu_va, v, M, P.has_loop)) {
                     return false;
                 }
@@ -7294,7 +7399,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             // Stage 3b -> NEXT PASS Stage 0a FUSED:
             // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=4)
             const bool next_has_loop = (v < 47u && G.passes[v + 1u].has_loop);
-            if (eng->w17_hm4.compiled) {
+            if (use_ctrl_bf16) {
                 if (!agx_w17_hm4_dispatch(stream, &eng->w17_hm4, w5m_descs_gpu_va, v, M, next_has_loop)) {
                     return false;
                 }
@@ -7360,10 +7465,12 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         if (!agx_gemm_infer_weight_layout(W.output, &lm_layout)) return false;
         const agx_kernel * k_lm_sc = (G.n_out == 1u && eng->k_w12_q8_lm_softcap_m1_f16)
                                    ? eng->k_w12_q8_lm_softcap_m1_f16
-                                   : ((G.n_out <= 4u) ? eng->k_w12_q8_lm_softcap_m4_f16
-                                   : ((G.n_out == 5u && eng->k_w12_q8_lm_softcap_m5_f16)
-                                       ? eng->k_w12_q8_lm_softcap_m5_f16
-                                       : eng->k_w12_q8_lm_softcap_m8_f16));
+                                   : ((G.n_out <= 3u && eng->k_w12_q8_lm_softcap_m3_f16)
+                                       ? eng->k_w12_q8_lm_softcap_m3_f16
+                                       : ((G.n_out <= 4u) ? eng->k_w12_q8_lm_softcap_m4_f16
+                                       : ((G.n_out == 5u && eng->k_w12_q8_lm_softcap_m5_f16)
+                                           ? eng->k_w12_q8_lm_softcap_m5_f16
+                                           : eng->k_w12_q8_lm_softcap_m8_f16)));
         if (G.n_out >= 1u && G.n_out <= 8u &&
             lm_layout == AGX_WEIGHT_Q8_0_REPACKED && lm_f16_ready &&
             (D % 256u) == 0u && k_lm_sc != nullptr && G.result_output_va != 0ull) {

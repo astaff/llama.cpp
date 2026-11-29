@@ -76,6 +76,7 @@ layout(local_size_x = LOCAL_X, local_size_y = 1, local_size_z = 1) in;
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufF32   { float     v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4  { vec4      v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer ConstBufI32   { int       v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer ConstBufUvec2 { uvec2     v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer ConstBufU64   { uint64_t  v[]; };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4)  buffer BufF32     { float     v[]; };
@@ -244,6 +245,14 @@ layout(push_constant) uniform PushArgs {
 } pc;
 
 #define D_FLD(va, f) (W5PassDescBuf(va).d.f)
+
+vec4 decode_bf16_uvec2(uvec2 p) {
+    return vec4(
+        uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+        uintBitsToFloat(p.x & 0xFFFF0000u),
+        uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+        uintBitsToFloat(p.y & 0xFFFF0000u));
+}
 
 const uint  D          = 2304u;
 const uint  D4         = 576u;
@@ -797,9 +806,9 @@ void main() {
     const uint c   = r >> 6u;
     const uint row = r & 63u;
 
-    ConstBufVec4 wb = ConstBufVec4(D_FLD(d1_va, ctrl_down_w_va)[c] + uint64_t(row) * 4608ul * 4ul);
-    ConstBufVec4 xb = ConstBufVec4(D_FLD(d1_va, ctrl_cat_va)[c]);
-    BufF32       gb = BufF32(D_FLD(d1_va, ctrl_gate_va)[c]);
+    ConstBufUvec2 wb = ConstBufUvec2(D_FLD(d1_va, ctrl_down_w_va)[c] + uint64_t(row) * 4608ul * 2ul);
+    ConstBufVec4  xb = ConstBufVec4(D_FLD(d1_va, ctrl_cat_va)[c]);
+    BufF32        gb = BufF32(D_FLD(d1_va, ctrl_gate_va)[c]);
 
     const uint n_tok_m1 = n_tok - 1u;
     float acc[BATCH_M];
@@ -811,16 +820,18 @@ void main() {
     // Subgroup-uniform k_end (1024 for SGs 0..3, 768 for SGs 4..7) gives a single
     // branch-free 2x-prefetched loop + peeled final step (0 warp divergence, <= 103 hGPR!)
     const uint k_end = (sg < 4u) ? (tid + 1024u) : (tid + 768u);
-    vec4 w_cur = wb.v[tid];
+    uvec2 p_cur = wb.v[tid];
     [[dont_unroll]] for (uint k0 = tid; k0 < k_end; k0 += 256u) {
-        vec4 w_nxt = wb.v[k0 + 256u];
+        const uvec2 p_nxt = wb.v[k0 + 256u];
+        const vec4  w_cur = decode_bf16_uvec2(p_cur);
         [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
             acc[m] += dot(w_cur, xb.v[min(m, n_tok_m1) * 1152u + k0]);
         }
-        w_cur = w_nxt;
+        p_cur = p_nxt;
     }
     // Final peeled step at k0 = k_end
     {
+        const vec4 w_cur = decode_bf16_uvec2(p_cur);
         [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
             acc[m] += dot(w_cur, xb.v[min(m, n_tok_m1) * 1152u + k_end]);
         }
@@ -884,14 +895,14 @@ void main() {
     const uint     row     = (wg_c << 5u) + (sg << 2u) + r_sg; // 0..2303 exact
     const uint     k0      = l8 << 2u;
     const uint     k1      = (l8 + 8u) << 2u;
-    const uint64_t row_off = uint64_t(row) * 256ul;
+    const uint64_t row_off = uint64_t(row) * 128ul;
 
-    ConstBufVec4 gw = ConstBufVec4(D_FLD(d1_va, ctrl_gain_w_va)[c]   + row_off);
-    ConstBufVec4 fw = ConstBufVec4(D_FLD(d1_va, ctrl_forget_w_va)[c] + row_off);
-    const vec4   g0 = gw.v[l8];
-    const vec4   g1 = gw.v[l8 + 8u];
-    const vec4   f0 = fw.v[l8];
-    const vec4   f1 = fw.v[l8 + 8u];
+    ConstBufUvec2 gw = ConstBufUvec2(D_FLD(d1_va, ctrl_gain_w_va)[c]   + row_off);
+    ConstBufUvec2 fw = ConstBufUvec2(D_FLD(d1_va, ctrl_forget_w_va)[c] + row_off);
+    const vec4    g0 = decode_bf16_uvec2(gw.v[l8]);
+    const vec4    g1 = decode_bf16_uvec2(gw.v[l8 + 8u]);
+    const vec4    f0 = decode_bf16_uvec2(fw.v[l8]);
+    const vec4    f1 = decode_bf16_uvec2(fw.v[l8 + 8u]);
 
     ConstBufF32 cb    = ConstBufF32(is_swa1 ? D_FLD(d1_va, qkv_in_va)[0] : D_FLD(d1_va, qkv_in_va)[c]);
     ConstBufF32 mb    = ConstBufF32(D_FLD(d1_va, h_msg_va));
