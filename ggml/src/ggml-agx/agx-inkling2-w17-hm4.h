@@ -98,10 +98,13 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
                               &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
-        // WAR-safe 18-WG parallel shortconv rollback after all Stage 0 r_l_va reads retire
+        // WAR-safe 18-WG parallel shortconv rollback after all Stage 0 r_l_va reads retire.
+        // Wave 25: cell_va[3] is only read on the next decode step (never by pass[v+1] attn_in),
+        // so elide STRONG_USC on v < 47 (-11 STRONG_USC barriers overlapped with attn_in[v+1]!).
         ppc.n_wg = 18u;
         if (!agx_cdm_dispatch(stream, k->k_rollback, 18u, 1u, 1u,
-                              &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                              &ppc, sizeof(ppc),
+                              (v < 47u) ? AGX_BARRIER_NONE : AGX_BARRIER_STRONG_USC)) {
             return false;
         }
         return true;
