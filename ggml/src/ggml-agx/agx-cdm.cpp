@@ -1710,6 +1710,10 @@ int agx_cdm_wait(agx_cdm_stream * s, uint64_t * out_gpu_ns) {
     return 0;
 }
 
+uint64_t agx_cdm_in_flight_point(const agx_cdm_stream * s) {
+    return s ? s->in_flight_point : 0ULL;
+}
+
 agx_bo * agx_cdm_get_sense_barrier_bo(agx_cdm_stream * s) {
     return s ? s->sense_barrier_bo : nullptr;
 }
@@ -1806,6 +1810,29 @@ void agx_cdm_stream_tag_replay(agx_cdm_stream * s,
     s->replay.hit_count  = 0;
 }
 
+bool agx_cdm_stream_matches_replay(const agx_cdm_stream * s,
+                                   uint64_t               graph_uid,
+                                   int                    n_nodes,
+                                   const void *           first_node,
+                                   const void *           last_node,
+                                   uint64_t               bo_epoch) {
+    if (AGX_UNLIKELY(!s || graph_uid == 0 || n_nodes <= 0)) {
+        return false;
+    }
+    return s->replay.valid &&
+           s->allow_replay &&
+           s->replay.graph_uid == graph_uid &&
+           s->replay.n_nodes == n_nodes &&
+           s->replay.first_node == first_node &&
+           s->replay.last_node == last_node &&
+           s->replay.bo_epoch == bo_epoch &&
+           s->replay.record_gen == s->record_gen &&
+           s->terminated &&
+           s->cmd_offset > 0 &&
+           agx_cdm_replay_enabled() &&
+           agx_drm_vm_error(s->dev) == 0;
+}
+
 bool agx_cdm_stream_try_replay(agx_cdm_stream * s,
                                uint64_t         graph_uid,
                                int              n_nodes,
@@ -1821,19 +1848,21 @@ bool agx_cdm_stream_try_replay(agx_cdm_stream * s,
     const bool emit_stats = g_agx_stats_enabled();
     const auto t_enter = emit_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-    if (!s->replay.valid ||
-        !s->allow_replay ||
-        s->replay.graph_uid != graph_uid ||
-        s->replay.n_nodes != n_nodes ||
-        s->replay.first_node != first_node ||
-        s->replay.last_node != last_node ||
-        s->replay.bo_epoch != bo_epoch ||
-        s->replay.record_gen != s->record_gen ||
-        !s->terminated ||
-        s->cmd_offset == 0 ||
-        !agx_cdm_replay_enabled() ||
-        agx_drm_vm_error(s->dev) != 0) {
+    if (!agx_cdm_stream_matches_replay(s, graph_uid, n_nodes, first_node, last_node, bo_epoch)) {
         return false;
+    }
+
+    // If a prior async submission on this stream is still in flight, drain it before
+    // resetting the shared sense-reversing barrier and re-submitting the same CDM ring.
+    if (s->in_flight_point != 0) {
+        const int wret = agx_cdm_wait(s, nullptr);
+        if (wret != 0) {
+            s->replay.valid = false;
+            if (out_ret) {
+                *out_ret = wret;
+            }
+            return true;
+        }
     }
 
     // Reset stream sense-reversing barrier counters (arrived=0, sense=0, epoch=0)

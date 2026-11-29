@@ -344,9 +344,23 @@ struct agx_graph_exec_state {
     agx_bo *                    ctrl_gate_bo   = nullptr;
     size_t                      ctrl_gate_cap_B = 0;
     agx_graph_exec_stats        stats          = {};
+    int64_t                     max_batch_tokens = 0;
     bool                        initialized    = false;
     bool                        precompiled_llm = false;
 };
+
+static inline void agx_wait_and_free_bo(agx_backend_context * ctx, agx_bo *& bo) {
+    if (!bo) {
+        return;
+    }
+    if (ctx && ctx->stream && agx_cdm_in_flight_point(ctx->stream) != 0) {
+        agx_cdm_wait(ctx->stream, nullptr);
+    }
+    if (ctx && ctx->drm) {
+        agx_bo_free(ctx->drm, bo);
+    }
+    bo = nullptr;
+}
 
 static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
     if (!ctx) return nullptr;
@@ -792,7 +806,7 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
     //    n_ubatch peak graph so Code 1k..32k pay ZERO BO free/alloc/VM-bind stalls!
     constexpr size_t k_fa_bounds_pool_B = 131072u;
     if (!st->fa_bounds_bo || st->fa_bounds_cap_B < k_fa_bounds_pool_B) {
-        if (st->fa_bounds_bo) agx_bo_free(ctx->drm, st->fa_bounds_bo);
+        agx_wait_and_free_bo(ctx, st->fa_bounds_bo);
         st->fa_bounds_bo = agx_bo_alloc(ctx->drm, k_fa_bounds_pool_B,
                                         AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "ge-fa-bounds");
         st->fa_bounds_cap_B = st->fa_bounds_bo ? k_fa_bounds_pool_B : 0u;
@@ -818,7 +832,7 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
             const size_t cand_slot_B  = agx_align_up(max_redir_elem_B, AGX_PAGE_SIZE);
             const size_t total_need_B = cand_slot_B * 4u;
             if (!st->redirect_tmp_bo || st->redirect_tmp_cap_B < total_need_B) {
-                if (st->redirect_tmp_bo) agx_bo_free(ctx->drm, st->redirect_tmp_bo);
+                agx_wait_and_free_bo(ctx, st->redirect_tmp_bo);
                 const uint32_t rflags = (total_need_B <= 32u * 1024u * 1024u)
                     ? (AGX_BO_SLC_PIN | AGX_BO_WRITEBACK)
                     : (AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK);
@@ -874,7 +888,7 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
         if (n_ctrl_cand >= 2u && m2 > 0u && any_ctrl_fused) {
             const size_t gate_total_B = agx_align_up(m2, AGX_PAGE_SIZE) * 3u;
             if (gate_total_B <= 32u * 1024u * 1024u && (!st->ctrl_gate_bo || st->ctrl_gate_cap_B < gate_total_B)) {
-                if (st->ctrl_gate_bo) agx_bo_free(ctx->drm, st->ctrl_gate_bo);
+                agx_wait_and_free_bo(ctx, st->ctrl_gate_bo);
                 st->ctrl_gate_bo    = agx_bo_alloc(ctx->drm, gate_total_B, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "ge-ctrl-gate");
                 st->ctrl_gate_cap_B = st->ctrl_gate_bo ? gate_total_B : 0u;
             }
@@ -884,7 +898,7 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
                                  + agx_align_up(m3, AGX_PAGE_SIZE) + agx_align_up(m7, AGX_PAGE_SIZE);
             const size_t total_B = bank_B * 3u;
             if (total_B <= 384u * 1024u * 1024u && (!st->ctrl_pipe_bo || st->ctrl_pipe_cap_B < total_B)) {
-                if (st->ctrl_pipe_bo) agx_bo_free(ctx->drm, st->ctrl_pipe_bo);
+                agx_wait_and_free_bo(ctx, st->ctrl_pipe_bo);
                 const uint32_t cflags = (total_B <= 32u * 1024u * 1024u)
                     ? (AGX_BO_SLC_PIN | AGX_BO_WRITEBACK)
                     : (AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK);
@@ -1096,6 +1110,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     }
     if (cgraph->n_nodes == 0) {
         return GGML_STATUS_SUCCESS;
+    }
+    if (agx_drm_vm_error(ctx->drm) != 0) {
+        return GGML_STATUS_FAILED;
     }
 
     auto * st = get_exec_state(ctx);
@@ -1470,7 +1487,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             const size_t cand_slot_B = agx_align_up(max_redir_elem_B, AGX_PAGE_SIZE);
             const size_t total_need_B = cand_slot_B * k_redir_slots;
             if (!st->redirect_tmp_bo || st->redirect_tmp_cap_B < total_need_B) {
-                if (st->redirect_tmp_bo) agx_bo_free(ctx->drm, st->redirect_tmp_bo);
+                agx_wait_and_free_bo(ctx, st->redirect_tmp_bo);
                 const uint32_t rflags = (total_need_B <= 32u * 1024u * 1024u)
                     ? (AGX_BO_SLC_PIN | AGX_BO_WRITEBACK)
                     : (AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK);
@@ -1569,7 +1586,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             const size_t gate_total_B = s2 * k_ctrl_pipe_banks;
             if (gate_total_B <= 32u * 1024u * 1024u) {
                 if (!st->ctrl_gate_bo || st->ctrl_gate_cap_B < gate_total_B) {
-                    if (st->ctrl_gate_bo) agx_bo_free(ctx->drm, st->ctrl_gate_bo);
+                    agx_wait_and_free_bo(ctx, st->ctrl_gate_bo);
                     st->ctrl_gate_bo    = agx_bo_alloc(ctx->drm, gate_total_B, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "ge-ctrl-gate");
                     st->ctrl_gate_cap_B = st->ctrl_gate_bo ? gate_total_B : 0u;
                 }
@@ -1587,7 +1604,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             const size_t total_B = bank_B * k_ctrl_pipe_banks;
             if (total_B <= 384u * 1024u * 1024u) {
                 if (!st->ctrl_pipe_bo || st->ctrl_pipe_cap_B < total_B) {
-                    if (st->ctrl_pipe_bo) agx_bo_free(ctx->drm, st->ctrl_pipe_bo);
+                    agx_wait_and_free_bo(ctx, st->ctrl_pipe_bo);
                     const uint32_t cflags = (total_B <= 32u * 1024u * 1024u)
                         ? (AGX_BO_SLC_PIN | AGX_BO_WRITEBACK)
                         : (AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK);
@@ -1656,7 +1673,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         const size_t need_B = agx_align_up((size_t) n_qt * 16u, 256u);
         if (fa_bounds_used_B + need_B > k_fa_bounds_pool_B) return false;
         if (!st->fa_bounds_bo || st->fa_bounds_cap_B < k_fa_bounds_pool_B) {
-            if (st->fa_bounds_bo) agx_bo_free(ctx->drm, st->fa_bounds_bo);
+            agx_wait_and_free_bo(ctx, st->fa_bounds_bo);
             st->fa_bounds_bo = agx_bo_alloc(ctx->drm, k_fa_bounds_pool_B, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "ge-fa-bounds");
             st->fa_bounds_cap_B = st->fa_bounds_bo ? k_fa_bounds_pool_B : 0u;
         }
@@ -5986,13 +6003,26 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     // Pre-size shared alias-trampoline BO ONCE before encoding the CDM stream so
     // its GPU VA never moves mid-submission!
     size_t max_alias_tmp_B = 0u;
+    int64_t graph_max_tokens = 0;
     for (size_t u = 0; u < n_items; ++u) {
-        if (st->ordered_items[u].alias_tmp_need_B > max_alias_tmp_B) {
-            max_alias_tmp_B = st->ordered_items[u].alias_tmp_need_B;
+        const auto & it = st->ordered_items[u];
+        if (it.alias_tmp_need_B > max_alias_tmp_B) {
+            max_alias_tmp_B = it.alias_tmp_need_B;
+        }
+        if (it.node && it.node->ne[1] > graph_max_tokens) {
+            graph_max_tokens = it.node->ne[1];
         }
     }
+    if (graph_max_tokens > st->max_batch_tokens) {
+        // Drain any in-flight async work before dispatching a larger batch so
+        // downstream runners (MoE / GEMM / FA) never free an in-flight scratch BO.
+        if (agx_cdm_in_flight_point(stream) != 0) {
+            agx_cdm_wait(stream, nullptr);
+        }
+        st->max_batch_tokens = graph_max_tokens;
+    }
     if (max_alias_tmp_B > 0u && (!st->alias_tmp_bo || max_alias_tmp_B > st->alias_tmp_cap_B)) {
-        if (st->alias_tmp_bo) agx_bo_free(ctx->drm, st->alias_tmp_bo);
+        agx_wait_and_free_bo(ctx, st->alias_tmp_bo);
         const uint32_t aflags = (max_alias_tmp_B <= 24u * 1024u * 1024u)
             ? (AGX_BO_SLC_PIN | AGX_BO_WRITEBACK)
             : (AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK);
@@ -7079,12 +7109,18 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         }
     } else if (has_dispatched) {
         // Single memory-scope host visibility barrier at end of entire graph!
+        // Submit asynchronously by default so CPU graph-build + kq_mask prep for the
+        // next chunk overlaps with GPU execution; host readbacks & next-chunk staging
+        // copies synchronize cleanly via agx_backend_synchronize / agx_cdm_wait.
+        const bool sync_submit = print_stats || ctx->profile || ctx->debug;
         agx_cdm_barrier_host(stream);
-        if (agx_cdm_submit(stream, true, &gpu_ns) != 0) {
+        if (agx_cdm_submit(stream, sync_submit, sync_submit ? &gpu_ns : nullptr) != 0) {
             AGX_LOG_ERROR("agx_graph_compute: CDM submit failed");
             return GGML_STATUS_FAILED;
         }
-        st->stats.total_gpu_ns += gpu_ns;
+        if (sync_submit) {
+            st->stats.total_gpu_ns += gpu_ns;
+        }
     }
 
     if (print_stats && n_exec >= 64u) {

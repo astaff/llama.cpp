@@ -96,9 +96,12 @@ AGX_WEAK void agx_graph_exec_cleanup(agx_backend_context * ctx) {
 
 namespace {
 
-// Threshold above which single allocations default to cold streaming VA/WC policy
-// (e.g. 14.7 GB MoE expert blobs) to keep the 48 MB SLC free for hot working sets.
-constexpr size_t kAgxSlcPinMaxBufferBytes    = 256ULL * 1024ULL * 1024ULL;
+// Threshold above which single non-repack allocations default to cold streaming VA policy
+// (e.g. 14.7 GB MoE expert blobs or >1 GiB Full KV caches) to keep the 48 MB SLC free for
+// hot working sets. Keep <= 1 GiB allocations (notably the ~646 MiB llama-server -c 40960
+// compute/activation buffer, whose hot per-layer activation working set is ~25-40 MiB) on
+// AGX_BO_SLC_PIN so multi-chunk PP activations hit the 48 MB SLC just like llama-bench.
+constexpr size_t kAgxSlcPinMaxBufferBytes    = 1024ULL * 1024ULL * 1024ULL;
 constexpr size_t kAgxRepackSlcPinMaxBytes    = AGX_SLC_BYTES; // 48 MiB
 
 struct agx_device_state {
@@ -179,6 +182,10 @@ static void agx_buf_free(ggml_backend_buffer_t buffer) {
     auto * bctx = static_cast<agx_buffer_ctx *>(buffer->context);
     if (bctx) {
         if (bctx->bo) {
+            // Drain any in-flight async GPU work before unbinding/freeing a device BO.
+            if (bctx->dev) {
+                agx_drm_sync_all(bctx->dev);
+            }
             agx_bo_free(bctx->dev, bctx->bo);
         }
         delete bctx;
@@ -199,8 +206,11 @@ static enum ggml_status agx_buf_init_tensor(ggml_backend_buffer_t buffer, struct
 
 static void agx_buf_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor,
                                   uint8_t value, size_t offset, size_t size) {
-    (void) buffer;
+    auto * bctx = static_cast<agx_buffer_ctx *>(buffer->context);
     if (tensor && tensor->data && size > 0) {
+        if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+            agx_drm_sync_all(bctx->dev);
+        }
         std::memset(static_cast<uint8_t *>(tensor->data) + offset, value, size);
     }
 }
@@ -219,6 +229,12 @@ static void agx_buf_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor 
         g_agx_repack_bytes_loaded.fetch_add(size, std::memory_order_relaxed);
         return;
     }
+    // Keep AGX_Host staging writes (e.g. llama_context::process_ubatch set_inputs / kq_mask)
+    // completely non-blocking so they overlap with the in-flight GPU chunk. Only sync when
+    // writing directly into a device-side AGX0 buffer while GPU work may be in flight.
+    if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+        agx_drm_sync_all(bctx->dev);
+    }
     if (bctx && !bctx->is_repacked && !bctx->is_host_import && offset == 0 &&
         bctx->size >= 256ULL * 1024ULL * 1024ULL &&
         ggml_nbytes(tensor) >= 4ULL * 1024ULL * 1024ULL &&
@@ -234,6 +250,9 @@ static void agx_buf_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_t
     if (!tensor || !tensor->data || !data || size == 0) {
         return;
     }
+    if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+        agx_drm_sync_all(bctx->dev);
+    }
     if (bctx && bctx->is_repacked && agx_repack_supports_tensor(tensor)) {
         agx_repack_get_tensor(tensor, data, offset, size);
         return;
@@ -245,6 +264,11 @@ static bool agx_buf_cpy_tensor(ggml_backend_buffer_t buffer, const struct ggml_t
     auto * dst_ctx = static_cast<agx_buffer_ctx *>(buffer->context);
     if (!src || !dst || !src->data || !dst->data) {
         return false;
+    }
+    if (dst_ctx && dst_ctx->dev &&
+        (!ggml_backend_buffer_is_host(dst->buffer) ||
+         (src->buffer && !ggml_backend_buffer_is_host(src->buffer)))) {
+        agx_drm_sync_all(dst_ctx->dev);
     }
     const bool dst_repacked = dst_ctx && dst_ctx->is_repacked && agx_repack_supports_tensor(dst);
     const bool src_repacked = agx_tensor_is_repacked(src) && agx_repack_supports_tensor(src);
@@ -282,6 +306,9 @@ static bool agx_buf_cpy_tensor(ggml_backend_buffer_t buffer, const struct ggml_t
 static void agx_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * bctx = static_cast<agx_buffer_ctx *>(buffer->context);
     if (bctx && bctx->cpu_ptr && bctx->size > 0) {
+        if (bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+            agx_drm_sync_all(bctx->dev);
+        }
         std::memset(bctx->cpu_ptr, value, bctx->size);
     }
 }
@@ -363,9 +390,9 @@ static ggml_backend_buffer_t agx_buft_alloc_buffer(ggml_backend_buffer_type_t bu
     } else {
         if (alloc_size > kAgxSlcPinMaxBufferBytes) {
             policy   = AGX_CACHE_SLC_STREAM;
-            // Wave 24: Keep GPU SLC_STREAM policy for large non-repack buffers (e.g. 646 MiB
-            // compute/logits buffer) while enabling CPU Write-Back (ASAHI_GEM_WRITEBACK) so
-            // llama_decode logit readbacks run at ~60 GB/s (0.05 ms) instead of WC ~5 GB/s (0.56 ms).
+            // Wave 24: Keep GPU SLC_STREAM policy for >1 GiB non-repack buffers (e.g. cold
+            // unrepacked model weights / huge Full KV caches) while enabling CPU Write-Back
+            // (ASAHI_GEM_WRITEBACK) for fast CPU access (~60 GB/s).
             bo_flags = AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK;
         } else {
             policy   = AGX_CACHE_SLC_PIN;
@@ -491,6 +518,14 @@ static bool agx_backend_cpy_tensor_async(ggml_backend_t backend_src, ggml_backen
     return agx_buf_cpy_tensor(dst->buffer, src, dst);
 }
 
+static bool agx_stats_env_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_AGX_STATS");
+        return v && v[0] && v[0] != '0';
+    }();
+    return enabled;
+}
+
 static bool agx_megakernel_enabled() {
     const char * v = std::getenv("GGML_AGX_NO_MEGAKERNEL");
     return !(v && v[0] && v[0] != '0');
@@ -541,18 +576,30 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
         const void * first_node = cgraph->nodes[0];
         const void * last_node  = cgraph->nodes[cgraph->n_nodes - 1];
         const uint64_t bo_epoch = agx_drm_get_bo_epoch(ctx->drm);
-        if (ctx->slc_arena) {
-            agx_slc_arena_prepare_sense_barrier_replay(ctx->slc_arena);
-        }
-        int replay_ret = 0;
-        if (agx_cdm_stream_try_replay(ctx->stream, cgraph->uid, cgraph->n_nodes,
-                                      first_node, last_node, bo_epoch,
-                                      /*wait=*/true, /*out_gpu_ns=*/nullptr, &replay_ret)) {
-            if (replay_ret != 0) {
-                AGX_LOG_ERROR("agx_backend_graph_compute: CDM replay submit failed (%d)", replay_ret);
-                return GGML_STATUS_FAILED;
+        if (agx_cdm_stream_matches_replay(ctx->stream, cgraph->uid, cgraph->n_nodes,
+                                          first_node, last_node, bo_epoch)) {
+            // Drain any in-flight async submission before resetting shared sense-barrier
+            // state and re-submitting the same recorded CDM ring.
+            if (agx_cdm_in_flight_point(ctx->stream) != 0) {
+                if (agx_cdm_wait(ctx->stream, nullptr) != 0) {
+                    agx_cdm_stream_invalidate_replay(ctx->stream);
+                    return GGML_STATUS_FAILED;
+                }
             }
-            return GGML_STATUS_SUCCESS;
+            if (ctx->slc_arena) {
+                agx_slc_arena_prepare_sense_barrier_replay(ctx->slc_arena);
+            }
+            const bool sync_replay = agx_stats_env_enabled();
+            int replay_ret = 0;
+            if (agx_cdm_stream_try_replay(ctx->stream, cgraph->uid, cgraph->n_nodes,
+                                          first_node, last_node, bo_epoch,
+                                          /*wait=*/sync_replay, /*out_gpu_ns=*/nullptr, &replay_ret)) {
+                if (replay_ret != 0) {
+                    AGX_LOG_ERROR("agx_backend_graph_compute: CDM replay submit failed (%d)", replay_ret);
+                    return GGML_STATUS_FAILED;
+                }
+                return GGML_STATUS_SUCCESS;
+            }
         }
     }
 
@@ -602,17 +649,34 @@ static void agx_backend_graph_optimize(ggml_backend_t backend, struct ggml_cgrap
     }
 }
 
+struct agx_event_state {
+    std::atomic<agx_drm_device *> drm{nullptr};
+    std::atomic<uint64_t>         timeline_point{0};
+};
+
 static void agx_backend_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
-    agx_backend_synchronize(backend);
+    auto * ctx = static_cast<agx_backend_context *>(backend->context);
     if (event && event->context) {
-        auto * done = static_cast<std::atomic<bool> *>(event->context);
-        done->store(true, std::memory_order_release);
+        auto * ev = static_cast<agx_event_state *>(event->context);
+        const uint64_t pt = (ctx && ctx->stream) ? agx_cdm_in_flight_point(ctx->stream) : 0ULL;
+        ev->drm.store(ctx ? ctx->drm : nullptr, std::memory_order_relaxed);
+        ev->timeline_point.store(pt, std::memory_order_release);
     }
 }
 
 static void agx_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
-    (void) backend;
-    (void) event;
+    auto * ctx = static_cast<agx_backend_context *>(backend->context);
+    if (!event || !event->context) {
+        return;
+    }
+    auto * ev = static_cast<agx_event_state *>(event->context);
+    const uint64_t pt = ev->timeline_point.load(std::memory_order_acquire);
+    agx_drm_device * drm = ev->drm.load(std::memory_order_relaxed);
+    // Same-device submits share a single FIFO hardware queue with automatic CDM barriers
+    // in agx_drm_submit_cdm; only synchronize on host if waiting across different devices.
+    if (pt != 0 && drm && (!ctx || ctx->drm != drm)) {
+        agx_drm_wait_timeline(drm, pt, UINT64_MAX);
+    }
 }
 
 static ggml_backend_i g_agx_backend_iface = {
@@ -808,21 +872,29 @@ static bool agx_dev_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor 
 static ggml_backend_event_t agx_dev_event_new(ggml_backend_dev_t dev) {
     auto * ev = new ggml_backend_event();
     ev->device  = dev;
-    ev->context = new std::atomic<bool>(false);
+    ev->context = new agx_event_state();
     return ev;
 }
 
 static void agx_dev_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     (void) dev;
     if (event) {
-        delete static_cast<std::atomic<bool> *>(event->context);
+        delete static_cast<agx_event_state *>(event->context);
         delete event;
     }
 }
 
 static void agx_dev_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     (void) dev;
-    (void) event;
+    if (!event || !event->context) {
+        return;
+    }
+    auto * ev = static_cast<agx_event_state *>(event->context);
+    const uint64_t pt = ev->timeline_point.load(std::memory_order_acquire);
+    agx_drm_device * drm = ev->drm.load(std::memory_order_relaxed);
+    if (pt != 0 && drm) {
+        agx_drm_wait_timeline(drm, pt, UINT64_MAX);
+    }
 }
 
 static ggml_backend_device_i g_agx_dev_iface = {

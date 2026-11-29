@@ -123,6 +123,9 @@ int              agx_cdm_submit_recorded(agx_cdm_stream * stream,
 // Wait for the most recent async submission on this stream.
 int              agx_cdm_wait(agx_cdm_stream * stream, uint64_t * out_gpu_ns = nullptr);
 
+// Return the currently in-flight DRM timeline point (0 if idle / already waited).
+uint64_t         agx_cdm_in_flight_point(const agx_cdm_stream * stream);
+
 // Access the stream's SLC-pinned 128B sense-reversing barrier scratchpad BO.
 agx_bo *         agx_cdm_get_sense_barrier_bo(agx_cdm_stream * stream);
 uint64_t         agx_cdm_get_sense_barrier_va(agx_cdm_stream * stream);
@@ -143,6 +146,12 @@ uint64_t         agx_cdm_stream_record_gen(const agx_cdm_stream * stream);
 uint64_t         agx_cdm_stream_submit_count(const agx_cdm_stream * stream);
 bool             agx_cdm_stream_is_replayable(const agx_cdm_stream * stream);
 void             agx_cdm_stream_set_replayable(agx_cdm_stream * stream, bool replayable);
+bool             agx_cdm_stream_matches_replay(const agx_cdm_stream * stream,
+                                               uint64_t               graph_uid,
+                                               int                    n_nodes,
+                                               const void *           first_node,
+                                               const void *           last_node,
+                                               uint64_t               bo_epoch);
 bool             agx_cdm_stream_try_replay(agx_cdm_stream * stream,
                                            uint64_t         graph_uid,
                                            int              n_nodes,
