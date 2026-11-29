@@ -31,7 +31,7 @@
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-#if BATCH_M > 1
+#if BATCH_M > 1 || defined(USE_F16_X)
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BufF16Vec4R { f16vec4 v[]; };
 #endif
 
@@ -66,7 +66,7 @@ layout(push_constant, scalar) uniform PushArgs {
     uint64_t x_v_f16_va;
 } pc;
 
-#if BATCH_M == 1
+#if BATCH_M == 1 && !defined(USE_F16_X)
 
 float dot_small_row_16(uint64_t row_va, uint wtype, uint64_t x_va, uint lane16) {
     AgxBufVec4R xb = AgxBufVec4R(x_va);

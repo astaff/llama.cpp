@@ -933,7 +933,7 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
     const bool   pow2_k         = (args.top_k != 0u) && ((args.top_k & (args.top_k - 1u)) == 0u);
 
     const bool use_m24 =
-        (args.n_tokens >= 2u && args.n_tokens <= 4u) &&
+        (args.n_tokens >= 1u && args.n_tokens <= 4u) &&
         is_repacked_gu && is_repacked_dn &&
         pow2_k && (args.top_k <= 8u) && (total_assigns <= 32u) &&
         ((args.n_embd & 15u) == 0u) && ((args.n_ff & 15u) == 0u) &&
@@ -976,7 +976,7 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
         return true;
     }
 
-    const bool swap_xz = (args.n_tokens >= 2u);
+    const bool swap_xz = use_m24 || (args.n_tokens >= 2u);
     uint32_t act_flags = 0u;
     if (args.act_op == AGX_MOE_ACT_SILU) act_flags |= AGX_MOE_FLAG_ACT_SILU;
     if (args.act_op == AGX_MOE_ACT_GELU) act_flags |= AGX_MOE_FLAG_ACT_GELU;

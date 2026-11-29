@@ -1540,10 +1540,12 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w8_dspark_inject_mix        = nullptr;
     const agx_kernel * k_w11_dspark_inject_mix_fused = nullptr;
     const agx_kernel * k_w8_dspark_inject_kv         = nullptr;
+    const agx_kernel * k_w9_q8_gemv_m1_f16           = nullptr;
     const agx_kernel * k_w9_q8_gemv_m3_f16           = nullptr;
     const agx_kernel * k_w9_q8_gemv_m4_f16           = nullptr;
     const agx_kernel * k_w9_q8_gemv_m5_f16           = nullptr;
     const agx_kernel * k_w9_q8_gemv_m8_f16           = nullptr;
+    const agx_kernel * k_w12_q8_lm_softcap_m1_f16    = nullptr;
     const agx_kernel * k_w12_q8_lm_softcap_m4_f16    = nullptr;
     const agx_kernel * k_w12_q8_lm_softcap_m5_f16    = nullptr;
     const agx_kernel * k_w12_q8_lm_softcap_m8_f16    = nullptr;
@@ -1559,6 +1561,7 @@ struct agx_inkling2_engine {
 
     // 40-WG SENSE_BARRIER Hybrid Megakernel kernels (B=1 512T & M=2..8 256T)
     const agx_kernel * k_w5_attn_in_b1               = nullptr;
+    const agx_kernel * k_w9_attn_in_m1_f16           = nullptr;
     const agx_kernel * k_w9_attn_in_m3_f16           = nullptr;
     const agx_kernel * k_w9_attn_in_m4_f16           = nullptr;
     const agx_kernel * k_w9_attn_in_m5_f16           = nullptr;
@@ -1886,6 +1889,8 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
     eng->k_w8_dspark_inject_mix      = compile_file("agx_w8_dspark_inject_mix",      "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=10");
     eng->k_w11_dspark_inject_mix_fused = compile_file("agx_w11_dspark_inject_mix_fused", "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=14");
     eng->k_w8_dspark_inject_kv       = compile_file("agx_w11_dspark_inject_kv",      "agx_inkling2_dspark_mtp.comp", "DSPARK_FUSED_MODE=11");
+    eng->k_w9_q8_gemv_m1_f16         = compile_file_defs("agx_w35_q8_gemv_m1_f16", "agx_inkling2_dspark_mtp.comp",
+                                                         { "DSPARK_FUSED_MODE=12", "BATCH_CAP=1" });
     eng->k_w9_q8_gemv_m3_f16         = compile_file_defs("agx_w34_q8_gemv_m3_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=3" });
     eng->k_w9_q8_gemv_m4_f16         = compile_file_defs("agx_w15_q8_gemv_m4_f16", "agx_inkling2_dspark_mtp.comp",
@@ -1894,6 +1899,8 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=5" });
     eng->k_w9_q8_gemv_m8_f16         = compile_file_defs("agx_w15_q8_gemv_m8_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=8" });
+    eng->k_w12_q8_lm_softcap_m1_f16  = compile_file_defs("agx_w35_q8_lm_softcap_m1_f16", "agx_inkling2_dspark_mtp.comp",
+                                                         { "DSPARK_FUSED_MODE=12", "BATCH_CAP=1", "SOFTCAP_EPILOGUE=1" });
     eng->k_w12_q8_lm_softcap_m4_f16  = compile_file_defs("agx_w15_q8_lm_softcap_m4_f16", "agx_inkling2_dspark_mtp.comp",
                                                          { "DSPARK_FUSED_MODE=12", "BATCH_CAP=4", "SOFTCAP_EPILOGUE=1" });
     eng->k_w12_q8_lm_softcap_m5_f16  = compile_file_defs("agx_w15_q8_lm_softcap_m5_f16", "agx_inkling2_dspark_mtp.comp",
@@ -1986,17 +1993,20 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
     eng->k_w5_hybrid_post_ffn_ctrl_m[1]    = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_ffn_ctrl_m5",      4, 1, 0, 5);
     eng->k_w5_hybrid_post_ffn_nl_m         = compile_w5_hybrid_kernel(comp, "agx_w15_hybrid_post_ffn_nl_m",         4, 0, 0, 4);
     {
-        auto compile_ain_m = [&](const char * name, const char * m_def) -> const agx_kernel * {
+        auto compile_ain_m = [&](const char * name, std::initializer_list<const char *> defs) -> const agx_kernel * {
             agx_compile_opts opts;
             opts.is_hot_kernel     = true;
             opts.strict_zero_spill = true;
-            opts.defines.emplace_back(m_def);
+            for (const char * d : defs) {
+                opts.defines.emplace_back(d);
+            }
             return agx_compiler_compile_file(comp, name, "agx_inkling2_attn_in_b1.comp", opts);
         };
-        eng->k_w9_attn_in_m3_f16 = compile_ain_m("agx_w34_attn_in_m3_f16", "BATCH_M=3");
-        eng->k_w9_attn_in_m4_f16 = compile_ain_m("agx_w15_attn_in_m4_f16", "BATCH_M=4");
-        eng->k_w9_attn_in_m5_f16 = compile_ain_m("agx_w15_attn_in_m5_f16", "BATCH_M=5");
-        eng->k_w9_attn_in_m8_f16 = compile_ain_m("agx_w15_attn_in_m8_f16", "BATCH_M=8");
+        eng->k_w9_attn_in_m1_f16 = compile_ain_m("agx_w35_attn_in_m1_f16", { "BATCH_M=1", "USE_F16_X=1" });
+        eng->k_w9_attn_in_m3_f16 = compile_ain_m("agx_w34_attn_in_m3_f16", { "BATCH_M=3" });
+        eng->k_w9_attn_in_m4_f16 = compile_ain_m("agx_w15_attn_in_m4_f16", { "BATCH_M=4" });
+        eng->k_w9_attn_in_m5_f16 = compile_ain_m("agx_w15_attn_in_m5_f16", { "BATCH_M=5" });
+        eng->k_w9_attn_in_m8_f16 = compile_ain_m("agx_w15_attn_in_m8_f16", { "BATCH_M=8" });
     }
     agx_w17_hm3_compile(comp, &eng->w17_hm3);
     agx_w17_hm4_compile(comp, &eng->w17_hm4);
@@ -6027,15 +6037,16 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             return false;
         }
 
-        // Layer 0 has no attn_res_query -> single RMSNorm(va_h_0, blk.0.attn_norm) -> L.x_q (+ L.x_q_f16 for M>=2)
+        // Layer 0 has no attn_res_query -> single RMSNorm(va_h_0, blk.0.attn_norm) -> L.x_q + L.x_q_f16
         rmsnorm_f32_push np{
             va_h_0, agx_tensor_gpu_va(W.layers[0].attn_norm), L.x_q,
-            D, M, hp.f_norm_rms_eps, 0u, (M >= 2u) ? L.x_q_f16 : 0ull
+            D, M, hp.f_norm_rms_eps, 0u, L.x_q_f16
         };
         return agx_cdm_dispatch(stream, eng->k_rmsnorm_f32, M, 1u, 1u, &np, sizeof(np), AGX_BARRIER_STRONG_USC);
     };
 
-    if (M == 1u) {
+    const bool use_legacy_b1 = (M == 1u) && agx_env_nonzero("GGML_AGX_LEGACY_B1");
+    if (use_legacy_b1) {
         // --------------------------------------------------------------------
         // B=1 40-WG x 512T SENSE_BARRIER Hybrid Megakernel Path
         // --------------------------------------------------------------------
@@ -6882,9 +6893,10 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         if (!emit_step0()) return false;
         agx_slc_arena_reset_sense_barrier(slc, 40u);
 
-        const agx_kernel * k_attn_m = (M <= 3u && eng->k_w9_attn_in_m3_f16) ? eng->k_w9_attn_in_m3_f16
+        const agx_kernel * k_attn_m = (M == 1u && eng->k_w9_attn_in_m1_f16) ? eng->k_w9_attn_in_m1_f16
+                                    : ((M <= 3u && eng->k_w9_attn_in_m3_f16) ? eng->k_w9_attn_in_m3_f16
                                     : ((M <= 4u) ? eng->k_w9_attn_in_m4_f16
-                                    : ((M == 5u) ? eng->k_w9_attn_in_m5_f16 : eng->k_w9_attn_in_m8_f16));
+                                    : ((M == 5u) ? eng->k_w9_attn_in_m5_f16 : eng->k_w9_attn_in_m8_f16)));
         const uint32_t     m_bkt    = (M <= 4u) ? 0u : ((M == 5u) ? 1u : 2u);
 
         for (uint32_t v = 0u; v < 48u; ++v) {
@@ -7076,9 +7088,10 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
 
             // Stage 1b: FlashAttention (+ fused FWHT64 + sigmoid(qgate) + OUT_F16!) -> slc->attn_out
             const uint64_t     qgate_cont_va  = need_pack_qgate ? L.qgate_compact : raw_va[1];
-            const agx_kernel * k_w31_wo_f16   = (M <= 3u && eng->k_w9_q8_gemv_m3_f16) ? eng->k_w9_q8_gemv_m3_f16
+            const agx_kernel * k_w31_wo_f16   = (M == 1u && eng->k_w9_q8_gemv_m1_f16) ? eng->k_w9_q8_gemv_m1_f16
+                                              : ((M <= 3u && eng->k_w9_q8_gemv_m3_f16) ? eng->k_w9_q8_gemv_m3_f16
                                               : ((M <= 4u) ? eng->k_w9_q8_gemv_m4_f16
-                                              : ((M == 5u) ? eng->k_w9_q8_gemv_m5_f16 : eng->k_w9_q8_gemv_m8_f16));
+                                              : ((M == 5u) ? eng->k_w9_q8_gemv_m5_f16 : eng->k_w9_q8_gemv_m8_f16)));
             const bool         wo_q8_3072     = (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
             const bool         use_w10_wo_f16 = !eng->w17_hm3.ok && wo_q8_3072;
@@ -7243,7 +7256,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     ? agx_repack_slice_stride(layer.ffn_down_exps->type, layer.ffn_down_exps->ne[0], layer.ffn_down_exps->ne[1])
                     : (uint64_t) layer.ffn_down_exps->nb[2];
 
-                const bool use_moe_x_f16 = (M >= 2u) &&
+                const bool use_moe_x_f16 = (M >= 1u) &&
                     (gu_layout == AGX_WEIGHT_NVFP4_REPACKED || gu_layout == AGX_WEIGHT_Q8_0_REPACKED) &&
                     (dn_layout == AGX_WEIGHT_NVFP4_REPACKED || dn_layout == AGX_WEIGHT_Q8_0_REPACKED);
                 agx_moe_stage_args margs{};
@@ -7312,9 +7325,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
     // ------------------------------------------------------------------------
     uint64_t lm_in_va     = L.x_q;
     uint64_t lm_in_f16_va = L.x_q_f16;
-    bool     lm_f16_ready = (M >= 2u);
+    bool     lm_f16_ready = !use_legacy_b1;
     if (G.inp_out_ids_va != 0ull) {
-        const bool emit_lm_f16 = (G.n_out >= 2u && G.n_out <= 8u);
+        const bool emit_lm_f16 = (G.n_out >= 1u && G.n_out <= 8u);
         w4_gather_f32_push gp{};
         gp.src_va     = L.x_q;
         gp.ids_va     = G.inp_out_ids_va;
@@ -7345,11 +7358,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
     {
         agx_weight_layout lm_layout = AGX_WEIGHT_F32;
         if (!agx_gemm_infer_weight_layout(W.output, &lm_layout)) return false;
-        const agx_kernel * k_lm_sc = (G.n_out <= 4u) ? eng->k_w12_q8_lm_softcap_m4_f16
+        const agx_kernel * k_lm_sc = (G.n_out == 1u && eng->k_w12_q8_lm_softcap_m1_f16)
+                                   ? eng->k_w12_q8_lm_softcap_m1_f16
+                                   : ((G.n_out <= 4u) ? eng->k_w12_q8_lm_softcap_m4_f16
                                    : ((G.n_out == 5u && eng->k_w12_q8_lm_softcap_m5_f16)
                                        ? eng->k_w12_q8_lm_softcap_m5_f16
-                                       : eng->k_w12_q8_lm_softcap_m8_f16);
-        if (G.n_out >= 2u && G.n_out <= 8u &&
+                                       : eng->k_w12_q8_lm_softcap_m8_f16));
+        if (G.n_out >= 1u && G.n_out <= 8u &&
             lm_layout == AGX_WEIGHT_Q8_0_REPACKED && lm_f16_ready &&
             (D % 256u) == 0u && k_lm_sc != nullptr && G.result_output_va != 0ull) {
             // Fused LM Head + Softcap + Vocab Truncation (-1 dispatch, -1 STRONG_USC, -6.44 MB DRAM)

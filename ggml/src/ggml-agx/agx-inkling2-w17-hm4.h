@@ -32,7 +32,7 @@
 struct agx_w17_hm4_kernels {
     const agx_kernel * k_stage0_nl  = nullptr; // HM4_STAGE=0, HAS_LOOP=0
     const agx_kernel * k_stage01_lp = nullptr; // HM4_STAGE=0, HAS_LOOP=1 (Wave 19 fused S0+S1)
-    const agx_kernel * k_stage2[3]  = {};      // HM4_STAGE=2, HAS_LOOP=1, [0:M<=4, 1:M==5, 2:M=6..8]
+    const agx_kernel * k_stage2[4]  = {};      // HM4_STAGE=2, HAS_LOOP=1, [0:M==1, 1:M<=4, 2:M==5, 3:M=6..8]
     const agx_kernel * k_stage3      = nullptr; // HM4_STAGE=3, HAS_LOOP=1 (Wave 30: 216-WG x 256T 40-core 3x ctrl_up_mix)
     const agx_kernel * k_stage3_norm = nullptr; // HM4_STAGE=5, HAS_LOOP=1 (Wave 30: (3*M+6)-WG x 512T batch_rmsnorm + rb)
     const agx_kernel * k_rollback    = nullptr; // HM4_STAGE=4, HAS_LOOP=0
@@ -61,9 +61,10 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
 
     k->k_stage0_nl  = compile_variant("agx_w17_hm4_s0_nl",  { "HM4_STAGE=0", "HAS_LOOP=0" });
     k->k_stage01_lp = compile_variant("agx_w19_hm4_s01_lp", { "HM4_STAGE=0", "HAS_LOOP=1" });
-    k->k_stage2[0]  = compile_variant("agx_w17_hm4_s2_m4",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=4" });
-    k->k_stage2[1]  = compile_variant("agx_w17_hm4_s2_m5",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=5" });
-    k->k_stage2[2]  = compile_variant("agx_w17_hm4_s2_m8",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=8" });
+    k->k_stage2[0]  = compile_variant("agx_w35_hm4_s2_m1",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=1" });
+    k->k_stage2[1]  = compile_variant("agx_w17_hm4_s2_m4",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=4" });
+    k->k_stage2[2]  = compile_variant("agx_w17_hm4_s2_m5",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=5" });
+    k->k_stage2[3]  = compile_variant("agx_w17_hm4_s2_m8",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=8" });
     k->k_stage3      = compile_variant("agx_w30_hm4_s3_up216", { "HM4_STAGE=3", "HAS_LOOP=1" });
     k->k_stage3_norm = compile_variant("agx_w30_hm4_s3_norm",  { "HM4_STAGE=5", "HAS_LOOP=1" });
     k->k_rollback    = compile_variant("agx_w17_hm4_rb",       { "HM4_STAGE=4", "HAS_LOOP=0" });
@@ -73,6 +74,7 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
                   (k->k_stage2[0]   != nullptr) &&
                   (k->k_stage2[1]   != nullptr) &&
                   (k->k_stage2[2]   != nullptr) &&
+                  (k->k_stage2[3]   != nullptr) &&
                   (k->k_stage3      != nullptr) &&
                   (k->k_stage3_norm != nullptr) &&
                   (k->k_rollback    != nullptr);
@@ -122,7 +124,7 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
     }
 
     // Stage 2: 192-WG x 256T 3x ctrl_down (single-pass across M<=8, 2x DRAM prefetch)
-    const uint32_t m_bkt = (M <= 4u) ? 0u : ((M == 5u) ? 1u : 2u);
+    const uint32_t m_bkt = (M <= 1u) ? 0u : ((M <= 4u) ? 1u : ((M == 5u) ? 2u : 3u));
     ppc.n_wg = 192u;
     if (!agx_cdm_dispatch(stream, k->k_stage2[m_bkt], 192u, 1u, 1u,
                           &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
