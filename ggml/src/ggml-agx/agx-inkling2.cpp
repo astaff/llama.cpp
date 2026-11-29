@@ -7055,9 +7055,14 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             }
 
             // Stage 1b: FlashAttention (+ fused FWHT64 + sigmoid(qgate) + OUT_F16!) -> slc->attn_out
-            const uint64_t qgate_cont_va  = need_pack_qgate ? L.qgate_compact : raw_va[1];
-            const bool     use_w10_wo_f16 = !eng->w17_hm3.ok && (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
-                                            (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
+            const uint64_t     qgate_cont_va  = need_pack_qgate ? L.qgate_compact : raw_va[1];
+            const agx_kernel * k_w31_wo_f16   = (M <= 4u) ? eng->k_w9_q8_gemv_m4_f16
+                                              : ((M == 5u) ? eng->k_w9_q8_gemv_m5_f16 : eng->k_w9_q8_gemv_m8_f16);
+            const bool         wo_q8_3072     = (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
+                                                (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
+            const bool         use_w10_wo_f16 = !eng->w17_hm3.ok && wo_q8_3072;
+            const bool         use_w31_wo_f16 =  eng->w17_hm3.ok && wo_q8_3072 && (k_w31_wo_f16 != nullptr);
+            const bool         use_wo_out_f16 = use_w10_wo_f16 || use_w31_wo_f16;
             {
                 const uint32_t n_str = G.n_stream;
                 const uint64_t sinks_base_va = need_pack_sinks ? L.sinks_compact : raw_va[3];
@@ -7083,7 +7088,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     bfa.n_kv            = P.n_kv;
                     bfa.n_splits        = n_splits;
                     bfa.flags           = (P.v_rot_dim == 64u ? AGX_W15_BFA_FLAG_FWHT64 : 0u) |
-                                          (use_w10_wo_f16 ? AGX_W15_BFA_FLAG_OUT_F16 : 0u);
+                                          (use_wo_out_f16 ? AGX_W15_BFA_FLAG_OUT_F16 : 0u);
                     bfa.k_nb1           = P.k_nb1;
                     bfa.k_nb2           = P.k_nb2;
                     bfa.k_nb3           = P.k_nb3;
@@ -7121,7 +7126,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     attn.kq_scale      = 1.0f / std::sqrt(128.0f);
                     attn.flags         = (P.v_rot_dim == 64u ? AGX_ATTN_FLAG_FWHT64 : 0u) |
                                          AGX_ATTN_FLAG_QGATE_F32 |
-                                         (use_w10_wo_f16 ? AGX_ATTN_FLAG_OUT_F16 : 0u);
+                                         (use_wo_out_f16 ? AGX_ATTN_FLAG_OUT_F16 : 0u);
                     attn.q_va          = L.q_out;
                     attn.q_nb1         = 24u * 128u * sizeof(float);
                     attn.q_nb2         = 128u * sizeof(float);
@@ -7164,9 +7169,22 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 }
             }
 
-            // Stage 1c: Fallback W_o GEMM only when NOT fused into HYBRID_MODE=3 Phase 0!
-            // (When use_w10_wo_f16 is true, W_o runs fused inside HYBRID_MODE=3: -48 dispatches, -48 STRONG_USC!)
-            if (!use_w10_wo_f16) {
+            // Stage 1c: W_o GEMM (Wave 31: direct-L1 FP16 288-WG Q8_0 GEMV when w17_hm3 active, -0.21 ms/step!)
+            if (use_w31_wo_f16) {
+                agx_w9_q8_gemv_m_push wpc{};
+                wpc.w_va     = agx_tensor_gpu_va(layer.wo);
+                wpc.x_va     = slc->attn_out;
+                wpc.y_va     = L.x_k;
+                wpc.M        = M;
+                wpc.N        = D;
+                wpc.K        = 3072u;
+                wpc.x_stride = 3072u;
+                wpc.y_stride = D;
+                if (!agx_cdm_dispatch(stream, k_w31_wo_f16, D / 8u, 1u, 1u,
+                                      &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
+                    return false;
+                }
+            } else if (!use_w10_wo_f16) {
                 if (!dispatch_dense_mm(ctx, stream, layer.wo, slc->attn_out, L.x_k, M, AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
