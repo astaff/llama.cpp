@@ -5770,7 +5770,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             d.N            = G.n_vocab_padded;
             d.K            = D;
             d.layout       = lm_layout;
-            d.prec_f32     = G.lm_head_prec_f32;
+            d.prec_f32     = (lm_layout != AGX_WEIGHT_NVFP4_REPACKED) && G.lm_head_prec_f32;
             d.post_barrier = AGX_BARRIER_STRONG_USC;
             if (!agx_gemm_dispatch(ctx, stream, d)) {
                 return false;
@@ -7339,7 +7339,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             d.N            = hp.n_vocab_padded;
             d.K            = D;
             d.layout       = lm_layout;
-            d.prec_f32     = true;
+            d.prec_f32     = (lm_layout != AGX_WEIGHT_NVFP4_REPACKED);
             d.post_barrier = AGX_BARRIER_STRONG_USC;
             if (!agx_gemm_dispatch(ctx, stream, d)) {
                 return false;
