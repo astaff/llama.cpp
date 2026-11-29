@@ -363,7 +363,10 @@ static ggml_backend_buffer_t agx_buft_alloc_buffer(ggml_backend_buffer_type_t bu
     } else {
         if (alloc_size > kAgxSlcPinMaxBufferBytes) {
             policy   = AGX_CACHE_SLC_STREAM;
-            bo_flags = AGX_BO_SLC_STREAM;
+            // Wave 24: Keep GPU SLC_STREAM policy for large non-repack buffers (e.g. 646 MiB
+            // compute/logits buffer) while enabling CPU Write-Back (ASAHI_GEM_WRITEBACK) so
+            // llama_decode logit readbacks run at ~60 GB/s (0.05 ms) instead of WC ~5 GB/s (0.56 ms).
+            bo_flags = AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK;
         } else {
             policy   = AGX_CACHE_SLC_PIN;
             bo_flags = AGX_BO_SLC_PIN | AGX_BO_WRITEBACK;
