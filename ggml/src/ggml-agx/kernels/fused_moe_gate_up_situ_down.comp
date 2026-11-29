@@ -1772,11 +1772,7 @@ void main() {
     const uint tok      = gl_WorkGroupID.x;
 
 #if WEIGHT_MODE == 0
-    const uint half_idx = wg_row;
-    const uint row_in_h = lane >> 1;
-    const uint kh       = lane & 1u;
-    const uint row      = half_idx * 16u + row_in_h;
-    if (half_idx * 16u >= pc.N) {
+    if (wg_row * 16u >= pc.N) {
         return;
     }
 
@@ -1787,13 +1783,13 @@ void main() {
         float acc = 0.0f;
         const uint nb_k = pc.K >> 6;
         if (valid_eid && nb_k > 0u) {
-            const uint st_b   = (half_idx >> 1) * nb_k;
+            const uint st_b   = (wg_row >> 1) * nb_k;
             const uint st_end = st_b + nb_k;
-            const uint l_idx  = (half_idx & 1u) * 32u + lane;
+            const uint l_idx  = (wg_row & 1u) * 32u + lane;
             const uint x_slot = tok * pc.top_k + sg_id;
             AgxBufM24U4R  x_buf8 = AgxBufM24U4R(pc.x_va + uint64_t(x_slot) * uint64_t(pc.K) * 2ul);
             AgxBufNvfp4ST st_buf = AgxBufNvfp4ST(pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B);
-            uint     col8 = kh * 4u;
+            uint     col8 = (lane & 1u) * 4u;
             uint16_t dp   = st_buf.st[st_b].d[l_idx];
             uvec4    qs   = st_buf.st[st_b].qs[l_idx];
             for (uint st = st_b; st < st_end; ++st) {
@@ -1815,29 +1811,43 @@ void main() {
             }
         }
         acc += subgroupShuffleXor(acc, 1u);
-        if (kh == 0u) {
-            const float s2 = (valid_eid && pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[uint(raw_eid)] : 1.0f;
-            const float wt = ((pc.sorted_w_va != 0ul) ? AgxBufF32R(pc.sorted_w_va).v[tok * pc.top_k + sg_id] : 1.0f)
+        const uint ep_lane = gl_SubgroupInvocationID;
+        if ((ep_lane & 1u) == 0u) {
+            const uint ep_sg  = gl_SubgroupID;
+            const uint ep_tok = gl_WorkGroupID.x;
+            float s2 = 1.0f;
+            if (pc.w_scale_va != 0ul) {
+                const uint ids_str = (pc.ids_row_stride != 0u) ? pc.ids_row_stride : pc.top_k;
+                const int  eid_ep  = BufI32R(pc.buckets_va).d[ep_tok * ids_str + ep_sg];
+                if (eid_ep >= 0 && uint(eid_ep) < pc.n_ff) {
+                    s2 = AgxBufF32R(pc.w_scale_va).v[uint(eid_ep)];
+                }
+            }
+            const float wt = ((pc.sorted_w_va != 0ul) ? AgxBufF32R(pc.sorted_w_va).v[ep_tok * pc.top_k + ep_sg] : 1.0f)
                            * ((pc.situ_beta != 0.0f) ? pc.situ_beta : 1.0f);
             precise float scaled = acc * s2;
             precise float prod   = scaled * wt;
-            sh_exp[sg_id][row_in_h] = prod;
+            sh_exp[ep_sg][ep_lane >> 1] = prod;
         }
     }
     barrier();
 
-    if (sg_id == 0u && kh == 0u && row < pc.N) {
-        precise float total = sh_exp[0][row_in_h];
+    const uint ep_lane = gl_SubgroupInvocationID;
+    const uint ep_rih  = ep_lane >> 1;
+    const uint ep_row  = gl_WorkGroupID.z * 16u + ep_rih;
+    if (gl_SubgroupID == 0u && (ep_lane & 1u) == 0u && ep_row < pc.N) {
+        precise float total = sh_exp[0][ep_rih];
         for (uint k = 1u; k < pc.top_k; ++k) {
-            total = total + sh_exp[k][row_in_h];
+            total = total + sh_exp[k][ep_rih];
         }
         if (pc.header_va != 0ul) {
-            s6_m24_post_conv_store(pc.header_va, row, total);
+            s6_m24_post_conv_store(pc.header_va, ep_row, total);
         } else {
+            const uint ep_tok = gl_WorkGroupID.x;
             if (pc.w_up_va != 0ul) {
-                total = total + AgxBufF32R(pc.w_up_va).v[tok * pc.N + row];
+                total = total + AgxBufF32R(pc.w_up_va).v[ep_tok * pc.N + ep_row];
             }
-            AgxBufF32RW(pc.y_va).v[tok * pc.N + row] = total;
+            AgxBufF32RW(pc.y_va).v[ep_tok * pc.N + ep_row] = total;
         }
     }
 

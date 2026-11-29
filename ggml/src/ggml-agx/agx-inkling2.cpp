@@ -1261,6 +1261,215 @@ struct w4_scatter_rows_f32_push {
     uint32_t ids_is_i64;
 };
 
+struct agx_w39_nvfp4_gemv_push {
+    uint64_t w_va;
+    uint64_t x_va;
+    uint64_t y_va;
+    uint32_t N;
+    uint32_t K;
+    float    softcap;
+    float    inv_softcap;
+};
+
+// Wave 39: 256T (8 SGs/WG = 1,152 SGs = 28.8 SGs/core!) Direct-FP16 NVFP4_32x16 W_o M=1 GEMV
+//   - Replaces 64T K_SGS=4 (14.4 SGs/core, F32 X) with 2x occupancy + FA OUT_F16 (0 fcvt, 512B coalesced!)
+//   - <= 32 GPR32 (<= 64 hGPR -> 4 WGs/core = 32 ActSGs/core!), 512 B SRAM, 0:0 spills
+static const char * k_glsl_w39_nvfp4_wo_m1_f16 = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Nvfp4ST {
+    uint16_t d[64];
+    uvec4    qs[64];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 128) readonly buffer BufNvfp4ST { Nvfp4ST st[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16)  readonly buffer BufU4R     { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)   writeonly buffer BufF32W   { float v[]; };
+
+layout(push_constant, scalar) uniform PushArgs {
+    uint64_t w_va;
+    uint64_t x_va;
+    uint64_t y_va;
+    uint     N;
+    uint     K;
+    float    softcap;
+    float    inv_softcap;
+} pc;
+
+shared float sh_red[8][16];
+
+f16vec2 e2m1_swar2(uint p) {
+    f16vec2 raw = unpackFloat2x16(0x38003800u + ((p & 0x00070007u) << 9));
+    f16vec2 mag = min(raw, fma(raw, f16vec2(float16_t(2.0)), f16vec2(float16_t(-1.0))));
+    return unpackFloat2x16(packFloat2x16(mag) | ((p & 0x00080008u) << 12));
+}
+
+float ue4m3_f32(uint u) {
+    uint u7 = u & 0x7Fu;
+    float sub_v  = float(u7) * (1.0 / 512.0);
+    float norm_v = uintBitsToFloat(0x3C000000u + (u7 << 20));
+    float val    = (u7 < 8u) ? sub_v : norm_v;
+    return (u == 0x7Fu) ? 0.0 : val;
+}
+
+float16_t dot_e2m1_u4(uint w32, uvec4 p) {
+    const f16vec2 a0 = unpackFloat2x16(p.x), a1 = unpackFloat2x16(p.y);
+    const f16vec2 a2 = unpackFloat2x16(p.z), a3 = unpackFloat2x16(p.w);
+    f16vec2 s = e2m1_swar2(w32) * f16vec2(a0.x, a2.x);
+    s = fma(e2m1_swar2(w32 >> 4),  f16vec2(a0.y, a2.y), s);
+    s = fma(e2m1_swar2(w32 >> 8),  f16vec2(a1.x, a3.x), s);
+    s = fma(e2m1_swar2(w32 >> 12), f16vec2(a1.y, a3.y), s);
+    return s.x + s.y;
+}
+
+void main() {
+    const uint lane     = gl_SubgroupInvocationID;
+    const uint sg_id    = gl_SubgroupID;
+    const uint half_idx = gl_WorkGroupID.x;
+    if (half_idx * 16u >= pc.N) return;
+
+    const uint nb_k   = pc.K >> 6;
+    const uint st_b   = (half_idx >> 1) * nb_k;
+    const uint l_idx  = (half_idx & 1u) * 32u + lane;
+    const uint kh_c8  = (lane & 1u) * 4u;
+
+    BufNvfp4ST st_buf = BufNvfp4ST(pc.w_va);
+    BufU4R     x_buf8 = BufU4R(pc.x_va);
+
+    float acc = 0.0;
+    for (uint tk = sg_id; tk < nb_k; tk += 8u) {
+        const uint16_t dp = st_buf.st[st_b + tk].d[l_idx];
+        const uvec4    qs = st_buf.st[st_b + tk].qs[l_idx];
+        const uint     c8 = tk * 8u + kh_c8;
+        float16_t d0 = dot_e2m1_u4(qs.x, x_buf8.v[c8 + 0u]);
+        d0 += dot_e2m1_u4(qs.y, x_buf8.v[c8 + 1u]);
+        acc = fma(float(d0), ue4m3_f32(uint(dp) & 0xFFu), acc);
+        float16_t d1 = dot_e2m1_u4(qs.z, x_buf8.v[c8 + 2u]);
+        d1 += dot_e2m1_u4(qs.w, x_buf8.v[c8 + 3u]);
+        acc = fma(float(d1), ue4m3_f32(uint(dp) >> 8), acc);
+    }
+
+    acc += subgroupShuffleXor(acc, 1u);
+    if ((lane & 1u) == 0u) {
+        sh_red[sg_id][lane >> 1] = acc;
+    }
+    barrier();
+
+    const uint rih = lane >> 1;
+    const uint row = half_idx * 16u + rih;
+    if (sg_id == 0u && (lane & 1u) == 0u && row < pc.N) {
+        float tot = sh_red[0][rih] + sh_red[1][rih] + sh_red[2][rih] + sh_red[3][rih]
+                  + sh_red[4][rih] + sh_red[5][rih] + sh_red[6][rih] + sh_red[7][rih];
+        BufF32W(pc.y_va).v[row] = tot;
+    }
+}
+)GLSL";
+
+// Wave 39: 128T (4 SGs/WG = 64 rows/WG, 0 SRAM, 0 barriers, <= 28 GPR32 -> 32 SGs/core!)
+// Direct-FP16 NVFP4_32x16 LM Head + Fused Softcap + Vocab Truncation (-1 dispatch, -1 STRONG_USC, -512KB DRAM)
+static const char * k_glsl_w39_nvfp4_lm_softcap_m1_f16 = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct Nvfp4ST {
+    uint16_t d[64];
+    uvec4    qs[64];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 128) readonly buffer BufNvfp4ST { Nvfp4ST st[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16)  readonly buffer BufU4R     { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)   writeonly buffer BufF32W   { float v[]; };
+
+layout(push_constant, scalar) uniform PushArgs {
+    uint64_t w_va;
+    uint64_t x_va;
+    uint64_t y_va;
+    uint     N;
+    uint     K;
+    float    softcap;
+    float    inv_softcap;
+} pc;
+
+f16vec2 e2m1_swar2(uint p) {
+    f16vec2 raw = unpackFloat2x16(0x38003800u + ((p & 0x00070007u) << 9));
+    f16vec2 mag = min(raw, fma(raw, f16vec2(float16_t(2.0)), f16vec2(float16_t(-1.0))));
+    return unpackFloat2x16(packFloat2x16(mag) | ((p & 0x00080008u) << 12));
+}
+
+float ue4m3_f32(uint u) {
+    uint u7 = u & 0x7Fu;
+    float sub_v  = float(u7) * (1.0 / 512.0);
+    float norm_v = uintBitsToFloat(0x3C000000u + (u7 << 20));
+    float val    = (u7 < 8u) ? sub_v : norm_v;
+    return (u == 0x7Fu) ? 0.0 : val;
+}
+
+float16_t dot_e2m1_u4(uint w32, uvec4 p) {
+    const f16vec2 a0 = unpackFloat2x16(p.x), a1 = unpackFloat2x16(p.y);
+    const f16vec2 a2 = unpackFloat2x16(p.z), a3 = unpackFloat2x16(p.w);
+    f16vec2 s = e2m1_swar2(w32) * f16vec2(a0.x, a2.x);
+    s = fma(e2m1_swar2(w32 >> 4),  f16vec2(a0.y, a2.y), s);
+    s = fma(e2m1_swar2(w32 >> 8),  f16vec2(a1.x, a3.x), s);
+    s = fma(e2m1_swar2(w32 >> 12), f16vec2(a1.y, a3.y), s);
+    return s.x + s.y;
+}
+
+void main() {
+    const uint lane     = gl_SubgroupInvocationID;
+    const uint half_idx = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (half_idx * 16u >= pc.N) return;
+
+    const uint nb_k   = pc.K >> 6;
+    const uint st_b   = (half_idx >> 1) * nb_k;
+    const uint l_idx  = (half_idx & 1u) * 32u + lane;
+    uint       c8     = (lane & 1u) * 4u;
+
+    BufNvfp4ST st_buf = BufNvfp4ST(pc.w_va);
+    BufU4R     x_buf8 = BufU4R(pc.x_va);
+
+    float acc = 0.0;
+    for (uint tk = 0u; tk < nb_k; ++tk) {
+        const uint16_t dp = st_buf.st[st_b + tk].d[l_idx];
+        const uvec4    qs = st_buf.st[st_b + tk].qs[l_idx];
+        float16_t d0 = dot_e2m1_u4(qs.x, x_buf8.v[c8 + 0u]);
+        d0 += dot_e2m1_u4(qs.y, x_buf8.v[c8 + 1u]);
+        acc = fma(float(d0), ue4m3_f32(uint(dp) & 0xFFu), acc);
+        float16_t d1 = dot_e2m1_u4(qs.z, x_buf8.v[c8 + 2u]);
+        d1 += dot_e2m1_u4(qs.w, x_buf8.v[c8 + 3u]);
+        acc = fma(float(d1), ue4m3_f32(uint(dp) >> 8), acc);
+        c8 += 8u;
+    }
+
+    acc += subgroupShuffleXor(acc, 1u);
+    const uint row = half_idx * 16u + (lane >> 1);
+    if ((lane & 1u) == 0u && row < pc.N) {
+        if (pc.softcap > 0.0) {
+            acc = pc.softcap * tanh(acc * pc.inv_softcap);
+        }
+        BufF32W(pc.y_va).v[row] = acc;
+    }
+}
+)GLSL";
+
 // Wave 15: 1-Dispatch Lock-Free Last-WG Greedy Argmax (-bs backend sampling for Plain 1x & Batch 2x/4x/8x!)
 // Supports optional per-row sparse logit_bias (e.g. --ignore-eos EOG -INF biases) without mutating result_output!
 // Grid: (40, n_out, 1), Local: (256, 1, 1). Self-resets per-row counter so it is 100% idempotent across steps.
@@ -1565,6 +1774,8 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w12_swa_rel_mask            = nullptr;
     const agx_kernel * k_w12_rel_bias_table_m        = nullptr;
     const agx_kernel * k_w15_greedy_argmax           = nullptr;
+    const agx_kernel * k_w39_nvfp4_wo_m1_f16         = nullptr;
+    const agx_kernel * k_w39_nvfp4_lm_softcap_m1_f16 = nullptr;
     bool               w4_compiled                   = false;
 
     // 40-WG SENSE_BARRIER Hybrid Megakernel kernels (B=1 512T & M=2..8 256T)
@@ -1934,6 +2145,8 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
     eng->k_w12_swa_rel_mask          = compile_inline("agx_w15_swa_rel_mask",        k_glsl_w12_swa_rel_mask);
     eng->k_w12_rel_bias_table_m      = compile_inline("agx_w12_rel_bias_table_m",    k_glsl_w12_rel_bias_table_m);
     eng->k_w15_greedy_argmax         = compile_inline("agx_w15b_greedy_argmax",      k_glsl_w15_greedy_argmax);
+    eng->k_w39_nvfp4_wo_m1_f16       = compile_inline("agx_w39_nvfp4_wo_m1_f16",     k_glsl_w39_nvfp4_wo_m1_f16);
+    eng->k_w39_nvfp4_lm_softcap_m1_f16 = compile_inline("agx_w39_nvfp4_lm_softcap_m1_f16", k_glsl_w39_nvfp4_lm_softcap_m1_f16);
 
     eng->w4_compiled = eng->k_w4_stage_post_ffn &&
                        eng->k_w4_dspark_gru && eng->k_w4_dspark_w2 && eng->k_w4_dspark_merge &&
@@ -7221,9 +7434,14 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                               : ((M == 5u) ? eng->k_w9_q8_gemv_m5_f16 : eng->k_w9_q8_gemv_m8_f16)));
             const bool         wo_q8_3072     = (layer.wo->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D);
+            const bool         wo_nvfp4_3072  = (M == 1u) && (layer.wo->type == GGML_TYPE_NVFP4) &&
+                                                agx_tensor_is_repacked(layer.wo) &&
+                                                (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D) &&
+                                                (eng->k_w39_nvfp4_wo_m1_f16 != nullptr);
             const bool         use_w10_wo_f16 = !use_ctrl_bf16 && wo_q8_3072;
             const bool         use_w31_wo_f16 =  use_ctrl_bf16 && wo_q8_3072 && (k_w31_wo_f16 != nullptr);
-            const bool         use_wo_out_f16 = use_w10_wo_f16 || use_w31_wo_f16;
+            const bool         use_w39_wo_fp4 =  use_ctrl_bf16 && wo_nvfp4_3072;
+            const bool         use_wo_out_f16 = use_w10_wo_f16 || use_w31_wo_f16 || use_w39_wo_fp4;
             {
                 const uint32_t n_str = G.n_stream;
                 const uint64_t sinks_base_va = need_pack_sinks ? L.sinks_compact : raw_va[3];
@@ -7330,7 +7548,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 }
             }
 
-            // Stage 1c: W_o GEMM (Wave 31: direct-L1 FP16 288-WG Q8_0 GEMV when w17_hm3 active, -0.21 ms/step!)
+            // Stage 1c: W_o GEMM (Wave 31 Q8_0 / Wave 39 NVFP4: direct-L1 FP16 high-occupancy GEMV!)
             if (use_w31_wo_f16) {
                 agx_w9_q8_gemv_m_push wpc{};
                 wpc.w_va     = agx_tensor_gpu_va(layer.wo);
@@ -7342,6 +7560,17 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 wpc.x_stride = 3072u;
                 wpc.y_stride = D;
                 if (!agx_cdm_dispatch(stream, k_w31_wo_f16, D / 8u, 1u, 1u,
+                                      &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
+                    return false;
+                }
+            } else if (use_w39_wo_fp4) {
+                agx_w39_nvfp4_gemv_push wpc{};
+                wpc.w_va = agx_tensor_gpu_va(layer.wo);
+                wpc.x_va = slc->attn_out;
+                wpc.y_va = L.x_k;
+                wpc.N    = D;
+                wpc.K    = 3072u;
+                if (!agx_cdm_dispatch(stream, eng->k_w39_nvfp4_wo_m1_f16, (D + 15u) / 16u, 1u, 1u,
                                       &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
@@ -7516,6 +7745,24 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             lpc.softcap     = hp.f_final_logit_softcapping;
             lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
             if (!agx_cdm_dispatch(stream, k_lm_sc, (hp.n_vocab_unpadded + 7u) / 8u, 1u, 1u,
+                                  &lpc, sizeof(lpc), lm_final_bar)) {
+                return false;
+            }
+            ran_fused_lm_softcap = true;
+        } else if (G.n_out == 1u &&
+                   lm_layout == AGX_WEIGHT_NVFP4_REPACKED && lm_f16_ready &&
+                   (D % 64u) == 0u && eng->k_w39_nvfp4_lm_softcap_m1_f16 != nullptr &&
+                   G.result_output_va != 0ull) {
+            // Wave 39: Fused NVFP4 LM Head + Softcap + Vocab Truncation (-1 dispatch, -1 STRONG_USC, direct FP16 X!)
+            agx_w39_nvfp4_gemv_push lpc{};
+            lpc.w_va        = agx_tensor_gpu_va(W.output);
+            lpc.x_va        = lm_in_f16_va;
+            lpc.y_va        = G.result_output_va;
+            lpc.N           = hp.n_vocab_unpadded;
+            lpc.K           = D;
+            lpc.softcap     = hp.f_final_logit_softcapping;
+            lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
+            if (!agx_cdm_dispatch(stream, eng->k_w39_nvfp4_lm_softcap_m1_f16, (hp.n_vocab_unpadded + 63u) / 64u, 1u, 1u,
                                   &lpc, sizeof(lpc), lm_final_bar)) {
                 return false;
             }
