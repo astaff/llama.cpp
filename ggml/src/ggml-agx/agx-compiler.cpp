@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -76,6 +77,7 @@ constexpr uint32_t AGX_VK_STYPE_PIPELINE_INFO_KHR                               
 constexpr uint32_t AGX_VK_STYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR                     = 1000269002;
 constexpr uint32_t AGX_VK_STYPE_PIPELINE_EXECUTABLE_INFO_KHR                           = 1000269003;
 constexpr uint32_t AGX_VK_STYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR                      = 1000269004;
+constexpr uint32_t AGX_VK_STYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR        = 1000269005;
 constexpr uint32_t AGX_VK_STYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT             = 1000482000;
 constexpr uint32_t AGX_VK_STYPE_SHADER_CREATE_INFO_EXT                                 = 1000482002;
 constexpr uint32_t AGX_VK_STYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR        = 1000506000;
@@ -83,8 +85,9 @@ constexpr uint32_t AGX_VK_STYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_
 constexpr uint32_t AGX_VK_STYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR   = 1000528000;
 constexpr uint32_t AGX_VK_STYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR           = 1000141000;
 
-constexpr AgxVkFlags AGX_VK_SHADER_STAGE_COMPUTE_BIT                      = 0x00000020u;
-constexpr AgxVkFlags AGX_VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR    = 0x00000040u;
+constexpr AgxVkFlags AGX_VK_SHADER_STAGE_COMPUTE_BIT                                   = 0x00000020u;
+constexpr AgxVkFlags AGX_VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR                 = 0x00000040u;
+constexpr AgxVkFlags AGX_VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR   = 0x00000080u;
 constexpr uint32_t   AGX_VK_SHADER_CODE_TYPE_SPIRV_EXT                    = 1u;
 
 constexpr uint32_t AGX_VK_STAT_FMT_BOOL32  = 0;
@@ -369,6 +372,16 @@ struct AgxVkPipelineExecutableStatisticKHR {
     AgxVkPipelineExecutableStatisticValueKHR value;
 };
 
+struct AgxVkPipelineExecutableInternalRepresentationKHR {
+    uint32_t    sType;
+    void *      pNext;
+    char        name[256];
+    char        description[256];
+    AgxVkBool32 isText;
+    size_t      dataSize;
+    void *      pData;
+};
+
 using PFN_agx_vkGetInstanceProcAddr = void * (*)(AgxVkInstance, const char *);
 using PFN_agx_vkGetDeviceProcAddr   = void * (*)(AgxVkDevice, const char *);
 using PFN_agx_vkCreateInstance      = AgxVkResult (*)(const AgxVkInstanceCreateInfo *, const void *, AgxVkInstance *);
@@ -389,6 +402,7 @@ using PFN_agx_vkCreateComputePipelines = AgxVkResult (*)(AgxVkDevice, AgxVkPipel
 using PFN_agx_vkDestroyPipeline     = void (*)(AgxVkDevice, AgxVkPipeline, const void *);
 using PFN_agx_vkGetPipelineExecutablePropertiesKHR = AgxVkResult (*)(AgxVkDevice, const AgxVkPipelineInfoKHR *, uint32_t *, AgxVkPipelineExecutablePropertiesKHR *);
 using PFN_agx_vkGetPipelineExecutableStatisticsKHR = AgxVkResult (*)(AgxVkDevice, const AgxVkPipelineExecutableInfoKHR *, uint32_t *, AgxVkPipelineExecutableStatisticKHR *);
+using PFN_agx_vkGetPipelineExecutableInternalRepresentationsKHR = AgxVkResult (*)(AgxVkDevice, const AgxVkPipelineExecutableInfoKHR *, uint32_t *, AgxVkPipelineExecutableInternalRepresentationKHR *);
 
 // ============================================================================
 // Binary & SPIR-V Helpers
@@ -441,6 +455,298 @@ static bool agx_want_glsl_prefork_cache() {
         return !(v && v[0] && v[0] != '0');
     }();
     return enabled;
+}
+
+struct agx_dump_asm_filter {
+    bool                     enabled = false;
+    bool                     all     = false;
+    std::vector<std::string> tokens;
+};
+
+static const agx_dump_asm_filter & agx_get_dump_asm_filter() {
+    static const agx_dump_asm_filter filter = []() {
+        agx_dump_asm_filter f;
+        const char * v = std::getenv("GGML_AGX_DUMP_ASM");
+        if (!v || !v[0] || std::strcmp(v, "0") == 0) {
+            return f;
+        }
+        f.enabled = true;
+        std::string s(v);
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t comma = s.find(',', pos);
+            if (comma == std::string::npos) comma = s.size();
+            size_t a = pos;
+            size_t b = comma;
+            while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
+            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+            if (b > a) {
+                std::string tok = s.substr(a, b - a);
+                if (tok == "all" || tok == "*" || tok == "1") {
+                    f.all = true;
+                } else {
+                    f.tokens.push_back(std::move(tok));
+                }
+            }
+            pos = (comma < s.size()) ? (comma + 1) : comma;
+        }
+        return f;
+    }();
+    return filter;
+}
+
+static bool agx_dump_asm_enabled() {
+    return agx_get_dump_asm_filter().enabled;
+}
+
+static bool agx_want_dump_asm(const char * kernel_name) {
+    const auto & filter = agx_get_dump_asm_filter();
+    if (!filter.enabled || !kernel_name || !kernel_name[0]) {
+        return false;
+    }
+    if (filter.all) {
+        return true;
+    }
+    for (const auto & tok : filter.tokens) {
+        if (std::strstr(kernel_name, tok.c_str()) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+class agx_stdio_capture {
+public:
+    agx_stdio_capture(bool active, bool capture_stdout) : active_(active) {
+        if (!active_) return;
+        std::fflush(stdout);
+        std::fflush(stderr);
+        saved_out_ = ::dup(STDOUT_FILENO);
+        saved_err_ = ::dup(STDERR_FILENO);
+
+        int err_fd = ::open("/dev/null", O_WRONLY);
+        if (err_fd >= 0) {
+            ::dup2(err_fd, STDERR_FILENO);
+            ::close(err_fd);
+        }
+
+        if (capture_stdout) {
+            std::error_code ec;
+            fs::create_directories("/tmp/agx_asm", ec);
+            tmp_path_ = "/tmp/agx_asm/.cap_" + std::to_string(::getpid()) + ".txt";
+            int out_fd = ::open(tmp_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (out_fd >= 0) {
+                ::dup2(out_fd, STDOUT_FILENO);
+                ::close(out_fd);
+            }
+        } else {
+            int out_fd = ::open("/dev/null", O_WRONLY);
+            if (out_fd >= 0) {
+                ::dup2(out_fd, STDOUT_FILENO);
+                ::close(out_fd);
+            }
+        }
+    }
+
+    std::string finish() {
+        std::string captured;
+        if (!active_) return captured;
+        active_ = false;
+        std::fflush(stdout);
+        std::fflush(stderr);
+        if (saved_out_ >= 0) {
+            ::dup2(saved_out_, STDOUT_FILENO);
+            ::close(saved_out_);
+            saved_out_ = -1;
+        }
+        if (saved_err_ >= 0) {
+            ::dup2(saved_err_, STDERR_FILENO);
+            ::close(saved_err_);
+            saved_err_ = -1;
+        }
+        if (!tmp_path_.empty()) {
+            std::ifstream ifs(tmp_path_, std::ios::binary);
+            if (ifs) {
+                std::stringstream ss;
+                ss << ifs.rdbuf();
+                captured = ss.str();
+            }
+            std::remove(tmp_path_.c_str());
+            tmp_path_.clear();
+        }
+        return captured;
+    }
+
+    ~agx_stdio_capture() { finish(); }
+
+private:
+    bool        active_    = false;
+    int         saved_out_ = -1;
+    int         saved_err_ = -1;
+    std::string tmp_path_;
+};
+
+static std::string extract_final_agx_air(const std::string & captured) {
+    if (captured.empty()) return {};
+    // Borealis `agx_compile_function_nir` prints NIR then AIR (pre-opt, post-opt, post-RA/sched).
+    // The final `block0 {` begins the post-RA, post-scheduling, post-scoreboard AGX3B AIR.
+    size_t pos = captured.rfind("\nblock0 {\n");
+    if (pos != std::string::npos) {
+        return captured.substr(pos + 1);
+    }
+    if (captured.rfind("block0 {\n", 0) == 0) {
+        return captured;
+    }
+    return {};
+}
+
+struct agx_asm_class_counts {
+    uint32_t device_load  = 0;
+    uint32_t device_store = 0;
+    uint32_t local_load   = 0;
+    uint32_t local_store  = 0;
+    uint32_t wait         = 0;
+    uint32_t tg_barrier   = 0;
+    uint32_t mma          = 0;
+    uint32_t fp_alu       = 0;
+    uint32_t bit_dequant  = 0;
+};
+
+static bool is_hex_token(const std::string & tok) {
+    if (tok.empty()) return false;
+    for (char c : tok) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) return false;
+    }
+    return true;
+}
+
+static agx_asm_class_counts count_agx_asm_classes(const std::string & text) {
+    agx_asm_class_counts c{};
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        size_t i = pos;
+        while (i < eol && (text[i] == ' ' || text[i] == '\t')) ++i;
+        size_t j = eol;
+        while (j > i && (text[j - 1] == ' ' || text[j - 1] == '\t' || text[j - 1] == '\r')) --j;
+        pos = (eol < text.size()) ? (eol + 1) : eol;
+
+        if (i >= j) continue;
+        if (text[i] == ';' || text[i] == '#' || text[i] == '}' ||
+            (i + 1 < j && text[i] == '/' && text[i + 1] == '/')) {
+            continue;
+        }
+        if (text[j - 1] == ':' || text[j - 1] == '{') continue; // label or block header
+
+        // Borealis AIR format: optional "<dests> = <opcode>[.sat][.last] <srcs>"
+        size_t cur = i;
+        bool has_addr_prefix = false;
+        size_t eq = text.find(" = ", cur);
+        if (eq != std::string::npos && eq < j) {
+            cur = eq + 3;
+        } else {
+            // Skip optional address prefix like "0000:" or "12:"
+            size_t colon = text.find(':', cur);
+            if (colon != std::string::npos && colon < j) {
+                bool all_hex = (colon > cur);
+                for (size_t k = cur; k < colon; ++k) {
+                    char ch = text[k];
+                    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') || ch == 'x' || ch == 'X')) {
+                        all_hex = false;
+                        break;
+                    }
+                }
+                if (all_hex) {
+                    cur = colon + 1;
+                    has_addr_prefix = true;
+                }
+            }
+        }
+
+        // Extract opcode mnemonic token (skipping leading hex byte/word columns only if addr prefix was present)
+        std::string op;
+        while (cur < j) {
+            while (cur < j && (text[cur] == ' ' || text[cur] == '\t')) ++cur;
+            size_t t0 = cur;
+            while (cur < j && text[cur] != ' ' && text[cur] != '\t' && text[cur] != ',') ++cur;
+            if (cur <= t0) break;
+            std::string tok = text.substr(t0, cur - t0);
+            if (has_addr_prefix && is_hex_token(tok)) {
+                continue;
+            }
+            // Strip optional ".suffix" (e.g. device_load.i32 -> device_load, ffma.sat -> ffma)
+            size_t dot = tok.find('.');
+            if (dot != std::string::npos) {
+                tok.resize(dot);
+            }
+            for (char & ch : tok) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            op = std::move(tok);
+            break;
+        }
+        if (op.empty()) continue;
+
+        if (op.rfind("device_load", 0) == 0 || op.rfind("ld_global", 0) == 0 || op == "lddev") {
+            ++c.device_load;
+        } else if (op.rfind("device_store", 0) == 0 || op.rfind("st_global", 0) == 0 || op == "stdev") {
+            ++c.device_store;
+        } else if (op.rfind("local_load", 0) == 0 || op.rfind("ld_local", 0) == 0) {
+            ++c.local_load;
+        } else if (op.rfind("local_store", 0) == 0 || op.rfind("st_local", 0) == 0) {
+            ++c.local_store;
+        } else if (op == "wait" || op.rfind("wait_", 0) == 0) {
+            ++c.wait;
+        } else if (op.find("barrier") != std::string::npos) {
+            ++c.tg_barrier;
+        } else if (op.find("mma") != std::string::npos || op.rfind("matmad", 0) == 0) {
+            ++c.mma;
+        } else if (op.rfind("ffma", 0) == 0 || op.rfind("fadd", 0) == 0 || op.rfind("fmul", 0) == 0 ||
+                   op.rfind("hfma", 0) == 0 || op.rfind("hadd", 0) == 0 || op.rfind("hmul", 0) == 0 ||
+                   op == "fma" || op == "fmad") {
+            ++c.fp_alu;
+        } else if (op.rfind("bitop", 0) == 0 || op.rfind("bfeil", 0) == 0 || op.rfind("extr", 0) == 0 ||
+                   op.rfind("fcvt", 0) == 0 || op.rfind("convert", 0) == 0 || op.rfind("bfi", 0) == 0 ||
+                   op.rfind("ubfe", 0) == 0 || op.rfind("ibfe", 0) == 0 ||
+                   op == "and" || op == "or" || op == "xor" || op == "not1" || op == "not2" ||
+                   op == "andn1" || op == "andn2" || op == "orn1" || op == "orn2" ||
+                   op == "nor" || op == "nand" || op == "xnor" ||
+                   op == "lsl" || op == "lsr" || op == "asr") {
+            ++c.bit_dequant;
+        }
+    }
+    return c;
+}
+
+static void dump_agx_asm_summary(const char * kernel_name,
+                                 const agx_shader_stats & st,
+                                 const std::string & ir_name,
+                                 const std::string & asm_text) {
+    std::string safe_name(kernel_name ? kernel_name : "unknown");
+    for (char & ch : safe_name) {
+        if (ch == '/' || ch == '\\' || ch == ' ') ch = '_';
+    }
+    std::error_code ec;
+    fs::create_directories("/tmp/agx_asm", ec);
+    const std::string out_path = "/tmp/agx_asm/" + safe_name + ".asm";
+    {
+        std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs.write(asm_text.data(), static_cast<std::streamsize>(asm_text.size()));
+        }
+    }
+    const agx_asm_class_counts cc = count_agx_asm_classes(asm_text);
+    std::fprintf(stderr,
+                 "[ggml-agx][ASM] %-32s | GPR16=%3u GPR32=%2u | ActSG=%2u | sp:fi=%u:%u | inst=%4u (%5u B) | "
+                 "dev_ld=%3u dev_st=%3u tg_ld=%3u tg_st=%3u wait=%3u barr=%2u mma=%3u fp=%4u bit/dq=%4u | ir='%s' -> %s\n",
+                 kernel_name,
+                 st.nr_gprs_16, st.nr_gprs_32, st.max_simdgroups_per_core,
+                 st.spills, st.fills, st.instructions, st.code_bytes,
+                 cc.device_load, cc.device_store, cc.local_load, cc.local_store,
+                 cc.wait, cc.tg_barrier, cc.mma, cc.fp_alu, cc.bit_dequant,
+                 ir_name.c_str(), out_path.c_str());
 }
 
 static std::string compute_cache_key(const uint32_t * spv, size_t word_count,
@@ -776,6 +1082,7 @@ struct agx_borealis_vk_ctx {
     PFN_agx_vkDestroyPipeline                   destroy_pipeline        = nullptr;
     PFN_agx_vkGetPipelineExecutablePropertiesKHR get_pipe_exec_props    = nullptr;
     PFN_agx_vkGetPipelineExecutableStatisticsKHR get_pipe_exec_stats    = nullptr;
+    PFN_agx_vkGetPipelineExecutableInternalRepresentationsKHR get_pipe_exec_ir = nullptr;
 
     agx_borealis_abi abi;
     bool             has_coopmat = false;
@@ -788,9 +1095,16 @@ static bool extract_pipe_stats(agx_borealis_vk_ctx & vk,
                                size_t word_count,
                                const char * entry_point,
                                uint32_t push_bytes,
+                               const char * kernel_name,
                                agx_shader_stats & out_stats) {
     if (!vk.create_shader_module || !vk.create_compute_pipes || !vk.get_pipe_exec_stats) {
         return false;
+    }
+
+    const bool match_asm = agx_want_dump_asm(kernel_name);
+    const bool want_ir   = (vk.get_pipe_exec_ir != nullptr) && match_asm;
+    if (match_asm && !vk.get_pipe_exec_ir) {
+        AGX_LOG_WARN("GGML_AGX_DUMP_ASM: vkGetPipelineExecutableInternalRepresentationsKHR not found for '%s'", kernel_name);
     }
 
     AgxVkShaderModuleCreateInfo smci{};
@@ -817,7 +1131,8 @@ static bool extract_pipe_stats(agx_borealis_vk_ctx & vk,
 
     AgxVkComputePipelineCreateInfo cpci{};
     cpci.sType       = AGX_VK_STYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpci.flags       = AGX_VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    cpci.flags       = AGX_VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+                       (want_ir ? AGX_VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR : 0u);
     cpci.stage.sType = AGX_VK_STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpci.stage.stage = AGX_VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = sm;
@@ -825,7 +1140,13 @@ static bool extract_pipe_stats(agx_borealis_vk_ctx & vk,
     cpci.layout       = pl;
 
     AgxVkPipeline pipe = nullptr;
-    AgxVkResult r = vk.create_compute_pipes(vk.device, nullptr, 1, &cpci, nullptr, &pipe);
+    std::string captured_stdout;
+    AgxVkResult r = AGX_VK_SUCCESS;
+    {
+        agx_stdio_capture cap(agx_dump_asm_enabled(), match_asm);
+        r = vk.create_compute_pipes(vk.device, nullptr, 1, &cpci, nullptr, &pipe);
+        captured_stdout = cap.finish();
+    }
     bool got = false;
     if (r == AGX_VK_SUCCESS && pipe) {
         AgxVkPipelineInfoKHR pi{ AGX_VK_STYPE_PIPELINE_INFO_KHR, nullptr, pipe };
@@ -863,6 +1184,76 @@ static bool extract_pipe_stats(agx_borealis_vk_ctx & vk,
                     }
                 }
             }
+
+            if (match_asm) {
+                bool dumped = false;
+                if (want_ir) {
+                    uint32_t ir_cnt = 0;
+                    vk.get_pipe_exec_ir(vk.device, &ei, &ir_cnt, nullptr);
+                    if (ir_cnt > 0) {
+                        std::vector<AgxVkPipelineExecutableInternalRepresentationKHR> irs(ir_cnt);
+                        for (auto & ir : irs) {
+                            ir.sType = AGX_VK_STYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+                        }
+                        AgxVkResult ir_res = vk.get_pipe_exec_ir(vk.device, &ei, &ir_cnt, irs.data());
+                        if (ir_res == AGX_VK_SUCCESS || ir_res == 5 /* VK_INCOMPLETE */) {
+                            std::vector<std::vector<char>> bufs(ir_cnt);
+                            for (uint32_t i = 0; i < ir_cnt; ++i) {
+                                if (irs[i].dataSize > 0) {
+                                    bufs[i].resize(irs[i].dataSize);
+                                    irs[i].pData = bufs[i].data();
+                                }
+                            }
+                            ir_res = vk.get_pipe_exec_ir(vk.device, &ei, &ir_cnt, irs.data());
+                            if (ir_res == AGX_VK_SUCCESS || ir_res == 5) {
+                                int best_idx = -1;
+                                int best_score = -1;
+                                for (uint32_t i = 0; i < ir_cnt; ++i) {
+                                    if (!irs[i].isText || irs[i].dataSize == 0 || bufs[i].empty()) continue;
+                                    std::string lname(irs[i].name);
+                                    for (char & ch : lname) {
+                                        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                                    }
+                                    int score = 1;
+                                    if (lname.find("disasm") != std::string::npos ||
+                                        lname.find("assembly") != std::string::npos ||
+                                        lname.find("asm") != std::string::npos ||
+                                        lname.find("isa") != std::string::npos) {
+                                        score = 10;
+                                    } else if (lname.find("agx") != std::string::npos &&
+                                               lname.find("nir") == std::string::npos) {
+                                        score = 8;
+                                    } else if (lname.find("nir") != std::string::npos) {
+                                        score = 2;
+                                    }
+                                    if (score > best_score) {
+                                        best_score = score;
+                                        best_idx = static_cast<int>(i);
+                                    }
+                                }
+                                if (best_idx >= 0) {
+                                    size_t len = irs[best_idx].dataSize;
+                                    const char * ptr = bufs[best_idx].data();
+                                    while (len > 0 && ptr[len - 1] == '\0') --len;
+                                    std::string asm_text(ptr, len);
+                                    dump_agx_asm_summary(kernel_name, out_stats, irs[best_idx].name, asm_text);
+                                    dumped = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!dumped) {
+                    // Fallback when Honeykrisp/Borealis `hk_shader_get_executable_internal_representations`
+                    // returns 0 IRs (`#if 0` TODO): extract Borealis's post-RA/sched/scoreboard AIR.
+                    std::string air = extract_final_agx_air(captured_stdout);
+                    if (!air.empty()) {
+                        dump_agx_asm_summary(kernel_name, out_stats, "Borealis AGX3B AIR", air);
+                    } else {
+                        AGX_LOG_WARN("GGML_AGX_DUMP_ASM: no IR or AIR captured for '%s'", kernel_name);
+                    }
+                }
+            }
         }
         vk.destroy_pipeline(vk.device, pipe, nullptr);
     }
@@ -895,8 +1286,11 @@ static bool extract_shader_ext_blob(agx_borealis_vk_ctx & vk,
     }
 
     AgxVkShaderEXT shader = nullptr;
-    if (vk.create_shaders_ext(vk.device, 1, &sci, nullptr, &shader) != AGX_VK_SUCCESS || !shader) {
-        return false;
+    {
+        agx_stdio_capture cap(agx_dump_asm_enabled(), false);
+        if (vk.create_shaders_ext(vk.device, 1, &sci, nullptr, &shader) != AGX_VK_SUCCESS || !shader) {
+            return false;
+        }
     }
 
     size_t sz = 0;
@@ -1007,7 +1401,7 @@ void main() {
     }
 
     agx_shader_stats st{};
-    extract_pipe_stats(vk, spv.data(), spv.size(), "main", 16u, st);
+    extract_pipe_stats(vk, spv.data(), spv.size(), "main", 16u, nullptr, st);
 
     std::vector<uint8_t> blob;
     if (!extract_shader_ext_blob(vk, spv.data(), spv.size(), "main", 16u, blob)) {
@@ -1126,13 +1520,28 @@ static bool init_borealis_vk(agx_borealis_vk_ctx & vk) {
         }
     }
 
-    // Disable USC preambles by default so Borealis uses uniform DMA + root pointer cleanly
+    // Disable USC preambles by default so Borealis uses uniform DMA + root pointer cleanly.
+    // When GGML_AGX_DUMP_ASM is set, also enable `shaders` so Borealis emits post-RA/sched AIR
+    // as a fallback when `vkGetPipelineExecutableInternalRepresentationsKHR` returns 0 IRs.
     const char * cur_dbg = std::getenv("AGX_MESA_DEBUG");
+    const bool want_asm_dbg = agx_dump_asm_enabled();
+    if (want_asm_dbg) {
+        // Bypass Mesa's on-disk shader cache so Borealis actually compiles and emits AIR/IR.
+        ::setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+    }
     if (!cur_dbg || !cur_dbg[0]) {
-        ::setenv("AGX_MESA_DEBUG", "nopreamble", 0);
-    } else if (std::strstr(cur_dbg, "nopreamble") == nullptr) {
-        std::string merged = std::string(cur_dbg) + ",nopreamble";
-        ::setenv("AGX_MESA_DEBUG", merged.c_str(), 1);
+        ::setenv("AGX_MESA_DEBUG", want_asm_dbg ? "nopreamble,shaders" : "nopreamble", 0);
+    } else {
+        std::string merged(cur_dbg);
+        if (merged.find("nopreamble") == std::string::npos) {
+            merged += ",nopreamble";
+        }
+        if (want_asm_dbg && merged.find("shaders") == std::string::npos) {
+            merged += ",shaders";
+        }
+        if (merged != cur_dbg) {
+            ::setenv("AGX_MESA_DEBUG", merged.c_str(), 1);
+        }
     }
 
     std::vector<const char *> vk_candidates;
@@ -1320,6 +1729,7 @@ static bool init_borealis_vk(agx_borealis_vk_ctx & vk) {
     vk.destroy_pipeline        = reinterpret_cast<PFN_agx_vkDestroyPipeline>(pGetDevProc(vk.device, "vkDestroyPipeline"));
     vk.get_pipe_exec_props     = reinterpret_cast<PFN_agx_vkGetPipelineExecutablePropertiesKHR>(pGetDevProc(vk.device, "vkGetPipelineExecutablePropertiesKHR"));
     vk.get_pipe_exec_stats     = reinterpret_cast<PFN_agx_vkGetPipelineExecutableStatisticsKHR>(pGetDevProc(vk.device, "vkGetPipelineExecutableStatisticsKHR"));
+    vk.get_pipe_exec_ir        = reinterpret_cast<PFN_agx_vkGetPipelineExecutableInternalRepresentationsKHR>(pGetDevProc(vk.device, "vkGetPipelineExecutableInternalRepresentationsKHR"));
 
     vk.initialized = true;
     AGX_LOG_INFO("Borealis compiler service loaded from %s (coopmat=%d)",
@@ -1833,7 +2243,7 @@ static const agx_kernel * compile_spirv_internal(agx_compiler *           c,
     std::vector<uint8_t> const_bytes;
     bool loaded_from_cache = false;
 
-    if (!cache_path.empty() && load_agxbin(cache_path, *k, code_bytes, const_bytes)) {
+    if (!cache_path.empty() && !agx_want_dump_asm(name) && load_agxbin(cache_path, *k, code_bytes, const_bytes)) {
         loaded_from_cache = true;
     }
 
@@ -1851,7 +2261,7 @@ static const agx_kernel * compile_spirv_internal(agx_compiler *           c,
         const uint32_t push_B = std::min<uint32_t>(opts.push_constant_bytes, AGX_MAX_PUSH_BYTES);
 
         // 1. Query official shaderdb statistics via VK_KHR_pipeline_executable_properties
-        extract_pipe_stats(c->vk, spirv_words, word_count, ep, push_B, k->stats);
+        extract_pipe_stats(c->vk, spirv_words, word_count, ep, push_B, name, k->stats);
 
         // 2. Extract native AGX3B binary + metadata via VK_EXT_shader_object
         std::vector<uint8_t> blob;
@@ -2042,7 +2452,7 @@ const agx_kernel * agx_compiler_compile_glsl(agx_compiler *           c,
 
     // Wave 10 pre-fork GLSL+includes+defines disk cache lookup: 0 ms fork(glslang/glslc) on warm hit!
     std::string glsl_cache_path;
-    if (c->use_cache && agx_want_glsl_prefork_cache()) {
+    if (c->use_cache && agx_want_glsl_prefork_cache() && !agx_want_dump_asm(name)) {
         const agx_drm_device_info & dinfo = agx_drm_get_info(c->dev);
         std::string gkey;
         if (compute_glsl_cache_key(glsl_source, c->kernel_dir, opts, dinfo, gkey)) {

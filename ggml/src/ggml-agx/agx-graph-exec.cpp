@@ -1118,6 +1118,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 std::getenv("GGML_AGX_NO_FUSION")[0] == '1');
     const bool print_stats   = (std::getenv("GGML_AGX_STATS") != nullptr &&
                                 std::getenv("GGML_AGX_STATS")[0] == '1');
+    const bool stage_profile = (std::getenv("GGML_AGX_STAGE_PROFILE") != nullptr &&
+                                std::getenv("GGML_AGX_STAGE_PROFILE")[0] == '1');
 
     auto va_disjoint = [](const struct ggml_tensor * a, const struct ggml_tensor * b) -> bool {
         if (!a || !b) return true;
@@ -6080,6 +6082,162 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         if (it.uses_alias_scratch) used_alias_scratch = true;
     };
 
+    enum agx_stage_prof_cat : uint8_t {
+        SP_GEMM_WQ_QGATE = 0,
+        SP_GEMM_WK_WV,
+        SP_GEMM_WREL,
+        SP_GEMM_WO,
+        SP_GEMM_ROUTER,
+        SP_GEMM_OTHER,
+        SP_MOE_CVT_X,
+        SP_MOE_FUSED,
+        SP_MOE_REDUCE_SCONV,
+        SP_FA_SWA,
+        SP_FA_FULL,
+        SP_QKV_PREP_SCONV_FWHT_KV,
+        SP_CTRL_DOWN_UP,
+        SP_DEPTH_MIX_RMS,
+        SP_ROUTER_TOPK,
+        SP_OTHER_GENERIC,
+        SP_COUNT
+    };
+    static const char * k_sp_names[SP_COUNT] = {
+        "Dense GEMM: Wq/QGate (N=3072)",
+        "Dense GEMM: Wk/Wv (N=1024)",
+        "Dense GEMM: W_rel (N=768)",
+        "Dense GEMM: Wo (N=2304, K=3072)",
+        "Dense GEMM: Router (N=128)",
+        "Dense GEMM: LM Head / Other",
+        "MoE cvt_x",
+        "MoE fused (bucket + s2 + s3)",
+        "MoE reduce + sconv",
+        "FlashAttn (SWA)",
+        "FlashAttn (Full)",
+        "QKV prep + sconv + FWHT + KV store",
+        "ctrl_norm_down + ctrl_up_mix",
+        "depth_mix + RMSNorm",
+        "router_topk_norm",
+        "other generic ops",
+    };
+    uint64_t sp_ns[SP_COUNT]  = {};
+    uint32_t sp_cnt[SP_COUNT] = {};
+    uint64_t sp_total_ns      = 0u;
+    int64_t  sp_n_tokens      = 0;
+    struct sp_other_gemm_entry {
+        int64_t  K, N;
+        uint32_t cnt;
+        uint64_t ns;
+        char     sample[64];
+    };
+    sp_other_gemm_entry sp_og[16] = {};
+    int                 sp_n_og   = 0;
+
+    auto classify_stage_item = [&](const agx_exec_item & it) -> agx_stage_prof_cat {
+        auto classify_gemm = [](const struct ggml_tensor * nd) -> agx_stage_prof_cat {
+            if (!nd || !nd->src[0]) return SP_GEMM_OTHER;
+            const struct ggml_tensor * w = nd->src[0];
+            const char * wn = w->name;
+            if (wn[0]) {
+                if (std::strstr(wn, "attn_q.weight") || std::strstr(wn, "attn_q_gate") || std::strstr(wn, "wqkv_gate"))
+                    return SP_GEMM_WQ_QGATE;
+                if (std::strstr(wn, "attn_k.weight") || std::strstr(wn, "attn_v.weight"))
+                    return SP_GEMM_WK_WV;
+                if (std::strstr(wn, "attn_rel.weight") || std::strstr(wn, "attn_rel_proj"))
+                    return SP_GEMM_WREL;
+                if (std::strstr(wn, "attn_output.weight"))
+                    return SP_GEMM_WO;
+                if (std::strstr(wn, "ffn_gate_inp.weight"))
+                    return SP_GEMM_ROUTER;
+            }
+            const int64_t K = w->ne[0];
+            const int64_t N = w->ne[1];
+            if (N == 3072 || N == 6144)           return SP_GEMM_WQ_QGATE;
+            if (N == 1024 && K == 2304)           return SP_GEMM_WK_WV;
+            if (N == 768  && K == 2304)           return SP_GEMM_WREL;
+            if (N == 2304 && K == 3072)           return SP_GEMM_WO;
+            if (N == 128  && K == 2304)           return SP_GEMM_ROUTER;
+            return SP_GEMM_OTHER;
+        };
+        auto classify_fa = [](const struct ggml_tensor * nd) -> agx_stage_prof_cat {
+            if (!nd) return SP_FA_FULL;
+            auto has_swa = [](const struct ggml_tensor * t) -> bool {
+                for (int depth = 0; t && depth < 4; ++depth, t = t->view_src) {
+                    if (t->name[0] && std::strstr(t->name, "swa") != nullptr) return true;
+                }
+                return false;
+            };
+            if (has_swa(nd->src[7]) || has_swa(nd->src[3]) || has_swa(nd->src[1])) {
+                return SP_FA_SWA;
+            }
+            return SP_FA_FULL;
+        };
+        switch (it.kind) {
+            case ITEM_GEMM_REDIRECT:
+                return classify_gemm(it.node);
+            case ITEM_MOE_CVT_X:
+                return SP_MOE_CVT_X;
+            case ITEM_FUSED_MOE:
+                return SP_MOE_FUSED;
+            case ITEM_MOE_REDUCE_SCONV:
+            case ITEM_MOE_WSUM:
+                return SP_MOE_REDUCE_SCONV;
+            case ITEM_FLASH_ATTN:
+                return classify_fa(it.node);
+            case ITEM_PREP_STORE:
+            case ITEM_SSM_CONV:
+            case ITEM_FULL_SHORTCONV:
+            case ITEM_SCONV_PREP_STORE:
+            case ITEM_SET_ROWS_BATCH:
+            case ITEM_FA_MASK_BOUNDS:
+            case ITEM_REL_BIAS:
+            case ITEM_REL_SAVE_TMP:
+                return SP_QKV_PREP_SCONV_FWHT_KV;
+            case ITEM_CTRL_NORM_DOWN:
+            case ITEM_CTRL_UP_MIX:
+            case ITEM_CTRL_NORM_CAT:
+            case ITEM_CTRL_MIX:
+                return SP_CTRL_DOWN_UP;
+            case ITEM_MIX_ATTN:
+            case ITEM_ROW_REDUCE:
+                return SP_DEPTH_MIX_RMS;
+            case ITEM_ROUTER_TOPK:
+                return SP_ROUTER_TOPK;
+            case ITEM_GENERIC_NODE: {
+                const struct ggml_tensor * nd = it.node;
+                if (!nd) return SP_OTHER_GENERIC;
+                switch (nd->op) {
+                    case GGML_OP_MUL_MAT:
+                        if (!no_fusion && ggml_get_op_params_i32(nd, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+                            nd->src[1] && nd->src[1]->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(nd->src[1]) &&
+                            (nd->src[1]->ne[0] == 64 || nd->src[1]->ne[0] == 128)) {
+                            return SP_QKV_PREP_SCONV_FWHT_KV;
+                        }
+                        return classify_gemm(nd);
+                    case GGML_OP_MUL_MAT_ID:
+                        return SP_MOE_FUSED;
+                    case GGML_OP_FLASH_ATTN_EXT:
+                        return classify_fa(nd);
+                    case GGML_OP_SET_ROWS:
+                    case GGML_OP_SSM_CONV:
+                    case GGML_OP_ROPE:
+                        return SP_QKV_PREP_SCONV_FWHT_KV;
+                    case GGML_OP_RMS_NORM:
+                    case GGML_OP_NORM:
+                    case GGML_OP_L2_NORM:
+                        return SP_DEPTH_MIX_RMS;
+                    case GGML_OP_TOP_K:
+                    case GGML_OP_ARGSORT:
+                        return SP_ROUTER_TOPK;
+                    default:
+                        return SP_OTHER_GENERIC;
+                }
+            }
+            default:
+                return SP_OTHER_GENERIC;
+        }
+    };
+
     // Wave-aware barrier coalescing (Wave 14): scan all items in wave w up-front so a WAR-only item
     // followed by a RAW/WAW/scratch item in the same wave emits ONE STRONG_USC instead of WFI + STRONG_USC!
     for (uint32_t w = 0u; w < num_waves; ++w) {
@@ -6827,6 +6985,54 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         }
         record_item_dispatch(it);
         st->stats.nodes_executed += it.nodes_covered;
+
+        if (__builtin_expect(stage_profile, 0)) {
+            agx_cdm_barrier_host(stream);
+            uint64_t item_gpu_ns = 0;
+            if (agx_cdm_submit(stream, true, &item_gpu_ns) != 0) {
+                AGX_LOG_ERROR("agx_graph_compute: stage_profile CDM submit failed");
+                return GGML_STATUS_FAILED;
+            }
+            agx_cdm_stream_reset(stream);
+            dirty_vas.clear();
+            read_vas.clear();
+            used_moe_scratch   = false;
+            used_attn_scratch  = false;
+            used_alias_scratch = false;
+            has_dispatched     = false;
+            const agx_stage_prof_cat cat = classify_stage_item(it);
+            sp_ns[cat]    += item_gpu_ns;
+            sp_cnt[cat]   += 1u;
+            sp_total_ns   += item_gpu_ns;
+            if (cat == SP_GEMM_OTHER && it.node && it.node->src[0]) {
+                const int64_t ok_k = it.node->src[0]->ne[0];
+                const int64_t ok_n = it.node->src[0]->ne[1];
+                int found = -1;
+                for (int oi = 0; oi < sp_n_og; ++oi) {
+                    if (sp_og[oi].K == ok_k && sp_og[oi].N == ok_n) { found = oi; break; }
+                }
+                if (found < 0 && sp_n_og < 16) {
+                    found = sp_n_og++;
+                    sp_og[found].K = ok_k;
+                    sp_og[found].N = ok_n;
+                    sp_og[found].cnt = 0;
+                    sp_og[found].ns = 0;
+                    std::snprintf(sp_og[found].sample, sizeof(sp_og[found].sample), "%s",
+                                  it.node->src[0]->name[0] ? it.node->src[0]->name : it.node->name);
+                }
+                if (found >= 0) {
+                    sp_og[found].cnt++;
+                    sp_og[found].ns += item_gpu_ns;
+                }
+            }
+            if (sp_n_tokens == 0 && it.node) {
+                if ((it.kind == ITEM_FLASH_ATTN || it.node->op == GGML_OP_FLASH_ATTN_EXT) && it.node->src[0]) {
+                    sp_n_tokens = it.node->src[0]->ne[1];
+                } else if (it.node->op == GGML_OP_MUL_MAT && it.node->src[1] && it.node->src[1]->ne[1] > 1) {
+                    sp_n_tokens = it.node->src[1]->ne[1];
+                }
+            }
+        }
         }
     }
 
@@ -6835,7 +7041,41 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     st->stats.total_cpu_encode_ns += cpu_encode_ns;
 
     uint64_t gpu_ns = 0;
-    if (has_dispatched) {
+    if (stage_profile) {
+        gpu_ns = sp_total_ns;
+        st->stats.total_gpu_ns += gpu_ns;
+        if (n_exec >= 64u) {
+            const double total_ms = (double) sp_total_ns * 1e-6;
+            std::fprintf(stderr,
+                         "\n[ggml-agx STAGE_PROFILE] n_tokens=%lld n_nodes=%d n_exec=%zu n_items=%zu total_gpu=%.3f ms\n",
+                         (long long) sp_n_tokens, cgraph->n_nodes, n_exec, n_items, total_ms);
+            std::fprintf(stderr, "%-36s | %6s | %10s | %9s | %10s\n",
+                         "category", "count", "total_ms", "%_of_total", "avg_us");
+            std::fprintf(stderr, "-------------------------------------+--------+------------+-----------+-----------\n");
+            for (int c = 0; c < SP_COUNT; ++c) {
+                const double c_ms  = (double) sp_ns[c] * 1e-6;
+                const double c_pct = (sp_total_ns > 0u) ? (100.0 * (double) sp_ns[c] / (double) sp_total_ns) : 0.0;
+                const double c_us  = (sp_cnt[c] > 0u) ? ((double) sp_ns[c] * 1e-3 / (double) sp_cnt[c]) : 0.0;
+                std::fprintf(stderr, "%-36s | %6u | %10.3f | %8.2f%% | %10.1f\n",
+                             k_sp_names[c], sp_cnt[c], c_ms, c_pct, c_us);
+            }
+            std::fprintf(stderr, "-------------------------------------+--------+------------+-----------+-----------\n");
+            std::fprintf(stderr, "%-36s | %6zu | %10.3f | %8.2f%% | %10.1f\n",
+                         "TOTAL", n_items, total_ms, 100.0,
+                         (n_items > 0u) ? ((double) sp_total_ns * 1e-3 / (double) n_items) : 0.0);
+            if (sp_n_og > 0) {
+                std::fprintf(stderr, "  [LM Head / Other GEMM breakdown]:\n");
+                for (int oi = 0; oi < sp_n_og; ++oi) {
+                    std::fprintf(stderr, "    K=%-5lld N=%-6lld cnt=%-4u total=%8.3f ms (%5.2f%%) sample=%s\n",
+                                 (long long) sp_og[oi].K, (long long) sp_og[oi].N, sp_og[oi].cnt,
+                                 (double) sp_og[oi].ns * 1e-6,
+                                 (sp_total_ns > 0u) ? (100.0 * (double) sp_og[oi].ns / (double) sp_total_ns) : 0.0,
+                                 sp_og[oi].sample);
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
+    } else if (has_dispatched) {
         // Single memory-scope host visibility barrier at end of entire graph!
         agx_cdm_barrier_host(stream);
         if (agx_cdm_submit(stream, true, &gpu_ns) != 0) {
