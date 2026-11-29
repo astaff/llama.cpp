@@ -3179,14 +3179,12 @@ static bool discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
             AGX_LOG_ERROR("FAIL-LOUD: discover_inkling2_cgraph layer %u missing required exp_probs_b.bias tensor!", ip);
             return false;
         }
-        if ((L.ffn_gate_up_exps->type == GGML_TYPE_NVFP4 || cgraph_uses_exp_scale) &&
-            L.ffn_gate_up_exps->type == GGML_TYPE_NVFP4 && !L.ffn_gate_up_exps_s) {
-            AGX_LOG_ERROR("FAIL-LOUD: discover_inkling2_cgraph layer %u missing required NVFP4 ffn_gate_up_exps.scale!", ip);
-            return false;
-        }
-        if ((L.ffn_down_exps->type == GGML_TYPE_NVFP4 || cgraph_uses_exp_scale) &&
-            L.ffn_down_exps->type == GGML_TYPE_NVFP4 && !L.ffn_down_exps_s) {
-            AGX_LOG_ERROR("FAIL-LOUD: discover_inkling2_cgraph layer %u missing required NVFP4 ffn_down_exps.scale!", ip);
+        // Standard llama-quantize NVFP4 layers have unit 2nd-level scale (no .scale tensor -> w_scale_va = 0 -> 1.0f).
+        // Only fail if a layer has one of {gate_up, down} .scale tensors without the other.
+        (void) cgraph_uses_exp_scale;
+        if (L.ffn_gate_up_exps->type == GGML_TYPE_NVFP4 && L.ffn_down_exps->type == GGML_TYPE_NVFP4 &&
+            (L.ffn_gate_up_exps_s != nullptr) != (L.ffn_down_exps_s != nullptr)) {
+            AGX_LOG_ERROR("FAIL-LOUD: discover_inkling2_cgraph layer %u asymmetric NVFP4 .scale tensors!", ip);
             return false;
         }
     }
