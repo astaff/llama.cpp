@@ -67,8 +67,8 @@
 #endif
 
 #if HM3_STAGE == 0
-#define LOCAL_X 256u
-#define N_SG    8u
+#define LOCAL_X 512u
+#define N_SG    16u
 #elif HM3_STAGE == 1
 #define LOCAL_X 256u
 #define N_SG    8u
@@ -270,39 +270,24 @@ layout(push_constant) uniform PushArgs {
 // ============================================================================
 #if HM3_STAGE == 0
 
-shared float    sh_cur[2304];    // 9,216 B
-shared float    sh_red[2][8];    //    64 B
-shared float    sh_inv_rms[16];  //    64 B
-shared float    sh_prob[16];     //    64 B
-shared uint64_t sh_bva[16];      //   128 B (covers all B <= 15 blocks without bptrs fallback!)
+shared float    sh_cur[2304];     // 9,216 B
+shared float    sh_red[2][16];    //   128 B
+shared float    sh_ss[17][16];    // 1,088 B (1-barrier batched depth_mix reduction for S <= 17!)
+shared float    sh_dq[17][16];    // 1,088 B
+shared float    sh_inv_rms[17];   //    68 B
+shared float    sh_prob[17];      //    68 B
+shared uint64_t sh_bva[16];       //   128 B (Total: 11,784 B <= 12 KB -> 32 ActSGs!)
 
-float wg_sum1_256(float val, uint sg, uint ln) {
+float wg_sum1_512(float val, uint sg, uint ln) {
     float s = subgroupAdd(val);
     if (ln == 0u) sh_red[0][sg] = s;
     barrier();
     if (sg == 0u) {
-        float t = subgroupAdd((ln < 8u) ? sh_red[0][ln] : 0.0);
+        float t = subgroupAdd((ln < 16u) ? sh_red[0][ln] : 0.0);
         if (ln == 0u) sh_red[0][0] = t;
     }
     barrier();
     float res = sh_red[0][0];
-    barrier();
-    return res;
-}
-
-vec2 wg_sum2_256(vec2 v, uint sg, uint ln) {
-    vec2 s = vec2(subgroupAdd(v.x), subgroupAdd(v.y));
-    if (ln == 0u) {
-        sh_red[0][sg] = s.x;
-        sh_red[1][sg] = s.y;
-    }
-    barrier();
-    if (sg < 2u) {
-        float t = subgroupAdd((ln < 8u) ? sh_red[sg][ln] : 0.0);
-        if (ln == 0u) sh_red[sg][0] = t;
-    }
-    barrier();
-    vec2 res = vec2(sh_red[0][0], sh_red[1][0]);
     barrier();
     return res;
 }
@@ -338,7 +323,7 @@ void main() {
             sh_cur[b + 3u] = v.w;
             ss += dot(v, v);
         }
-        float rms = inversesqrt(wg_sum1_256(ss, sg, ln) * inv_D + 1e-6);
+        float rms = inversesqrt(wg_sum1_512(ss, sg, ln) * inv_D + 1e-6);
         for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
             uint b = i4 << 2u;
             db.v[i4] = vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]) * rms;
@@ -397,34 +382,55 @@ void main() {
 
     {
         ConstBufVec4 qb = ConstBufVec4(D_FLD(desc_va, ffn_res_query_va));
+        const vec4   q0 = qb.v[tid];
+        const vec4   q1 = (tid < 64u) ? qb.v[tid + 512u] : vec4(0.0);
         for (uint s = 0u; s < B; ++s) {
-            vec2     acc = vec2(0.0);
             BufVec4R xb  = BufVec4R(sh_bva[s]);
-            for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
-                vec4 xv = xb.v[i4];
-                acc.x += dot(xv, xv);
-                acc.y += dot(xv, qb.v[i4]);
-            }
-            vec2 tot = wg_sum2_256(acc, sg, ln);
-            if (tid == 0u) {
-                float ir = inversesqrt(tot.x * inv_D + 1e-6);
-                sh_inv_rms[s] = ir;
-                sh_prob[s]    = tot.y * ir * inv_sqrt_D;
+            vec4     xv0 = xb.v[tid];
+            vec4     xv1 = (tid < 64u) ? xb.v[tid + 512u] : vec4(0.0);
+            float    sx  = subgroupAdd(dot(xv0, xv0) + dot(xv1, xv1));
+            float    sy  = subgroupAdd(dot(xv0, q0)  + dot(xv1, q1));
+            if (ln == 0u) {
+                sh_ss[s][sg] = sx;
+                sh_dq[s][sg] = sy;
             }
         }
         {
-            vec2 acc = vec2(ss_cur, 0.0);
-            for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
-                uint b  = i4 << 2u;
-                vec4 xv = vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]);
-                acc.y += dot(xv, qb.v[i4]);
+            uint  b0  = tid << 2u;
+            vec4  cv0 = vec4(sh_cur[b0], sh_cur[b0 + 1u], sh_cur[b0 + 2u], sh_cur[b0 + 3u]);
+            float sy  = dot(cv0, q0);
+            if (tid < 64u) {
+                uint b1  = (tid + 512u) << 2u;
+                vec4 cv1 = vec4(sh_cur[b1], sh_cur[b1 + 1u], sh_cur[b1 + 2u], sh_cur[b1 + 3u]);
+                sy += dot(cv1, q1);
             }
-            vec2 tot = wg_sum2_256(acc, sg, ln);
-            if (tid == 0u) {
-                float ir = inversesqrt(tot.x * inv_D + 1e-6);
-                sh_inv_rms[B] = ir;
-                sh_prob[B]    = tot.y * ir * inv_sqrt_D;
+            float sx = subgroupAdd(ss_cur);
+            sy       = subgroupAdd(sy);
+            if (ln == 0u) {
+                sh_ss[B][sg] = sx;
+                sh_dq[B][sg] = sy;
             }
+        }
+    }
+    barrier();
+
+    // Parallel reduction of ALL S <= 17 blocks across SGs (0 per-block barriers!)
+    if (sg < S) {
+        float tot_ss = subgroupAdd((ln < 16u) ? sh_ss[sg][ln] : 0.0);
+        float tot_dq = subgroupAdd((ln < 16u) ? sh_dq[sg][ln] : 0.0);
+        if (ln == 0u) {
+            float ir = inversesqrt(tot_ss * inv_D + 1e-6);
+            sh_inv_rms[sg] = ir;
+            sh_prob[sg]    = tot_dq * ir * inv_sqrt_D;
+        }
+    }
+    if (S > 16u && sg == 0u) {
+        float tot_ss = subgroupAdd((ln < 16u) ? sh_ss[16u][ln] : 0.0);
+        float tot_dq = subgroupAdd((ln < 16u) ? sh_dq[16u][ln] : 0.0);
+        if (ln == 0u) {
+            float ir = inversesqrt(tot_ss * inv_D + 1e-6);
+            sh_inv_rms[16u] = ir;
+            sh_prob[16u]    = tot_dq * ir * inv_sqrt_D;
         }
     }
     barrier();
@@ -475,7 +481,7 @@ void main() {
 
 #if HAS_LOOP == 1
     {
-        float    rms_c = inversesqrt(wg_sum1_256(ss_y, sg, ln) * inv_D + 1e-6);
+        float    rms_c = inversesqrt(wg_sum1_512(ss_y, sg, ln) * inv_D + 1e-6);
         BufVec4W cb0   = BufVec4W(D_FLD(desc_va, ctrl_cat_va)[0] + uint64_t(tok * 2u * D) * 4ul);
         for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
             uint b = i4 << 2u;
@@ -484,7 +490,7 @@ void main() {
     }
 #else
     if (do_norm) {
-        float          rms      = inversesqrt(wg_sum1_256(ss_y, sg, ln) * inv_D + D_FLD(desc_va, rms_eps));
+        float          rms      = inversesqrt(wg_sum1_512(ss_y, sg, ln) * inv_D + D_FLD(desc_va, rms_eps));
         BufVec4W       db       = BufVec4W(D_FLD(desc_va, post_attn_mix_out_va) + tok_B);
         ConstBufVec4   nw       = ConstBufVec4(D_FLD(desc_va, ffn_norm_w_va));
         const uint64_t f16_base = D_FLD(desc_va, next_mix_f16_va)[0];
