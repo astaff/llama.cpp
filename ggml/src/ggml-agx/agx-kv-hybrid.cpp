@@ -948,7 +948,7 @@ static bool dispatch_splitk_p1_p2(agx_kv_hybrid_pool * pool,
     if (!ensure_split_partial_bo(pool, p2_tot_tok, n_head_q, n_splits)) {
         return false;
     }
-    const agx_kernel * k_p2 = (n_splits >= 32u)
+    const agx_kernel * k_p2 = (n_splits >= 16u)
         ? get_full_phase2_wide_kernel(pool, head_dim)
         : get_full_phase2_kernel(pool, head_dim);
     if (!k_p2) {
@@ -972,16 +972,34 @@ static bool m1_tk4_enabled() {
     return enabled;
 }
 
-static uint32_t choose_m1_tk4_splits(uint32_t n_kv) {
-    if (n_kv <= 512u) {
-        return 16u;
-    } else if (n_kv <= 1024u) {
-        return 32u;
+static uint32_t choose_m1_tk4_splits(uint32_t n_kv, uint32_t n_head_kv) {
+    // Target exact multiples of 40 cores on M4 Max (n_head_kv=8 -> multiples of 5 splits -> ZERO tail wave!)
+    uint32_t target_wgs = 80u;
+    if (n_kv <= 256u) {
+        target_wgs = 80u;   // 10 splits @ Hkv=8 ( 80 WGs =  2.0 waves)
+    } else if (n_kv <= 512u) {
+        target_wgs = 120u;  // 15 splits @ Hkv=8 (120 WGs =  3.0 waves)
+    } else if (n_kv <= 1088u) {
+        target_wgs = 160u;  // 20 splits @ Hkv=8 (160 WGs =  4.0 waves, ~51-54 keys/split)
+    } else if (n_kv <= 2048u) {
+        target_wgs = 200u;  // 25 splits @ Hkv=8 (200 WGs =  5.0 waves)
+    } else if (n_kv <= 4096u) {
+        target_wgs = 240u;  // 30 splits @ Hkv=8 (240 WGs =  6.0 waves, ~136 keys/split)
     } else if (n_kv <= 8192u) {
-        return 64u;
+        target_wgs = 320u;  // 40 splits @ Hkv=8 (320 WGs =  8.0 waves, ~205 keys/split)
+    } else if (n_kv <= 16384u) {
+        target_wgs = 480u;  // 60 splits @ Hkv=8 (480 WGs = 12.0 waves, ~273 keys/split)
+    } else if (n_kv <= 32768u) {
+        target_wgs = 640u;  // 80 splits @ Hkv=8 (640 WGs = 16.0 waves)
     } else {
-        return std::min<uint32_t>(AGX_KV_MAX_SPLITS, std::max<uint32_t>(64u, (n_kv + 63u) / 64u));
+        target_wgs = 800u;  // 100 splits @ Hkv=8 (800 WGs = 20.0 waves)
     }
+    const uint32_t hkv = std::max<uint32_t>(1u, n_head_kv);
+    const uint32_t max_by_kv = std::max<uint32_t>(2u, n_kv / 16u);
+    uint32_t sp = (target_wgs + hkv - 1u) / hkv;
+    sp = std::min<uint32_t>(sp, max_by_kv);
+    sp = std::min<uint32_t>(sp, AGX_KV_MAX_SPLITS);
+    return std::max<uint32_t>(2u, sp);
 }
 
 static uint32_t choose_gqa3_decode_splits(uint32_t n_kv, uint32_t n_head_kv, uint32_t total_tokens) {
@@ -1137,18 +1155,16 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
         }
     }
 
-    // Wave 38A: Split-K GQA=3 M=1 FlashAttention (TG=(32,3,1), TK=4 prefetch, interleaved striding,
-    // 0 B shared memory, ZERO WG barriers, blocks=16..128 for BOTH Global and SWA!).
-    // For Q8_0 Global at n_kv > 1024, k_full_phase1_gqa3 shares 1x Q8_0 dequant across all 3 Q-heads.
-    const bool m1_tk4_q8_global_long = (k_dt == AGX_KV_Q8_0_GGML || v_dt == AGX_KV_Q8_0_GGML) &&
-                                       pc.ext_mask_ne2 <= 1u && args.n_kv > 1024u;
-    if (m1_tk4_enabled() && !m1_tk4_q8_global_long && !is_paged && args.n_tokens == 1u && args.head_dim == 128u &&
+    // Wave 39: Cooperative 1x-KV-Load Split-K GQA=3 M=1 FlashAttention (TG=(32,3,1),
+    // double-buffered TK=6 in ~6.1 KiB shared memory, 1 barrier/6 keys, 2-phase Global loop).
+    // 1x K/V fetch & dequant per KV head enables BOTH F16 AND Q8_0 on Global > 1024!
+    if (m1_tk4_enabled() && !is_paged && args.n_tokens == 1u && args.head_dim == 128u &&
         args.n_head_kv > 0u && args.n_head_q == args.n_head_kv * 3u &&
         args.n_kv >= 128u &&
         (pc.ext_mask_ne2 <= 1u || pc.ext_mask_ne2 == args.n_head_q) &&
         (pc.flags & (AGX_ATTN_FLAG_CAUSAL | AGX_ATTN_FLAG_ALIBI | AGX_ATTN_FLAG_HAS_REL_TABLE)) == 0u) {
         if (const agx_kernel * k_m1 = get_full_phase1_m1_tk4_kernel(pool, k_dt, v_dt)) {
-            const uint32_t m1_splits = choose_m1_tk4_splits(args.n_kv);
+            const uint32_t m1_splits = choose_m1_tk4_splits(args.n_kv, args.n_head_kv);
             return dispatch_splitk_p1_p2(pool, stream, k_m1, args.n_head_kv, 1u,
                                          1u, m1_splits, args.n_head_q, args.head_dim,
                                          pc, post_barrier);
