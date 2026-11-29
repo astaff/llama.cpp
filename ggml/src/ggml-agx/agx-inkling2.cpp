@@ -1609,12 +1609,13 @@ struct agx_inkling2_engine {
         bool     inject_bound                             = false;
     } dspark_bound;
 
-    // Minimal SLC-pinned argmax scratch BO (partial val/idx + greedy token + per-row lock-free counters)
+    // Minimal SLC-pinned argmax + Wave 38B hm3/hm4 lock-free sync scratch BO
     agx_bo * slc_bo        = nullptr;
     uint64_t va_part_val   = 0;
     uint64_t va_part_idx   = 0;
     uint64_t va_greedy_tok = 0;
     uint64_t va_argmax_cnt = 0;
+    uint64_t va_hm_sync    = 0; // Wave 38B: 2304B (5x128B atomic counters + 4x384B partial sum_sq[72])
 };
 
 void agx_inkling2_fill_default_hparams(agx_inkling2_hparams * hp) {
@@ -1702,12 +1703,14 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
     const size_t M      = std::max<size_t>(eng->max_tokens, AGX_SLC_ARENA_MAX_M);
     const size_t part_B = agx_align_up(M * 64u * sizeof(float), AGX_CACHE_LINE_BYTES);
     const size_t tok_B  = agx_align_up(M * sizeof(int32_t), AGX_CACHE_LINE_BYTES);
-    const size_t cnt_B  = M * AGX_CACHE_LINE_BYTES;
+    const size_t cnt_B     = M * AGX_CACHE_LINE_BYTES;
+    const size_t hm_sync_B = 18u * AGX_CACHE_LINE_BYTES; // Wave 38B: 5x128B counters + 4x384B partial sum_sq[72] = 2304 B
     const size_t o_part_val   = 0u;
     const size_t o_part_idx   = o_part_val + part_B;
     const size_t o_greedy_tok = o_part_idx + part_B;
     const size_t o_argmax_cnt = o_greedy_tok + tok_B;
-    const size_t total_B      = o_argmax_cnt + cnt_B;
+    const size_t o_hm_sync    = o_argmax_cnt + cnt_B;
+    const size_t total_B      = o_hm_sync + hm_sync_B;
 
     eng->slc_bo = agx_bo_alloc(ctx->drm, total_B,
                                AGX_BO_SLC_PIN | AGX_BO_WRITEBACK | AGX_BO_ZERO,
@@ -1723,6 +1726,7 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
     eng->va_part_idx       = base_va + o_part_idx;
     eng->va_greedy_tok     = base_va + o_greedy_tok;
     eng->va_argmax_cnt     = base_va + o_argmax_cnt;
+    eng->va_hm_sync        = base_va + o_hm_sync;
     return eng;
 }
 
@@ -6786,6 +6790,23 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         }
 
         const bool use_ctrl_bf16 = eng->w4_model.ctrl_bf16_valid && eng->w17_hm3.ok && eng->w17_hm4.compiled;
+        bool s6_post_conv_v[48]{};
+        if (M == 1u && use_ctrl_bf16 && hp.n_expert_used <= 8u &&
+            ((hp.n_expert_used & (hp.n_expert_used - 1u)) == 0u) &&
+            ((D & 15u) == 0u) && ((hp.n_ff_exp & 15u) == 0u)) {
+            for (uint32_t v = 0u; v < 48u; ++v) {
+                const auto & lay = W.layers[G.passes[v].ip];
+                agx_weight_layout gl = AGX_WEIGHT_F32, dl = AGX_WEIGHT_F32;
+                if (agx_gemm_infer_weight_layout(lay.ffn_gate_up_exps, &gl) &&
+                    agx_gemm_infer_weight_layout(lay.ffn_down_exps,    &dl) &&
+                    (gl == AGX_WEIGHT_NVFP4_REPACKED || gl == AGX_WEIGHT_Q8_0_REPACKED) &&
+                    (dl == AGX_WEIGHT_NVFP4_REPACKED || dl == AGX_WEIGHT_Q8_0_REPACKED) &&
+                    (gl != AGX_WEIGHT_NVFP4_REPACKED || (D >= 64u && (D & 63u) == 0u)) &&
+                    (dl != AGX_WEIGHT_NVFP4_REPACKED || (hp.n_ff_exp >= 64u && (hp.n_ff_exp & 63u) == 0u))) {
+                    s6_post_conv_v[v] = true;
+                }
+            }
+        }
 
         agx_w5_pass_desc mdescs[48]{};
         std::vector<uint64_t> m_blocks;
@@ -6975,7 +6996,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                       (post_ffn_do_norm ? AGX_W5_PFLAG_POST_FFN_DO_NORM  : 0u) |
                       (fuse_wo          ? AGX_W5_PFLAG_FUSE_WO           : 0u) |
                       (emit_x_f16       ? AGX_W5_PFLAG_EMIT_X_F16        : 0u) |
-                      (G.is_multi_seq   ? AGX_W15_PFLAG_MULTI_SEQ        : 0u);
+                      (G.is_multi_seq   ? AGX_W15_PFLAG_MULTI_SEQ        : 0u) |
+                      (s6_post_conv_v[v] ? AGX_W38_PFLAG_S6_POST_CONV    : 0u);
             d.r_nb1_f32           = P.r_nb1_f32;
             d.n_expert            = hp.n_expert;
             d.n_ff_exp            = hp.n_ff_exp;
@@ -7332,7 +7354,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             // Stage 1c (Fused W_o) + Stage 2a + FFN Loop Ctrl + Stage 2b (Router):
             // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=3)
             if (use_ctrl_bf16) {
-                if (!agx_w17_hm3_dispatch(stream, &eng->w17_hm3, w5m_descs_gpu_va, v, M, P.has_loop)) {
+                const uint64_t hm3_sync_va = (M == 1u && hp.n_expert <= 128u) ? eng->va_hm_sync : 0ull;
+                if (!agx_w17_hm3_dispatch(stream, &eng->w17_hm3, w5m_descs_gpu_va, v, M, P.has_loop,
+                                          AGX_BARRIER_STRONG_USC, hm3_sync_va)) {
                     return false;
                 }
             } else {
@@ -7389,8 +7413,11 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 margs.down_scale_va    = layer.ffn_down_exps_s    ? agx_tensor_gpu_va(layer.ffn_down_exps_s)    : 0ull;
                 margs.x_is_f16         = use_moe_x_f16;
                 margs.accumulate_out   = false;
-                margs.moe_inter_va     = slc->moe_inter;
-                margs.res_va           = 0ull;
+                margs.moe_inter_va      = slc->moe_inter;
+                margs.res_va            = 0ull;
+                margs.post_conv_desc_va = s6_post_conv_v[v]
+                    ? (w5m_descs_gpu_va + (uint64_t) v * sizeof(agx_w5_pass_desc))
+                    : 0ull;
                 if (!agx_moe_dispatch_fused_situ_down(moe_runner, stream, margs, AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
@@ -7400,7 +7427,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=4)
             const bool next_has_loop = (v < 47u && G.passes[v + 1u].has_loop);
             if (use_ctrl_bf16) {
-                if (!agx_w17_hm4_dispatch(stream, &eng->w17_hm4, w5m_descs_gpu_va, v, M, next_has_loop)) {
+                const uint64_t hm4_sync_va = (M == 1u) ? eng->va_hm_sync : 0ull;
+                if (!agx_w17_hm4_dispatch(stream, &eng->w17_hm4, w5m_descs_gpu_va, v, M, next_has_loop,
+                                          hm4_sync_va, s6_post_conv_v[v])) {
                     return false;
                 }
             } else {

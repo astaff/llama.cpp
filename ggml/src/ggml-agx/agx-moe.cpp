@@ -1022,7 +1022,9 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
     }
 
     // Stage 3 (PASS_STAGE=6): Direct Fused Down + Exact Sequential Weighted-Sum [+ res_va] -> moe_out
+    // Wave 38B: When M==1 && use_m24 && post_conv_desc_va != 0, s6 fuses ffn_post_conv + residual + cell_va[3] rollback!
     agx_push_moe_exec p_dn = {};
+    p_dn.header_va        = (args.n_tokens == 1u && use_m24) ? args.post_conv_desc_va : 0ull;
     p_dn.buckets_va       = args.topk_ids_va;
     p_dn.sorted_w_va      = args.topk_w_va;
     p_dn.x_va             = inter_va;

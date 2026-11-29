@@ -551,6 +551,7 @@ static_assert(sizeof(agx_w8_dspark_inject_kv_push) <= 256, "agx_w8_dspark_inject
 #define AGX_W5_PFLAG_BANDED_REL_PACK   (1u << 19)
 #define AGX_W5_PFLAG_EMIT_X_F16        (1u << 20)
 #define AGX_W15_PFLAG_MULTI_SEQ        (1u << 21)
+#define AGX_W38_PFLAG_S6_POST_CONV     (1u << 22)
 
 struct alignas(16) agx_w5_pass_desc {
     // 1. SLC Arena / Activation VAs (30 x u64)

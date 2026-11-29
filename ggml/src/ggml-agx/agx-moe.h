@@ -125,6 +125,9 @@ struct agx_moe_stage_args {
     // Optional per-expert FP32 2nd-level scale vectors [n_expert] (NVFP4 blk.<i>.ffn_*_exps.scale; 0 = 1.0f):
     uint64_t          gate_up_scale_va = 0;   // multiplied into (gate, up) before SiTU/SwiGLU/GeGLU
     uint64_t          down_scale_va    = 0;   // multiplied into down output before router weight
+
+    // Wave 38B: Optional M=1 W5PassDesc GPU VA for fused s6 ffn_post_conv + residual + cell_va[3] rollback (0 = disabled)
+    uint64_t          post_conv_desc_va = 0;
 };
 
 struct agx_moe_runner;

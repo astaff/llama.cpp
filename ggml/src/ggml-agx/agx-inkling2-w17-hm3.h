@@ -20,9 +20,10 @@
 struct agx_w17_hm3_kernels {
     const agx_kernel * k_stage0[2]     = {};      // [has_loop]: stage_post_attn + res + depth_mix + (ffn_norm | norm_cat)
     const agx_kernel * k_stage1[6]     = {};      // [m_bkt]:    FFN ctrl_down[3] (64 WGs x 256T, 1-pass M<=8)
-    const agx_kernel * k_stage2        = nullptr; // Wave 30:    40-core 72-WG x 256T FFN ctrl_up_mix (1x W read across M<=8!)
-    const agx_kernel * k_stage2_norm   = nullptr; // Wave 30:    M-WG x 256T in-register FFN RMSNorm -> x_q + x_q_f16
-    const agx_kernel * k_stage3_rtr[6] = {};      // [m_bkt]:    Router GEMM (128 WGs x 128T, 1-pass M<=8)
+    const agx_kernel * k_stage2        = nullptr; // Wave 30:    40-core 72-WG x 256T FFN ctrl_up_mix (M=2..8)
+    const agx_kernel * k_stage2_m1     = nullptr; // Wave 38B:   M=1 72-WG x 256T fused ctrl_up_mix + last-WG RMSNorm
+    const agx_kernel * k_stage2_norm   = nullptr; // Wave 30:    M-WG x 256T in-register FFN RMSNorm -> x_q + x_q_f16 (M=2..8)
+    const agx_kernel * k_stage3_rtr[6] = {};      // [m_bkt]:    Router GEMM (128 WGs x 128T; M=1 fuses Bitonic Top-8!)
     const agx_kernel * k_stage3_top8   = nullptr; //             Bitonic Top-8 + 9-WG WAR-safe cell_va[2] rollback
     bool               compiled        = false;
     bool               ok              = false;
@@ -63,6 +64,7 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     k->k_stage1[4]     = compile_hm3("agx_w17_hm3_s1_m5",      1, 1, 5);
     k->k_stage1[5]     = compile_hm3("agx_w17_hm3_s1_m8",      1, 1, 8);
     k->k_stage2        = compile_hm3("agx_w30_hm3_s2_up72",    2, 1, 0);
+    k->k_stage2_m1     = compile_hm3("agx_w38_hm3_s2_up72_m1", 2, 1, 1);
     k->k_stage2_norm   = compile_hm3("agx_w30_hm3_s2_norm",    5, 1, 0);
     k->k_stage3_rtr[0] = compile_hm3("agx_w35_hm3_s3_rtr_m1",  3, 0, 1);
     k->k_stage3_rtr[1] = compile_hm3("agx_w17_hm3_s3_rtr_m2",  3, 0, 2);
@@ -74,7 +76,7 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
 
     k->ok = k->k_stage0[0] && k->k_stage0[1] &&
             k->k_stage1[0] && k->k_stage1[1] && k->k_stage1[2] && k->k_stage1[3] && k->k_stage1[4] && k->k_stage1[5] &&
-            k->k_stage2 && k->k_stage2_norm &&
+            k->k_stage2 && k->k_stage2_m1 && k->k_stage2_norm &&
             k->k_stage3_rtr[0] && k->k_stage3_rtr[1] && k->k_stage3_rtr[2] && k->k_stage3_rtr[3] && k->k_stage3_rtr[4] && k->k_stage3_rtr[5] &&
             k->k_stage3_top8;
     return k->ok;
@@ -87,19 +89,22 @@ static inline bool agx_w17_hm3_dispatch(
         uint32_t                    v,
         uint32_t                    M,
         bool                        has_loop,
-        agx_barrier_mode            post_barrier = AGX_BARRIER_STRONG_USC) {
+        agx_barrier_mode            post_barrier = AGX_BARRIER_STRONG_USC,
+        uint64_t                    sync_va      = 0ull) {
     if (!stream || !kernels || !kernels->ok || M == 0u || M > 8u) {
         return false;
     }
 
     const uint32_t m_bkt = agx_w17_hm3_m_bucket(M);
+    const bool     fuse_m1 = (M == 1u) && (sync_va != 0ull);
 
     agx_w5_persist_push ppc{};
     ppc.descs_va   = descs_gpu_va + (uint64_t) v * sizeof(agx_w5_pass_desc);
-    ppc.barrier_va = 0ull;
+    ppc.barrier_va = fuse_m1 ? sync_va : 0ull;
     ppc.n_passes   = 1u;
 
     // Stage 0: Parallel M-WG (HAS_LOOP=0) or 2*M-WG (HAS_LOOP=1) stage_post_attn + depth_mix + (ffn_norm | norm_cat)
+    // Wave 38B: When fuse_m1, Stage 0 also performs WAR-safe inline cell_va[2] rollback!
     const uint32_t s0_wg = has_loop ? (2u * M) : M;
     ppc.n_wg = s0_wg;
     if (!agx_cdm_dispatch(stream, kernels->k_stage0[has_loop ? 1u : 0u],
@@ -115,33 +120,45 @@ static inline bool agx_w17_hm3_dispatch(
             return false;
         }
 
-        // Stage 2a (Wave 30): 40-core 72-WG x 256T FFN ctrl_up_mix (reads W once across M<=8 -> ctrl_gain[0])
-        ppc.n_wg = 72u;
-        if (!agx_cdm_dispatch(stream, kernels->k_stage2,
-                              72u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
-            return false;
-        }
-        // Stage 2b (Wave 30): M-WG x 256T in-register FFN RMSNorm -> x_q + x_q_f16
-        ppc.n_wg = M;
-        if (!agx_cdm_dispatch(stream, kernels->k_stage2_norm,
-                              M, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
-            return false;
+        if (fuse_m1) {
+            // Stage 2 (Wave 38B M=1): 72-WG x 256T fused FFN ctrl_up_mix + last-WG RMSNorm (-1 dispatch, -1 STRONG_USC!)
+            ppc.n_wg = 72u;
+            if (!agx_cdm_dispatch(stream, kernels->k_stage2_m1,
+                                  72u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                return false;
+            }
+        } else {
+            // Stage 2a (Wave 30): 40-core 72-WG x 256T FFN ctrl_up_mix (reads W once across M<=8 -> ctrl_gain[0])
+            ppc.n_wg = 72u;
+            if (!agx_cdm_dispatch(stream, kernels->k_stage2,
+                                  72u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                return false;
+            }
+            // Stage 2b (Wave 30): M-WG x 256T in-register FFN RMSNorm -> x_q + x_q_f16
+            ppc.n_wg = M;
+            if (!agx_cdm_dispatch(stream, kernels->k_stage2_norm,
+                                  M, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                return false;
+            }
         }
     }
 
-    // Stage 3a: High-occupancy 128-WG x 128T Router GEMM (1-pass M<=8, 100% 40-core active)
+    // Stage 3a: High-occupancy 128-WG x 128T Router GEMM (Wave 38B M=1 fuses Bitonic Top-8 in last WG!)
     ppc.n_wg = 128u;
     if (!agx_cdm_dispatch(stream, kernels->k_stage3_rtr[m_bkt],
-                          128u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                          128u, 1u, 1u, &ppc, sizeof(ppc),
+                          fuse_m1 ? post_barrier : AGX_BARRIER_STRONG_USC)) {
         return false;
     }
 
-    // Stage 3b: Parallel Bitonic Top-8 (WGs 0..M-1) + 9-WG WAR-safe cell_va[2] rollback (WGs M..M+8)
-    const uint32_t s4_wg = M + 9u;
-    ppc.n_wg = s4_wg;
-    if (!agx_cdm_dispatch(stream, kernels->k_stage3_top8,
-                          s4_wg, 1u, 1u, &ppc, sizeof(ppc), post_barrier)) {
-        return false;
+    if (!fuse_m1) {
+        // Stage 3b: Parallel Bitonic Top-8 (WGs 0..M-1) + 9-WG WAR-safe cell_va[2] rollback (WGs M..M+8)
+        const uint32_t s4_wg = M + 9u;
+        ppc.n_wg = s4_wg;
+        if (!agx_cdm_dispatch(stream, kernels->k_stage3_top8,
+                              s4_wg, 1u, 1u, &ppc, sizeof(ppc), post_barrier)) {
+            return false;
+        }
     }
 
     return true;
