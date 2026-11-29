@@ -1915,7 +1915,7 @@ layout(push_constant, scalar) uniform PushArgs {
 } pc;
 
 shared float sh_inv[32];
-shared float sh_x[32 * 17];
+shared float sh_x[64 * 17];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -2004,29 +2004,31 @@ void main() {
         const float    inv_s  = sh_inv[half_i * 16u + mt_ld];
         const uint     w_half = half_i * (D >> 1u);
 
-        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
+        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 64u) {
             if (d0 != 0u || half_i != 0u) {
                 barrier();
             }
-            const uint dc = d0 + (dk4 << 2u);
-            vec4 xv = vec4(0.0);
-            if (tok_ld_ok && dc < D) {
-                if (is_v4) {
-                    xv = ConstBufVec4(src_va + uint64_t(tok_ld * s_nb1) * 4ul).v[dc >> 2u] * inv_s;
-                } else {
-                    ConstBufF32 sf = ConstBufF32(src_va + uint64_t(tok_ld * s_nb1) * 4ul);
-                    xv = vec4(sf.v[(dc + 0u) * s_nb0], sf.v[(dc + 1u) * s_nb0],
-                              sf.v[(dc + 2u) * s_nb0], sf.v[(dc + 3u) * s_nb0]) * inv_s;
+            [[unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
+                const uint dc = d0 + hi * 32u + (dk4 << 2u);
+                vec4 xv = vec4(0.0);
+                if (tok_ld_ok && dc < D) {
+                    if (is_v4) {
+                        xv = ConstBufVec4(src_va + uint64_t(tok_ld * s_nb1) * 4ul).v[dc >> 2u] * inv_s;
+                    } else {
+                        ConstBufF32 sf = ConstBufF32(src_va + uint64_t(tok_ld * s_nb1) * 4ul);
+                        xv = vec4(sf.v[(dc + 0u) * s_nb0], sf.v[(dc + 1u) * s_nb0],
+                                  sf.v[(dc + 2u) * s_nb0], sf.v[(dc + 3u) * s_nb0]) * inv_s;
+                    }
                 }
+                const uint sh_k = hi * 32u + (dk4 << 2u);
+                sh_x[(sh_k + 0u) * 17u + mt_ld] = xv.x;
+                sh_x[(sh_k + 1u) * 17u + mt_ld] = xv.y;
+                sh_x[(sh_k + 2u) * 17u + mt_ld] = xv.z;
+                sh_x[(sh_k + 3u) * 17u + mt_ld] = xv.w;
             }
-            const uint sh_k = dk4 << 2u;
-            sh_x[(sh_k + 0u) * 17u + mt_ld] = xv.x;
-            sh_x[(sh_k + 1u) * 17u + mt_ld] = xv.y;
-            sh_x[(sh_k + 2u) * 17u + mt_ld] = xv.z;
-            sh_x[(sh_k + 3u) * 17u + mt_ld] = xv.w;
             barrier();
 
-            const uint k_lim = min(32u, D - d0);
+            const uint k_lim = min(64u, D - d0);
             [[dont_unroll]] for (uint kk = 0u; kk < k_lim; kk += 8u) {
                 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1;
                 coopMatLoad(B0, sh_x, kk * 17u + 0u, 17u, gl_CooperativeMatrixLayoutRowMajor);
@@ -2094,7 +2096,9 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer ConstBufF32  { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly buffer ConstBufVec2 { vec2  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4  v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4)           buffer BufF32RW     { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16)          buffer BufVec4RW    { vec4  v[]; };
 
 layout(push_constant, scalar) uniform PushArgs {
     uint64_t cur_va;
@@ -2115,7 +2119,8 @@ layout(push_constant, scalar) uniform PushArgs {
 } pc;
 
 shared float sh_gate[64 * 17];
-shared float sh_ss[4 * 16];
+shared float sh_f[16 * 33];
+shared float sh_g[16 * 33];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -2125,12 +2130,18 @@ void main() {
     if (t0 >= pc.n_tokens) return;
 
     const uint D     = pc.n_embd;
+    const uint D4    = D >> 2u;
     const uint R     = pc.rank;
     const uint R2    = R >> 1u;
     const uint c_nb0 = (pc.cur_nb0 > 0u) ? pc.cur_nb0 : 1u;
     const uint c_nb1 = (pc.cur_nb1 > 0u) ? pc.cur_nb1 : D;
     const uint m_nb0 = (pc.msg_nb0 > 0u) ? pc.msg_nb0 : 1u;
     const uint m_nb1 = (pc.msg_nb1 > 0u) ? pc.msg_nb1 : D;
+
+    const bool cur_v4 = (c_nb0 == 1u) && ((c_nb1 & 3u) == 0u) && ((pc.cur_va & 15ul) == 0ul);
+    const bool msg_v4 = (m_nb0 == 1u) && ((m_nb1 & 3u) == 0u) && ((pc.msg_va & 15ul) == 0ul);
+    const bool out_v4 = ((D & 3u) == 0u) && ((pc.out_va & 15ul) == 0ul);
+    const bool all_v4 = cur_v4 && msg_v4 && out_v4;
 
     ConstBufF32 gb = ConstBufF32(pc.gate_va);
     [[dont_unroll]] for (uint mt = sg; mt < 16u; mt += 4u) {
@@ -2145,14 +2156,13 @@ void main() {
 
     const uint lr  = ((ln >> 1u) & 3u) | ((ln >> 2u) & 4u);
     const uint lc0 = ((ln & 1u) << 1u) | ((ln >> 1u) & 4u);
-    const uint m0  = t0 + lc0;
-    const uint m1  = m0 + 1u;
-    const uint m2  = t0 + 8u + lc0;
-    const uint m3  = m2 + 1u;
-    const bool ok0 = (m0 < pc.n_tokens);
-    const bool ok1 = (m1 < pc.n_tokens);
-    const bool ok2 = (m2 < pc.n_tokens);
-    const bool ok3 = (m3 < pc.n_tokens);
+    const uint d_loc = sg * 8u + lr;
+
+    const uint mt_c   = tid >> 3u; // 0..15 (1 token per 8 threads)
+    const uint d4_c   = tid & 7u;  // 0..7  (vec4 along D, 32 contiguous floats = 128B!)
+    const uint tok_c  = t0 + mt_c;
+    const bool tok_ok = (tok_c < pc.n_tokens);
+    const uint fg_off = mt_c * 33u + (d4_c << 2u);
 
     ConstBufVec2 wf = ConstBufVec2(pc.w_forget_va);
     ConstBufVec2 wg = ConstBufVec2(pc.w_gain_va);
@@ -2160,14 +2170,17 @@ void main() {
     ConstBufF32  mb = ConstBufF32(pc.msg_va);
     BufF32RW     ob = BufF32RW(pc.out_va);
 
-    const uint c_b0 = m0 * c_nb1, c_b1 = m1 * c_nb1, c_b2 = m2 * c_nb1, c_b3 = m3 * c_nb1;
-    const uint m_b0 = m0 * m_nb1, m_b1 = m1 * m_nb1, m_b2 = m2 * m_nb1, m_b3 = m3 * m_nb1;
-    const uint o_b0 = m0 * D,     o_b1 = m1 * D,     o_b2 = m2 * D,     o_b3 = m3 * D;
+    const uint64_t cur_row_va = pc.cur_va + uint64_t(tok_c * c_nb1) * 4ul;
+    const uint64_t msg_row_va = pc.msg_va + uint64_t(tok_c * m_nb1) * 4ul;
+    const uint64_t out_row_va = pc.out_va + uint64_t(tok_c * D) * 4ul;
+    ConstBufVec4 cb4 = ConstBufVec4(cur_row_va);
+    ConstBufVec4 mb4 = ConstBufVec4(msg_row_va);
+    BufVec4RW    ob4 = BufVec4RW(out_row_va);
 
-    float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0, ss3 = 0.0;
+    float ss_c = 0.0;
 
     [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
-        const uint d    = d0 + sg * 8u + lr;
+        const uint d    = d0 + d_loc;
         const bool d_ok = (d < D);
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> F0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> F1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
@@ -2193,71 +2206,66 @@ void main() {
             G1 = coopMatMulAdd(Ag, B1, G1);
         }
 
-        if (d_ok) {
-            const uint c_off = d * c_nb0;
-            const uint m_off = d * m_nb0;
-            if (ok0) {
-                float c = cb.v[c_b0 + c_off];
-                float m = mb.v[m_b0 + m_off];
-                float y = (c - tanh(F0[0]) * c) + tanh(G0[0]) * m;
-                ob.v[o_b0 + d] = y;
-                ss0 += y * y;
-            }
-            if (ok1) {
-                float c = cb.v[c_b1 + c_off];
-                float m = mb.v[m_b1 + m_off];
-                float y = (c - tanh(F0[1]) * c) + tanh(G0[1]) * m;
-                ob.v[o_b1 + d] = y;
-                ss1 += y * y;
-            }
-            if (ok2) {
-                float c = cb.v[c_b2 + c_off];
-                float m = mb.v[m_b2 + m_off];
-                float y = (c - tanh(F1[0]) * c) + tanh(G1[0]) * m;
-                ob.v[o_b2 + d] = y;
-                ss2 += y * y;
-            }
-            if (ok3) {
-                float c = cb.v[c_b3 + c_off];
-                float m = mb.v[m_b3 + m_off];
-                float y = (c - tanh(F1[1]) * c) + tanh(G1[1]) * m;
-                ob.v[o_b3 + d] = y;
-                ss3 += y * y;
+        if (d0 > 0u) {
+            barrier();
+        }
+        sh_f[lc0 * 33u + d_loc]        = F0[0];
+        sh_f[(lc0 + 1u) * 33u + d_loc] = F0[1];
+        sh_f[(8u + lc0) * 33u + d_loc] = F1[0];
+        sh_f[(9u + lc0) * 33u + d_loc] = F1[1];
+        sh_g[lc0 * 33u + d_loc]        = G0[0];
+        sh_g[(lc0 + 1u) * 33u + d_loc] = G0[1];
+        sh_g[(8u + lc0) * 33u + d_loc] = G1[0];
+        sh_g[(9u + lc0) * 33u + d_loc] = G1[1];
+        barrier();
+
+        if (tok_ok) {
+            const uint d_base = d0 + (d4_c << 2u);
+            if (all_v4 && (d_base + 3u < D)) {
+                const uint idx4 = d_base >> 2u;
+                const vec4 c = cb4.v[idx4];
+                const vec4 m = mb4.v[idx4];
+                const vec4 f = vec4(sh_f[fg_off + 0u], sh_f[fg_off + 1u], sh_f[fg_off + 2u], sh_f[fg_off + 3u]);
+                const vec4 g = vec4(sh_g[fg_off + 0u], sh_g[fg_off + 1u], sh_g[fg_off + 2u], sh_g[fg_off + 3u]);
+                const vec4 y = (c - tanh(f) * c) + tanh(g) * m;
+                ob4.v[idx4] = y;
+                ss_c += dot(y, y);
+            } else {
+                const uint c_b = tok_c * c_nb1;
+                const uint m_b = tok_c * m_nb1;
+                const uint o_b = tok_c * D;
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    const uint dj = d_base + j;
+                    if (dj < D) {
+                        const float c = cb.v[c_b + dj * c_nb0];
+                        const float m = mb.v[m_b + dj * m_nb0];
+                        const float y = (c - tanh(sh_f[fg_off + j]) * c) + tanh(sh_g[fg_off + j]) * m;
+                        ob.v[o_b + dj] = y;
+                        ss_c += y * y;
+                    }
+                }
             }
         }
     }
 
     if (pc.norm_w_va != 0ul) {
-        ss0 += subgroupShuffleXor(ss0, 2u); ss0 += subgroupShuffleXor(ss0, 4u); ss0 += subgroupShuffleXor(ss0, 16u);
-        ss1 += subgroupShuffleXor(ss1, 2u); ss1 += subgroupShuffleXor(ss1, 4u); ss1 += subgroupShuffleXor(ss1, 16u);
-        ss2 += subgroupShuffleXor(ss2, 2u); ss2 += subgroupShuffleXor(ss2, 4u); ss2 += subgroupShuffleXor(ss2, 16u);
-        ss3 += subgroupShuffleXor(ss3, 2u); ss3 += subgroupShuffleXor(ss3, 4u); ss3 += subgroupShuffleXor(ss3, 16u);
-        if (lr == 0u) {
-            sh_ss[sg * 16u + lc0]       = ss0;
-            sh_ss[sg * 16u + lc0 + 1u]  = ss1;
-            sh_ss[sg * 16u + 8u + lc0]  = ss2;
-            sh_ss[sg * 16u + 9u + lc0]  = ss3;
-        }
-        barrier();
-        if (tid < 16u) {
-            float tot = sh_ss[tid] + sh_ss[16u + tid] + sh_ss[32u + tid] + sh_ss[48u + tid];
-            sh_ss[tid] = inversesqrt(tot / float(D) + pc.eps_norm);
-        }
-        barrier();
-
-        const float sc0 = sh_ss[lc0];
-        const float sc1 = sh_ss[lc0 + 1u];
-        const float sc2 = sh_ss[8u + lc0];
-        const float sc3 = sh_ss[9u + lc0];
-        ConstBufF32 nwb = ConstBufF32(pc.norm_w_va);
-        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
-            const uint d = d0 + sg * 8u + lr;
-            if (d < D) {
-                const float nw = nwb.v[d];
-                if (ok0) ob.v[o_b0 + d] = (ob.v[o_b0 + d] * sc0) * nw;
-                if (ok1) ob.v[o_b1 + d] = (ob.v[o_b1 + d] * sc1) * nw;
-                if (ok2) ob.v[o_b2 + d] = (ob.v[o_b2 + d] * sc2) * nw;
-                if (ok3) ob.v[o_b3 + d] = (ob.v[o_b3 + d] * sc3) * nw;
+        ss_c += subgroupShuffleXor(ss_c, 1u);
+        ss_c += subgroupShuffleXor(ss_c, 2u);
+        ss_c += subgroupShuffleXor(ss_c, 4u);
+        if (tok_ok) {
+            const float sc = inversesqrt(ss_c / float(D) + pc.eps_norm);
+            const bool nw_v4 = out_v4 && ((pc.norm_w_va & 15ul) == 0ul);
+            if (nw_v4) {
+                ConstBufVec4 nwb4 = ConstBufVec4(pc.norm_w_va);
+                for (uint d4 = d4_c; d4 < D4; d4 += 8u) {
+                    ob4.v[d4] = (ob4.v[d4] * sc) * nwb4.v[d4];
+                }
+            } else {
+                ConstBufF32 nwb = ConstBufF32(pc.norm_w_va);
+                const uint o_b = tok_c * D;
+                for (uint d = d4_c; d < D; d += 8u) {
+                    ob.v[o_b + d] = (ob.v[o_b + d] * sc) * nwb.v[d];
+                }
             }
         }
     }
