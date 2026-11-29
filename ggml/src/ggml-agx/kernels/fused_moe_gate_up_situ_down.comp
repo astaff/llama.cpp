@@ -3094,6 +3094,7 @@ shared uvec4   sh_x_p[256];
 #endif
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AgxBufMoeUvec4FlatR { uvec4   v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer AgxBufMoeUvec4FlatW { uvec4  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer AgxBufMoeUvec2FlatR { uvec2   v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer AgxBufMoeU32FlatR   { uint    v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer AgxBufMoeU8FlatR    { uint8_t v[]; };
@@ -4200,7 +4201,60 @@ void main() {
   #else
         AgxBufF32RW ybuf = AgxBufF32RW(pc.y_va);
   #endif
-  #if GEMM_TILE_M != 32 && MOE_DIRECT_M8 != 0
+  #if GEMM_TILE_M == 32 && MOE_DOWN_BF16 != 0
+        // Wave 38C: Stage 32M x 64N BF16 output (4,096 B <= 8,192 B) through sh_x -> 128B coalesced uvec4 stores!
+        const AgxMoeBucket ep_tile = BufBucketArrR(pc.buckets_va).b[tile_idx];
+        const float s2 = (pc.w_scale_va != 0ul)
+            ? AgxBufF32R(pc.w_scale_va).v[ep_tile.expert_id]
+            : 1.0f;
+        barrier();
+        [[dont_unroll]] for (uint rt = 0u; rt < MOE_RT; ++rt) {
+            const uint gm_p = (rt * 8u + ep_fn) >> 1u;
+            const uint comp = ep_fm >> 1u;
+            [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+                const uint u4_idx = sg_id * 2u + t;
+                {
+                    const uint b0 = uint(agx_f32_to_bf16_rne(acc[t][rt][0] * s2));
+                    const uint p0 = b0 | (subgroupShuffleXor(b0, 2u) << 16u);
+                    if ((ep_fm & 1u) == 0u) {
+                        sh_x[gm_p][u4_idx][comp] = p0;
+                    }
+                }
+                {
+                    const uint b1 = uint(agx_f32_to_bf16_rne(acc[t][rt][1] * s2));
+                    const uint p1 = b1 | (subgroupShuffleXor(b1, 2u) << 16u);
+                    if ((ep_fm & 1u) == 0u) {
+                        sh_x[gm_p][8u + u4_idx][comp] = p1;
+                    }
+                }
+            }
+        }
+        barrier();
+        {
+            const uint r_grp   = tid >> 3u;   // 0..15 (16 rows per pass)
+            const uint c_u4    = tid & 7u;    // 0..7  (8 uvec4 = 128 B/row)
+            const uint gn_base = gl_WorkGroupID.x * MOE_WG_OUT;
+            const bool full_u4 = (gn_base + MOE_WG_OUT <= pc.N) && ((pc.N & 7u) == 0u) && ((pc.y_va & 15ul) == 0ul);
+            [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+                const uint m = p * 16u + r_grp;
+                if (m < m_len) {
+                    const uint dst_row = (BufU32R(pc.sorted_tok_va).d[ep_tile.token_offset + m] * pc.top_k +
+                                          BufU32R(pc.sorted_kslot_va).d[ep_tile.token_offset + m]) * pc.N;
+                    const uvec4 v = sh_x[m >> 1u][(m & 1u) * 8u + c_u4];
+                    if (full_u4) {
+                        AgxBufMoeUvec4FlatW(pc.y_va).v[((dst_row + gn_base) >> 3u) + c_u4] = v;
+                    } else {
+                        const uint col0 = gn_base + c_u4 * 8u;
+                        [[dont_unroll]] for (uint k = 0u; k < 4u; ++k) {
+                            const uint pk = v[k];
+                            if (col0 + k * 2u + 0u < pc.N) ybuf.v[dst_row + col0 + k * 2u + 0u] = uint16_t(pk & 0xFFFFu);
+                            if (col0 + k * 2u + 1u < pc.N) ybuf.v[dst_row + col0 + k * 2u + 1u] = uint16_t(pk >> 16u);
+                        }
+                    }
+                }
+            }
+        }
+  #elif GEMM_TILE_M != 32 && MOE_DIRECT_M8 != 0
         const float s2 = (pc.w_scale_va != 0ul)
             ? AgxBufF32R(pc.w_scale_va).v[dir_eid]
             : 1.0f;

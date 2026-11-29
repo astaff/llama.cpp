@@ -1093,7 +1093,7 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
         (args.flags & (AGX_ATTN_FLAG_CAUSAL | AGX_ATTN_FLAG_HAS_REL_TABLE)) == 0u) {
         const uint32_t pf_br = agx_kv_hybrid_prefill_br_for_tokens(args.n_tokens);
         const bool want_inl = (pf_br == 32u) && ((args.flags & AGX_ATTN_FLAG_INLINE_REL_BIAS) != 0u) &&
-                              args.inline_bias_wtype == 2u && args.logit_softcap == 0.0f && args.max_bias == 0.0f &&
+                              args.inline_bias_wtype <= 2u && args.logit_softcap == 0.0f && args.max_bias == 0.0f &&
                               args.inline_rel_bias_va != 0ull && args.inline_rcur_va != 0ull &&
                               args.inline_n_rel >= 4u && args.inline_n_rel <= 32u;
         const agx_kernel * k_pf = get_full_prefill_kernel(pool, k_dt, v_dt, pf_br, want_inl);

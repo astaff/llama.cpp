@@ -5381,10 +5381,12 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     chain_uses_exact(rel_table, tb2, 1u) && tb2->src[0] && tb2->src[1]) {
                     const struct ggml_tensor * rb_w = tb2->src[0];
                     const struct ggml_tensor * rc_x = tb2->src[1];
-                    const uint32_t wt = (rb_w->type == GGML_TYPE_BF16) ? 2u : 99u;
+                    const uint32_t wt = (rb_w->type == GGML_TYPE_F32)  ? 0u :
+                                        (rb_w->type == GGML_TYPE_F16)  ? 1u :
+                                        (rb_w->type == GGML_TYPE_BF16) ? 2u : 99u;
                     const uint64_t rb_va = agx_tensor_gpu_va(rb_w);
                     const uint64_t rc_va = agx_tensor_gpu_va(rc_x);
-                    if (wt == 2u && rb_va != 0ull && rc_va != 0ull &&
+                    if (wt <= 2u && rb_va != 0ull && rc_va != 0ull &&
                         (rb_va & 3ull) == 0ull && (rb_w->nb[1] & 3u) == 0u && (rc_va & 3ull) == 0ull &&
                         rb_w->nb[0] == ggml_type_size(rb_w->type) &&
                         rb_w->ne[0] >= 4 && rb_w->ne[0] <= 32 && (rb_w->ne[0] & 3) == 0 &&

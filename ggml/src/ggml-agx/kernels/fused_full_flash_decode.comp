@@ -1141,18 +1141,17 @@ void main() {
 // ============================================================================
 // Shared FP16 E4M3FN, Q/K/V Load & Epilogue Helpers for 8x8 Coopmat (Mode 3 & Mode 4)
 // ============================================================================
-float16_t pf_e4m3_to_f16(uint b) {
-    uint s    = (b & 0x80u) << 8u;
-    uint absb = b & 0x7Fu;
-    uint h    = s | ((absb + 0x40u) << 7u);
-    float16_t v_norm = unpackFloat2x16(h).x;
-    float16_t v_sub  = float16_t(absb) * ((b >= 128u) ? float16_t(-1.0 / 512.0) : float16_t(1.0 / 512.0));
-    return (absb < 8u) ? v_sub : v_norm;
-}
-
+// Wave 38C: Branchless 2-wide SWAR FP8 E4M3FN -> f16vec2 (bit-exact across all 256 values incl. subnormals & -0.0)
 f16vec2 pf_e4m3_pair_to_f16x2(uint16_t b2) {
-    uint u = uint(b2);
-    return f16vec2(pf_e4m3_to_f16(u & 0xFFu), pf_e4m3_to_f16(u >> 8u));
+    uint u        = uint(b2);
+    uint x        = (u & 0x00FFu) | ((u & 0xFF00u) << 8u);
+    uint s        = (x & 0x00800080u) << 8u;
+    uint a        = x & 0x007F007Fu;
+    uint sub_bit  = ((a + 0x00780078u) & 0x00800080u) ^ 0x00800080u;
+    uint h_mag    = ((a << 7u) + 0x20002000u) | (sub_bit << 3u);
+    uint sub_corr = (sub_bit << 3u) | (sub_bit << 6u);
+    f16vec2 mag   = unpackFloat2x16(h_mag) - unpackFloat2x16(sub_corr);
+    return unpackFloat2x16(packFloat2x16(mag) | s);
 }
 
 f16vec4 pf_load_q_f16vec4(uint64_t qva, uint d4, bool q_is_f16, float q_sc) {
@@ -1345,13 +1344,26 @@ shared uint sh_buf[32u * 64u];    // 8,192 B: unified RelBias MMA / S (FP32) / P
 #if INLINE_REL_MODE == 1
 float eval_inline_rel_dot(uint q_row, uint h_q, uint d_idx) {
     const uint n_rel = pc.page_v_off_B;
+    const uint wtype = pc.page_ks_off_B; // 0=F32, 1=F16, 2=BF16
     const uint64_t rva = pc.pos_kv_va + uint64_t(q_row * pc.n_head_q + h_q) * uint64_t(n_rel) * 4ul;
     const uint64_t bva = pc.rel_table_va + uint64_t(d_idx) * uint64_t(pc.page_vs_off_B);
     float acc = 0.0f;
-    [[dont_unroll]] for (uint r = 0u; r < n_rel; r += 2u) {
-        uint pk = BufU32(bva).d[r >> 1u];
-        vec2 bv = vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
-        acc += BufF32(rva).d[r + 0u] * bv.x + BufF32(rva).d[r + 1u] * bv.y;
+    if (wtype == 0u) {
+        [[dont_unroll]] for (uint r = 0u; r < n_rel; r += 2u) {
+            acc += BufF32(rva).d[r + 0u] * BufF32(bva).d[r + 0u]
+                 + BufF32(rva).d[r + 1u] * BufF32(bva).d[r + 1u];
+        }
+    } else if (wtype == 1u) {
+        [[dont_unroll]] for (uint r = 0u; r < n_rel; r += 2u) {
+            vec2 bv = vec2(unpackFloat2x16(BufU32(bva).d[r >> 1u]));
+            acc += BufF32(rva).d[r + 0u] * bv.x + BufF32(rva).d[r + 1u] * bv.y;
+        }
+    } else {
+        [[dont_unroll]] for (uint r = 0u; r < n_rel; r += 2u) {
+            uint pk = BufU32(bva).d[r >> 1u];
+            vec2 bv = vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u), uintBitsToFloat(pk & 0xFFFF0000u));
+            acc += BufF32(rva).d[r + 0u] * bv.x + BufF32(rva).d[r + 1u] * bv.y;
+        }
     }
     return acc;
 }
@@ -1466,7 +1478,172 @@ void main() {
     const uint q_c0         = (cm_c >> 1u) ^ q_sw;       // q_c(m) == q_c0 ^ (m * 4u)
     bool prev_sh_live       = has_banded;
 
-    for (uint kv0 = kv_beg; kv0 < kv_end; kv0 += PF_BC) {
+    // Wave 38C: Two-Phase Global FA Loop — Phase A [kv_beg, kv_split) is purely unmasked, full-tile,
+    // zero-rel-bias (d > R), zero-softcap so every mask/rel-bias/OOB branch is hoisted out!
+    uint kv_split = kv_beg;
+#if INLINE_REL_MODE == 0
+    const bool can_fast_phase = span_no_holes && !has_softcap && (z_tiles != 0u) && ((kv_beg >> 6u) == (z_tiles & 0xFFFFu));
+#else
+    const bool can_fast_phase = span_no_holes && (z_tiles != 0u) && ((kv_beg >> 6u) == (z_tiles & 0xFFFFu));
+#endif
+    if (can_fast_phase) {
+        const uint z_end_kv = min(kv_end, min(pc.n_kv, (z_tiles >> 16u) << 6u)) & ~63u;
+        if (!has_banded) {
+            kv_split = z_end_kv;
+        } else {
+            const int rel_lim = int(min(pc.n_rel_extent, pc.rel_table_len));
+            if (rel_lim <= 0) {
+                kv_split = z_end_kv;
+            } else {
+                uint b_cur = kv_beg >> 6u;
+                const uint b_lim = z_end_kv >> 6u;
+                while (b_cur < b_lim) {
+                    const int tmax = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b_cur * 2u + 1u];
+                    if (q_pmin < tmax + rel_lim) break;
+                    b_cur++;
+                }
+                kv_split = b_cur << 6u;
+            }
+        }
+    }
+
+    // Phase A: Pure unmasked, zero-bias, full-tile KV loop [kv_beg, kv_split)
+    for (uint kv0 = kv_beg; kv0 < kv_split; kv0 += PF_BC) {
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> SfMat[PF_Q_TILES];
+        [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+            SfMat[m] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        }
+
+        const uint k_row = kv0 + sg * 8u + cm_r;
+        const uint64_t k_rva = pc.k_or_pt_va
+            + uint64_t(h_kv) * uint64_t(pc.ext_k_nb2)
+            + uint64_t(k_row) * uint64_t(pc.ext_k_nb1);
+
+        [[dont_unroll]] for (uint blk = 0u; blk < HEAD_DIM / 32u; ++blk) {
+            const uint d32 = blk * 32u;
+            f16vec2 k0, k1, k2, k3;
+            pf_load_k_4tiles(k_rva, blk, cm_c, k0, k1, k2, k3);
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Km0, Km1, Km2, Km3;
+            Km0[0] = k0.x; Km0[1] = k0.y;
+            Km1[0] = k1.x; Km1[1] = k1.y;
+            Km2[0] = k2.x; Km2[1] = k2.y;
+            Km3[0] = k3.x; Km3[1] = k3.y;
+
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Qm;
+            const uint qr0 = (d32 +  0u + cm_r) * 16u;
+            [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+                f16vec2 qp = unpackFloat2x16(sh_q[qr0 + (q_c0 ^ (m * 4u))]);
+                Qm[0] = qp.x; Qm[1] = qp.y;
+                SfMat[m] = coopMatMulAdd(Km0, Qm, SfMat[m]);
+            }
+
+            const uint qr1 = (d32 +  8u + cm_r) * 16u;
+            [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+                f16vec2 qp = unpackFloat2x16(sh_q[qr1 + (q_c0 ^ (m * 4u))]);
+                Qm[0] = qp.x; Qm[1] = qp.y;
+                SfMat[m] = coopMatMulAdd(Km1, Qm, SfMat[m]);
+            }
+
+            const uint qr2 = (d32 + 16u + cm_r) * 16u;
+            [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+                f16vec2 qp = unpackFloat2x16(sh_q[qr2 + (q_c0 ^ (m * 4u))]);
+                Qm[0] = qp.x; Qm[1] = qp.y;
+                SfMat[m] = coopMatMulAdd(Km2, Qm, SfMat[m]);
+            }
+
+            const uint qr3 = (d32 + 24u + cm_r) * 16u;
+            [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+                f16vec2 qp = unpackFloat2x16(sh_q[qr3 + (q_c0 ^ (m * 4u))]);
+                Qm[0] = qp.x; Qm[1] = qp.y;
+                SfMat[m] = coopMatMulAdd(Km3, Qm, SfMat[m]);
+            }
+        }
+
+        if (prev_sh_live) {
+            barrier();
+        }
+
+        const uint kv_loc_sw = (sg * 8u + cm_r) ^ ((cm_c & 6u) << 2u);
+        [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+            sh_buf[(m * 8u + cm_c + 0u) * 64u + kv_loc_sw] = floatBitsToUint(SfMat[m][0]);
+            sh_buf[(m * 8u + cm_c + 1u) * 64u + kv_loc_sw] = floatBitsToUint(SfMat[m][1]);
+        }
+
+        barrier();
+
+        [[dont_unroll]] for (uint r = 0u; r < PF_SM_ROWS; ++r) {
+            const uint rl    = sg * PF_SM_ROWS + r;
+            const uint sw_s  = (rl & 6u) << 2u;
+            const float s0   = uintBitsToFloat(sh_buf[rl * 64u + (lane ^ sw_s)]);
+            const float s1   = uintBitsToFloat(sh_buf[rl * 64u + ((lane + 32u) ^ sw_s)]);
+            const float rmax  = subgroupMax(max(s0, s1));
+            const float m_old = Mf[r];
+            const float m_new = max(m_old, rmax);
+            const float eM    = (m_old > -1.0e30f) ? exp(m_old - m_new) : 0.0f;
+            const float p0    = exp(s0 - m_new);
+            const float p1    = exp(s1 - m_new);
+
+            Mf[r] = m_new;
+            Lf[r] = Lf[r] * eM + subgroupAdd(p0 + p1);
+
+            const float p0_nb = subgroupShuffleXor(p0, 1u);
+            const float p1_nb = subgroupShuffleXor(p1, 1u);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            if (lane == 0u) {
+                sh_buf[rl * 64u + 32u + rl] = floatBitsToUint(eM);
+            }
+            if ((lane & 1u) == 0u) {
+                const uint sw_p = (rl & 7u) << 2u;
+                const uint c_p0 = lane >> 1u;
+                sh_buf[rl * 64u + (c_p0 ^ sw_p)]         = packFloat2x16(f16vec2(float16_t(p0), float16_t(p0_nb)));
+                sh_buf[rl * 64u + ((16u + c_p0) ^ sw_p)] = packFloat2x16(f16vec2(float16_t(p1), float16_t(p1_nb)));
+            }
+        }
+
+        barrier();
+        prev_sh_live = true;
+
+        [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+            const uint rl = m * 8u + cm_r;
+            const float eM = uintBitsToFloat(sh_buf[rl * 64u + 32u + rl]);
+            OfMat[m][0][0] *= eM; OfMat[m][0][1] *= eM;
+            OfMat[m][1][0] *= eM; OfMat[m][1][1] *= eM;
+        }
+
+        const uint d_sg_base = sg * 16u;
+        const uint p_sw      = cm_r << 2u;
+        const uint64_t v_head_va = pc.v_va + uint64_t(h_kv) * uint64_t(pc.ext_v_nb2);
+        [[dont_unroll]] for (uint k16 = 0u; k16 < PF_BC; k16 += 16u) {
+            const uint64_t v_rva0 = v_head_va + uint64_t(kv0 + k16 + 0u + cm_r) * uint64_t(pc.ext_v_nb1);
+            const uint64_t v_rva1 = v_head_va + uint64_t(kv0 + k16 + 8u + cm_r) * uint64_t(pc.ext_v_nb1);
+            f16vec2 va0, va1, vb0, vb1;
+            pf_load_v_2x2tiles(v_rva0, v_rva1, d_sg_base, cm_c, va0, va1, vb0, vb1);
+
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Vm0, Vm1, Vm2, Vm3;
+            Vm0[0] = va0.x; Vm0[1] = va0.y;
+            Vm1[0] = va1.x; Vm1[1] = va1.y;
+            Vm2[0] = vb0.x; Vm2[1] = vb0.y;
+            Vm3[0] = vb1.x; Vm3[1] = vb1.y;
+
+            const uint p_idx0 = ((k16 + cm_c) >> 1u) ^ p_sw;
+            const uint p_idx1 = p_idx0 ^ 4u;
+            [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+                const uint p_row = (m * 8u + cm_r) * 64u;
+                f16vec2 p0 = unpackFloat2x16(sh_buf[p_row + p_idx0]);
+                f16vec2 p1 = unpackFloat2x16(sh_buf[p_row + p_idx1]);
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Pm0, Pm1;
+                Pm0[0] = p0.x; Pm0[1] = p0.y;
+                Pm1[0] = p1.x; Pm1[1] = p1.y;
+                OfMat[m][0] = coopMatMulAdd(Pm0, Vm0, OfMat[m][0]);
+                OfMat[m][1] = coopMatMulAdd(Pm0, Vm1, OfMat[m][1]);
+                OfMat[m][0] = coopMatMulAdd(Pm1, Vm2, OfMat[m][0]);
+                OfMat[m][1] = coopMatMulAdd(Pm1, Vm3, OfMat[m][1]);
+            }
+        }
+    }
+
+    // Phase B: Masked + inline rel-bias KV loop [kv_split, kv_end)
+    for (uint kv0 = kv_split; kv0 < kv_end; kv0 += PF_BC) {
         if (has_mask && !span_no_holes) {
             if (prev_sh_live) {
                 barrier();
@@ -1611,10 +1788,18 @@ void main() {
                         const uint col = r8 + cm_c;
                         f16vec2 bv = f16vec2(float16_t(0.0));
                         if (d_ok && col < n_rel) {
-                            uint pk = BufU32(bva).d[col >> 1u];
-                            vec2 bf = vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u),
-                                           uintBitsToFloat(pk & 0xFFFF0000u));
-                            bv = f16vec2(clamp(bf, vec2(-65504.0f), vec2(65504.0f)));
+                            const uint wtype = pc.page_ks_off_B;
+                            if (wtype == 0u) {
+                                vec2 bf = vec2(BufF32(bva).d[col + 0u], BufF32(bva).d[col + 1u]);
+                                bv = f16vec2(clamp(bf, vec2(-65504.0f), vec2(65504.0f)));
+                            } else if (wtype == 1u) {
+                                bv = unpackFloat2x16(BufU32(bva).d[col >> 1u]);
+                            } else {
+                                uint pk = BufU32(bva).d[col >> 1u];
+                                vec2 bf = vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u),
+                                               uintBitsToFloat(pk & 0xFFFF0000u));
+                                bv = f16vec2(clamp(bf, vec2(-65504.0f), vec2(65504.0f)));
+                            }
                         }
                         coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Bm;
                         Bm[0] = bv.x; Bm[1] = bv.y;
