@@ -24,12 +24,15 @@ struct agx_w17_hm3_kernels {
     const agx_kernel * k_stage0_m1_w45[2] = {};   // Wave 45:    M=1 4-SG-pair parallel Phase 1 + in-reg Phase 2 s0
     const agx_kernel * k_stage1[6]     = {};      // [m_bkt]:    FFN ctrl_down[3] (64 WGs x 256T, 1-pass M<=8)
     const agx_kernel * k_stage1_m1_w43 = nullptr; // Wave 43:    M=1 64-WG x 512T uvec4 FFN ctrl_down[3]
+    const agx_kernel * k_stage1_m1_w46 = nullptr; // Wave 46:    M=1 64-WG x 256T uvec4 FFN ctrl_down[3] (single wave!)
     const agx_kernel * k_stage2        = nullptr; // Wave 30:    40-core 72-WG x 256T FFN ctrl_up_mix (M=2..8)
     const agx_kernel * k_stage2_m1     = nullptr; // Wave 38B:   M=1 72-WG x 256T fused ctrl_up_mix + last-WG RMSNorm
     const agx_kernel * k_stage2_m1_w43 = nullptr; // Wave 43:    M=1 72-WG x 256T uvec4 fused ctrl_up_mix + last-WG RMSNorm
+    const agx_kernel * k_stage2_m1_w46 = nullptr; // Wave 46:    M=1 72-WG x 256T uvec4 fused ctrl_up_mix + RMSNorm (-2 barriers!)
     const agx_kernel * k_stage2_norm   = nullptr; // Wave 30:    M-WG x 256T in-register FFN RMSNorm -> x_q + x_q_f16 (M=2..8)
     const agx_kernel * k_stage3_rtr[6] = {};      // [m_bkt]:    Router GEMM (128 WGs x 128T; M=1 fuses Bitonic Top-8!)
     const agx_kernel * k_stage3_rtr_m1_w43 = nullptr; // Wave 43: M=1 64-WG x 512T Router + 1-barrier Top-8
+    const agx_kernel * k_stage3_rtr_m1_w46 = nullptr; // Wave 46: M=1 64-WG x 256T Router + Top-8 (-1 barrier!)
     const agx_kernel * k_stage3_top8   = nullptr; //             Bitonic Top-8 + 9-WG WAR-safe cell_va[2] rollback
     bool               compiled        = false;
     bool               ok              = false;
@@ -74,9 +77,11 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     k->k_stage1[4]     = compile_hm3("agx_w17_hm3_s1_m5",      1, 1, 5);
     k->k_stage1[5]     = compile_hm3("agx_w17_hm3_s1_m8",      1, 1, 8);
     k->k_stage1_m1_w43 = compile_hm3("agx_w43_hm3_s1_m1",      8, 1, 1);
+    k->k_stage1_m1_w46 = compile_hm3("agx_w46_hm3_s1_m1",     11, 1, 1);
     k->k_stage2        = compile_hm3("agx_w30_hm3_s2_up72",    2, 1, 0);
     k->k_stage2_m1     = compile_hm3("agx_w38_hm3_s2_up72_m1", 2, 1, 1);
     k->k_stage2_m1_w43 = compile_hm3("agx_w43_hm3_s2_up72_m1", 9, 1, 1);
+    k->k_stage2_m1_w46 = compile_hm3("agx_w46_hm3_s2_up72_m1",13, 1, 1);
     k->k_stage2_norm   = compile_hm3("agx_w30_hm3_s2_norm",    5, 1, 0);
     k->k_stage3_rtr[0] = compile_hm3("agx_w35_hm3_s3_rtr_m1",  3, 0, 1);
     k->k_stage3_rtr[1] = compile_hm3("agx_w17_hm3_s3_rtr_m2",  3, 0, 2);
@@ -84,7 +89,8 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     k->k_stage3_rtr[3] = compile_hm3("agx_w17_hm3_s3_rtr_m4",  3, 0, 4);
     k->k_stage3_rtr[4] = compile_hm3("agx_w17_hm3_s3_rtr_m5",  3, 0, 5);
     k->k_stage3_rtr[5] = compile_hm3("agx_w17_hm3_s3_rtr_m8",  3, 0, 8);
-    k->k_stage3_rtr_m1_w43 = compile_hm3("agx_w43_hm3_s3_rtr_m1", 7, 0, 1);
+    k->k_stage3_rtr_m1_w43 = compile_hm3("agx_w43_hm3_s3_rtr_m1",  7, 0, 1);
+    k->k_stage3_rtr_m1_w46 = compile_hm3("agx_w46_hm3_s3_rtr_m1", 12, 0, 1);
     k->k_stage3_top8   = compile_hm3("agx_w17_hm3_s3_top8_rb", 4, 0, 0);
 
     k->ok = k->k_stage0[0] && k->k_stage0[1] &&
@@ -155,20 +161,31 @@ static inline bool agx_w17_hm3_dispatch(
         if (!e || !*e) return 0x1Du;
         return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
     }();
+    static const uint32_t w46_mask = []() -> uint32_t {
+        const char * e = std::getenv("GGML_AGX_W46_M1");
+        if (!e || !*e) return 0x5Fu;
+        return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+    }();
 
     if (has_loop) {
-        // Stage 1: High-occupancy 64-WG FFN ctrl_down[3] (Wave 43 M=1: 512T uvec4 zero-loop!)
+        // Stage 1: High-occupancy 64-WG FFN ctrl_down[3] (Wave 46 Bit 0: 256T single wave!)
         const bool use_w43_ctrl = fuse_m1 && ((w43_mask & 8u) != 0u);
+        const agx_kernel * k_s1 = (fuse_m1 && ((w46_mask & 1u) != 0u) && kernels->k_stage1_m1_w46)
+                                ? kernels->k_stage1_m1_w46
+                                : (use_w43_ctrl ? kernels->k_stage1_m1_w43 : kernels->k_stage1[m_bkt]);
         ppc.n_wg = 64u;
-        if (!agx_cdm_dispatch(stream, use_w43_ctrl ? kernels->k_stage1_m1_w43 : kernels->k_stage1[m_bkt],
+        if (!agx_cdm_dispatch(stream, k_s1,
                               64u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
 
         if (fuse_m1) {
-            // Stage 2 (Wave 38B/43 M=1): 72-WG x 256T fused FFN ctrl_up_mix + last-WG RMSNorm
+            // Stage 2 (Wave 38B/43/46 Bit 1): 72-WG x 256T fused FFN ctrl_up_mix + last-WG RMSNorm (-2 barriers!)
+            const agx_kernel * k_s2 = (((w46_mask & 2u) != 0u) && kernels->k_stage2_m1_w46)
+                                    ? kernels->k_stage2_m1_w46
+                                    : (use_w43_ctrl ? kernels->k_stage2_m1_w43 : kernels->k_stage2_m1);
             ppc.n_wg = 72u;
-            if (!agx_cdm_dispatch(stream, use_w43_ctrl ? kernels->k_stage2_m1_w43 : kernels->k_stage2_m1,
+            if (!agx_cdm_dispatch(stream, k_s2,
                                   72u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
@@ -188,10 +205,13 @@ static inline bool agx_w17_hm3_dispatch(
         }
     }
 
-    // Stage 3a: Router GEMM (Wave 43 M=1: 64-WG x 512T 2-row zero-loop + 1-barrier Top-8!)
+    // Stage 3a: Router GEMM (Wave 46 Bit 0: 64-WG x 256T single-wave + -1 barrier Top-8!)
     if (fuse_m1 && ((w43_mask & 1u) != 0u)) {
+        const agx_kernel * k_rtr = (((w46_mask & 1u) != 0u) && kernels->k_stage3_rtr_m1_w46)
+                                 ? kernels->k_stage3_rtr_m1_w46
+                                 : kernels->k_stage3_rtr_m1_w43;
         ppc.n_wg = 64u;
-        if (!agx_cdm_dispatch(stream, kernels->k_stage3_rtr_m1_w43,
+        if (!agx_cdm_dispatch(stream, k_rtr,
                               64u, 1u, 1u, &ppc, sizeof(ppc), post_barrier)) {
             return false;
         }

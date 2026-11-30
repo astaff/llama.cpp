@@ -29,7 +29,13 @@
 #define BATCH_M 1
 #endif
 
+#if BATCH_M == 1 && defined(USE_F16_X) && defined(W46_WG512)
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+#elif BATCH_M == 1 && defined(USE_F16_X) && defined(W46_WG256)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 #if BATCH_M > 1 || defined(USE_F16_X)
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BufF16Vec4R { f16vec4 v[]; };
@@ -268,8 +274,14 @@ void q8_dot4_1row_fma(uint w, f16vec2 x02, f16vec2 x13, inout f16vec2 dp) {
 
 void main() {
     const uint lane   = gl_SubgroupInvocationID; // 0..31
-    const uint sg_id  = gl_SubgroupID;           // 0..3
+    const uint sg_id  = gl_SubgroupID;           // 0..3 (or 0..7 for W46_WG256)
+#if defined(W46_WG512)
+    const uint row    = (gl_WorkGroupID.x * 16u + sg_id) * 2u + (lane >> 4u);
+#elif defined(W46_WG256)
+    const uint row    = (gl_WorkGroupID.x * 8u + sg_id) * 2u + (lane >> 4u);
+#else
     const uint row    = (gl_WorkGroupID.x * 4u + sg_id) * 2u + (lane >> 4u);
+#endif
     const uint lane16 = lane & 15u;
 
     // 1. Primary Q8_0_8BLK W_attn_in path: 0 SRAM, 0 barriers, direct-L1 uvec4 FP16, raw d16 prefetch, streaming f16vec2 FMA
