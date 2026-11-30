@@ -35,8 +35,10 @@ struct agx_w17_hm4_kernels {
     const agx_kernel * k_stage01_lp   = nullptr; // HM4_STAGE=0, HAS_LOOP=1 (Wave 19 fused S0+S1)
     const agx_kernel * k_stage0_m1[2] = {};      // Wave 41 v2: M=1 single-dispatch 9-WG x 256T parallel s0
     const agx_kernel * k_stage2[5]    = {};      // HM4_STAGE=2, HAS_LOOP=1, [0:M==1, 1:M<=3, 2:M==4, 3:M==5, 4:M=6..8]
+    const agx_kernel * k_stage2_m1_w43 = nullptr; // Wave 43: HM4_STAGE=7 192-WG x 256T uvec4 zero-loop 3x ctrl_down
     const agx_kernel * k_stage3      = nullptr; // HM4_STAGE=3, HAS_LOOP=1 (Wave 30: 216-WG x 256T 40-core 3x ctrl_up_mix)
     const agx_kernel * k_stage3_m1   = nullptr; // HM4_STAGE=3, HAS_LOOP=1, BATCH_M=1 (Wave 38B: fused 3x ctrl_up_mix + last-WG RMSNorm)
+    const agx_kernel * k_stage3_m1_w43 = nullptr; // Wave 43: HM4_STAGE=8 216-WG x 256T uvec4 fused 3x ctrl_up_mix + RMSNorm
     const agx_kernel * k_stage3_norm = nullptr; // HM4_STAGE=5, HAS_LOOP=1 (Wave 30: (3*M+6)-WG x 512T batch_rmsnorm + rb)
     const agx_kernel * k_rollback    = nullptr; // HM4_STAGE=4, HAS_LOOP=0
     bool               compiled     = false;
@@ -71,8 +73,10 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
     k->k_stage2[2]  = compile_variant("agx_w17_hm4_s2_m4",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=4" });
     k->k_stage2[3]  = compile_variant("agx_w17_hm4_s2_m5",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=5" });
     k->k_stage2[4]  = compile_variant("agx_w17_hm4_s2_m8",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=8" });
+    k->k_stage2_m1_w43 = compile_variant("agx_w43_hm4_s2_m1",     { "HM4_STAGE=7", "HAS_LOOP=1", "BATCH_M=1" });
     k->k_stage3      = compile_variant("agx_w30_hm4_s3_up216",    { "HM4_STAGE=3", "HAS_LOOP=1" });
     k->k_stage3_m1   = compile_variant("agx_w38_hm4_s3_up216_m1", { "HM4_STAGE=3", "HAS_LOOP=1", "BATCH_M=1" });
+    k->k_stage3_m1_w43 = compile_variant("agx_w43_hm4_s3_up216_m1", { "HM4_STAGE=8", "HAS_LOOP=1", "BATCH_M=1" });
     k->k_stage3_norm = compile_variant("agx_w30_hm4_s3_norm",     { "HM4_STAGE=5", "HAS_LOOP=1" });
     k->k_rollback    = compile_variant("agx_w17_hm4_rb",          { "HM4_STAGE=4", "HAS_LOOP=0" });
 
@@ -85,8 +89,10 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
                   (k->k_stage2[2]   != nullptr) &&
                   (k->k_stage2[3]   != nullptr) &&
                   (k->k_stage2[4]   != nullptr) &&
+                  (k->k_stage2_m1_w43 != nullptr) &&
                   (k->k_stage3      != nullptr) &&
                   (k->k_stage3_m1   != nullptr) &&
+                  (k->k_stage3_m1_w43 != nullptr) &&
                   (k->k_stage3_norm != nullptr) &&
                   (k->k_rollback    != nullptr);
     return k->compiled;
@@ -157,18 +163,25 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
         }
     }
 
-    // Stage 2: 192-WG x 256T 3x ctrl_down (single-pass across M<=8, 2x DRAM prefetch)
+    static const uint32_t w43_mask = []() -> uint32_t {
+        const char * e = std::getenv("GGML_AGX_W43_M1_CTRL");
+        if (!e || !*e) return 0x1Du;
+        return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+    }();
+    const bool use_w43_ctrl = fuse_m1 && ((w43_mask & 8u) != 0u);
+
+    // Stage 2: 192-WG x 256T 3x ctrl_down (Wave 43 M=1: uvec4 zero-loop!)
     const uint32_t m_bkt = (M <= 1u) ? 0u : ((M <= 3u) ? 1u : ((M == 4u) ? 2u : ((M == 5u) ? 3u : 4u)));
     ppc.n_wg = 192u;
-    if (!agx_cdm_dispatch(stream, k->k_stage2[m_bkt], 192u, 1u, 1u,
+    if (!agx_cdm_dispatch(stream, use_w43_ctrl ? k->k_stage2_m1_w43 : k->k_stage2[m_bkt], 192u, 1u, 1u,
                           &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
         return false;
     }
 
     if (fuse_m1) {
-        // Stage 3 (Wave 38B M=1): 216-WG x 256T fused 3x ctrl_up_mix + lock-free last-WG RMSNorm (-1 dispatch, -1 STRONG_USC!)
+        // Stage 3 (Wave 38B/43 M=1): 216-WG x 256T fused 3x ctrl_up_mix + lock-free last-WG RMSNorm
         ppc.n_wg = 216u;
-        if (!agx_cdm_dispatch(stream, k->k_stage3_m1, 216u, 1u, 1u,
+        if (!agx_cdm_dispatch(stream, use_w43_ctrl ? k->k_stage3_m1_w43 : k->k_stage3_m1, 216u, 1u, 1u,
                               &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }

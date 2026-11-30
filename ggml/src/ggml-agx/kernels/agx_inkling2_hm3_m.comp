@@ -85,6 +85,15 @@
 #elif HM3_STAGE == 6
 #define LOCAL_X 256u
 #define N_SG    8u
+#elif HM3_STAGE == 7
+#define LOCAL_X 512u
+#define N_SG    16u
+#elif HM3_STAGE == 8
+#define LOCAL_X 512u
+#define N_SG    16u
+#elif HM3_STAGE == 9
+#define LOCAL_X 256u
+#define N_SG    8u
 #else // HM3_STAGE == 4
 #define LOCAL_X 256u
 #define N_SG    8u
@@ -97,6 +106,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer C
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer ConstBufVec4  { vec4      v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer ConstBufI32   { int       v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer ConstBufUvec2 { uvec2     v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer ConstBufUvec4 { uvec4     v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer ConstBufU64   { uint64_t  v[]; };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer BufF32R       { float     v[]; };
@@ -1282,6 +1292,339 @@ void main() {
         }
     }
 #endif
+}
+
+// ============================================================================
+// HM3_STAGE == 7 (Wave 43): 64-WG x 512T (16 SGs/WG = 25.6 SGs/core!) M=1 Router
+//   - 2 rows/WG -> 2x occupancy, 2x x_q L1 reuse, 2x fewer atomic increments!
+//   - ZERO K-loop for K=2304 (512 + 64 vec4s) -> GPR32 <= 32, ActSG = 32!
+//   - 1-barrier hierarchical 4-SG -> 1-SG Bitonic Top-8 (vs 6 barriers + serial loop),
+//     0-ULP exact tie-break & sequential sum_p!
+// ============================================================================
+#elif HM3_STAGE == 7
+
+shared float sh_red[2][16];  // 128 B
+shared float sh_val[32];     // 128 B
+shared int   sh_idx[32];     // 128 B
+shared float sh_prob[128];   // 512 B
+shared uint  sh_is_last;     //   4 B (Total: 900 B -> 32 ActSGs!)
+
+void main() {
+    const uint     wg        = gl_WorkGroupID.x;
+    const uint     tid       = gl_LocalInvocationID.x;
+    const uint     sg        = tid >> 5u;
+    const uint     ln        = tid & 31u;
+    const uint64_t desc_va   = pc.descs_va;
+    const uint     n_exp     = D_FLD(desc_va, n_expert);
+    const uint     total_wgs = (n_exp + 1u) >> 1u;
+    if (wg >= total_wgs) return;
+
+    const uint     row0    = wg << 1u;
+    const uint     row1    = row0 + 1u;
+    const bool     has_r1  = (row1 < n_exp);
+    const uint     rw_wt   = D_FLD(desc_va, router_wtype);
+    const uint64_t row_B   = uint64_t(D_FLD(desc_va, router_row_B));
+    const uint64_t r_va0   = D_FLD(desc_va, router_w_va) + uint64_t(row0) * row_B;
+    const uint64_t r_va1   = r_va0 + row_B;
+    BufVec4R       xb      = BufVec4R(D_FLD(desc_va, x_q_va));
+
+    const vec4 x0 = xb.v[tid];
+    const vec4 x1 = (tid < 64u) ? xb.v[tid + 512u] : vec4(0.0);
+
+    float a0 = 0.0;
+    float a1 = 0.0;
+    if (rw_wt == 0u) {
+        ConstBufVec4 wb0 = ConstBufVec4(r_va0);
+        ConstBufVec4 wb1 = ConstBufVec4(r_va1);
+        a0 = dot(wb0.v[tid], x0);
+        if (has_r1) a1 = dot(wb1.v[tid], x0);
+        if (tid < 64u) {
+            a0 += dot(wb0.v[tid + 512u], x1);
+            if (has_r1) a1 += dot(wb1.v[tid + 512u], x1);
+        }
+    } else if (rw_wt == 2u) {
+        ConstBufUvec2 wb0 = ConstBufUvec2(r_va0);
+        ConstBufUvec2 wb1 = ConstBufUvec2(r_va1);
+        a0 = dot(decode_bf16_uvec2(wb0.v[tid]), x0);
+        if (has_r1) a1 = dot(decode_bf16_uvec2(wb1.v[tid]), x0);
+        if (tid < 64u) {
+            a0 += dot(decode_bf16_uvec2(wb0.v[tid + 512u]), x1);
+            if (has_r1) a1 += dot(decode_bf16_uvec2(wb1.v[tid + 512u]), x1);
+        }
+    } else {
+        ConstBufUvec2 wb0 = ConstBufUvec2(r_va0);
+        ConstBufUvec2 wb1 = ConstBufUvec2(r_va1);
+        uvec2 p0 = wb0.v[tid];
+        a0 = dot(vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y)), x0);
+        if (has_r1) {
+            uvec2 p1 = wb1.v[tid];
+            a1 = dot(vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y)), x0);
+        }
+        if (tid < 64u) {
+            uvec2 q0 = wb0.v[tid + 512u];
+            a0 += dot(vec4(unpackHalf2x16(q0.x), unpackHalf2x16(q0.y)), x1);
+            if (has_r1) {
+                uvec2 q1 = wb1.v[tid + 512u];
+                a1 += dot(vec4(unpackHalf2x16(q1.x), unpackHalf2x16(q1.y)), x1);
+            }
+        }
+    }
+
+    float s0 = subgroupAdd(a0);
+    float s1 = subgroupAdd(a1);
+    if (ln == 0u) {
+        sh_red[0][sg] = s0;
+        sh_red[1][sg] = s1;
+    }
+    barrier();
+
+    if (sg < 2u) {
+        float tot = subgroupAdd((ln < 16u) ? sh_red[sg][ln] : 0.0);
+        if (ln == 0u) {
+            const uint r = row0 + sg;
+            if (r < n_exp) {
+                CohBufF32(D_FLD(desc_va, router_logits_va)).v[r] = tot;
+            }
+        }
+    }
+
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    barrier();
+    if (sg == 0u && ln == 0u) {
+        const uint prev = atomicAdd(CohBufU32(pc.barrier_va).v[0], 1u,
+                                    gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                    gl_SemanticsAcquireRelease);
+        const uint is_last = (prev + 1u == total_wgs) ? 1u : 0u;
+        if (is_last != 0u) {
+            atomicStore(CohBufU32(pc.barrier_va).v[0], 0u,
+                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        sh_is_last = is_last;
+    }
+    barrier();
+    if (sh_is_last == 0u) return;
+
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
+    // 1-barrier hierarchical Top-8 across 4 SGs (128 experts -> 4x8 = 32 candidates -> Top-8)
+    if (sg < 4u) {
+        const uint64_t logits_va = D_FLD(desc_va, router_logits_va);
+        const uint64_t bias_va   = D_FLD(desc_va, exp_probs_b_va);
+        float my_v = uintBitsToFloat(0xFF800000u);
+        int   my_i = int(0x40000000u + tid);
+        if (tid < n_exp) {
+            float x = CohBufF32(logits_va).v[tid];
+            float p = 1.0 / (1.0 + exp(-x));
+            float s = (bias_va != 0ul) ? (p + ConstBufF32(bias_va).v[tid]) : p;
+            sh_prob[tid] = p;
+            my_v = s;
+            my_i = int(tid);
+        }
+        [[unroll]] for (uint k = 2u; k <= 32u; k <<= 1u) {
+            [[unroll]] for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                float oth_v       = subgroupShuffleXor(my_v, j);
+                int   oth_i       = subgroupShuffleXor(my_i, j);
+                bool  want_before = (((ln & j) == 0u) == ((ln & k) == 0u));
+                bool  my_before   = (my_v > oth_v) || (my_v == oth_v && my_i < oth_i);
+                if (my_before != want_before) {
+                    my_v = oth_v;
+                    my_i = oth_i;
+                }
+            }
+        }
+        if (ln < 8u) {
+            sh_val[sg * 8u + ln] = my_v;
+            sh_idx[sg * 8u + ln] = my_i;
+        }
+    }
+    barrier();
+
+    if (sg == 0u) {
+        float my_v = sh_val[ln];
+        int   my_i = sh_idx[ln];
+        [[unroll]] for (uint k = 2u; k <= 32u; k <<= 1u) {
+            [[unroll]] for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                float oth_v       = subgroupShuffleXor(my_v, j);
+                int   oth_i       = subgroupShuffleXor(my_i, j);
+                bool  want_before = (((ln & j) == 0u) == ((ln & k) == 0u));
+                bool  my_before   = (my_v > oth_v) || (my_v == oth_v && my_i < oth_i);
+                if (my_before != want_before) {
+                    my_v = oth_v;
+                    my_i = oth_i;
+                }
+            }
+        }
+        float my_p  = (ln < 8u && my_i >= 0 && uint(my_i) < n_exp) ? sh_prob[uint(my_i)] : 0.0;
+        float sum_p = 0.0;
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) sum_p += subgroupShuffle(my_p, k);
+        if (ln < 8u) {
+            float inv_s = 1.0 / (sum_p + D_FLD(desc_va, router_norm_eps));
+            float w_sc  = D_FLD(desc_va, router_w_scale);
+            BufI32W(D_FLD(desc_va, router_topk_va)).v[ln]   = my_i;
+            BufF32W(D_FLD(desc_va, router_topk_w_va)).v[ln] = (my_p * inv_s) * w_sc;
+        }
+    }
+}
+
+// ============================================================================
+// HM3_STAGE == 8 (Wave 43): 64-WG x 512T (25.6 SGs/core!) uvec4 M=1 ctrl_down[3]
+//   K=4608 = 576 uvec4s (512 + 64) -> ZERO loop, 512B/SG coalesced loads!
+// ============================================================================
+#elif HM3_STAGE == 8
+
+shared float sh_red[16]; // 64 B
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg  = tid >> 5u;
+    const uint ln  = tid & 31u;
+    if (row >= 64u) return;
+
+    const uint64_t desc_va = pc.descs_va;
+    BufVec4R       xb      = BufVec4R(D_FLD(desc_va, ctrl_cat_va)[0]);
+    ConstBufUvec4  wb      = ConstBufUvec4(D_FLD(desc_va, ctrl_down_w_va)[3] + uint64_t(row) * 9216ul);
+
+    const uvec4 w0 = wb.v[tid];
+    float acc = dot(decode_bf16_uvec2(w0.xy), xb.v[tid * 2u])
+              + dot(decode_bf16_uvec2(w0.zw), xb.v[tid * 2u + 1u]);
+    if (tid < 64u) {
+        const uint  i  = tid + 512u;
+        const uvec4 w1 = wb.v[i];
+        acc += dot(decode_bf16_uvec2(w1.xy), xb.v[i * 2u])
+             + dot(decode_bf16_uvec2(w1.zw), xb.v[i * 2u + 1u]);
+    }
+
+    float s = subgroupAdd(acc);
+    if (ln == 0u) sh_red[sg] = s;
+    barrier();
+
+    if (sg == 0u) {
+        float tot = subgroupAdd((ln < 16u) ? sh_red[ln] : 0.0);
+        if (ln == 0u) {
+            BufF32W(D_FLD(desc_va, ctrl_gate_va)[0]).v[row] = tot;
+        }
+    }
+}
+
+// ============================================================================
+// HM3_STAGE == 9 (Wave 43): 72-WG x 256T uvec4 M=1 Fused ctrl_up_mix + RMSNorm
+//   2x fewer weight loads (contiguous 16B uvec4 per lane = 128B row across 8 lanes!)
+// ============================================================================
+#elif HM3_STAGE == 9
+
+shared float sh_h[64];     // 256 B
+shared float sh_red[8];    //  32 B
+shared uint  sh_is_last;   //   4 B
+
+void main() {
+    const uint     wg      = gl_WorkGroupID.x;
+    const uint     tid     = gl_LocalInvocationID.x;
+    const uint     sg      = tid >> 5u;
+    const uint     ln      = tid & 31u;
+    if (wg >= 72u) return;
+
+    const uint64_t desc_va = pc.descs_va;
+    const uint     D       = 2304u;
+
+    if (tid < 64u) {
+        sh_h[tid] = BufF32R(D_FLD(desc_va, ctrl_gate_va)[0]).v[tid];
+    }
+    barrier();
+
+    const uint     r_sg    = ln >> 3u;
+    const uint     l8      = ln & 7u;
+    const uint     row     = (wg << 5u) + (sg << 2u) + r_sg;
+    const uint     k0      = l8 << 3u;
+    const uint64_t row_off = uint64_t(row) * 128ul;
+
+    const uvec4 g = ConstBufUvec4(D_FLD(desc_va, ctrl_gain_w_va)[3]   + row_off).v[l8];
+    const uvec4 f = ConstBufUvec4(D_FLD(desc_va, ctrl_forget_w_va)[3] + row_off).v[l8];
+
+    const vec4 x0 = vec4(sh_h[k0],      sh_h[k0 + 1u], sh_h[k0 + 2u], sh_h[k0 + 3u]);
+    const vec4 x1 = vec4(sh_h[k0 + 4u], sh_h[k0 + 5u], sh_h[k0 + 6u], sh_h[k0 + 7u]);
+    float dg = dot(decode_bf16_uvec2(g.xy), x0) + dot(decode_bf16_uvec2(g.zw), x1);
+    float df = dot(decode_bf16_uvec2(f.xy), x0) + dot(decode_bf16_uvec2(f.zw), x1);
+    dg += subgroupShuffleXor(dg, 1u);
+    dg += subgroupShuffleXor(dg, 2u);
+    dg += subgroupShuffleXor(dg, 4u);
+    df += subgroupShuffleXor(df, 1u);
+    df += subgroupShuffleXor(df, 2u);
+    df += subgroupShuffleXor(df, 4u);
+
+    float v2 = 0.0;
+    if (l8 == 0u) {
+        float cv    = BufF32R(D_FLD(desc_va, qkv_in_va)[0]).v[row];
+        float mv    = BufF32R(D_FLD(desc_va, h_msg_va)).v[3u * D + row];
+        float out_v = (cv - tanh(df) * cv) + tanh(dg) * mv;
+        CohBufF32(D_FLD(desc_va, ctrl_gain_va)[0]).v[row] = out_v;
+        v2 = out_v * out_v;
+    }
+
+    float s_sg = subgroupAdd(v2);
+    if (ln == 0u) sh_red[sg] = s_sg;
+    barrier();
+    if (sg == 0u) {
+        float tot = subgroupAdd((ln < 8u) ? sh_red[ln] : 0.0);
+        if (ln == 0u) {
+            CohBufF32(pc.barrier_va + 640ul).v[wg] = tot;
+        }
+    }
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    barrier();
+
+    if (sg == 0u && ln == 0u) {
+        const uint prev    = atomicAdd(CohBufU32(pc.barrier_va + 128ul).v[0], 1u,
+                                       gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                       gl_SemanticsAcquireRelease);
+        const uint is_last = (prev + 1u == 72u) ? 1u : 0u;
+        if (is_last != 0u) {
+            atomicStore(CohBufU32(pc.barrier_va + 128ul).v[0], 0u,
+                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        sh_is_last = is_last;
+    }
+    barrier();
+    if (sh_is_last == 0u) return;
+
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
+    const float p_ss  = (tid < 72u) ? CohBufF32(pc.barrier_va + 640ul).v[tid] : 0.0;
+    const float ps_sg = subgroupAdd(p_ss);
+    if (ln == 0u) sh_red[sg] = ps_sg;
+    barrier();
+    if (sg == 0u) {
+        float tot = subgroupAdd((ln < 8u) ? sh_red[ln] : 0.0);
+        if (ln == 0u) sh_red[0] = inversesqrt(tot * (1.0 / 2304.0) + D_FLD(desc_va, rms_eps));
+    }
+    barrier();
+    const float rms = sh_red[0];
+
+    CohBufVec4     sb       = CohBufVec4(D_FLD(desc_va, ctrl_gain_va)[0]);
+    ConstBufVec4   nw       = ConstBufVec4(D_FLD(desc_va, ffn_norm_w_va));
+    BufVec4W       db       = BufVec4W(D_FLD(desc_va, x_q_va));
+    const uint64_t f16_base = D_FLD(desc_va, next_mix_f16_va)[0];
+    BufF16Vec4W    fb       = BufF16Vec4W(f16_base);
+
+    vec4 o0 = (sb.v[tid] * rms) * nw.v[tid];
+    db.v[tid] = o0;
+    if (f16_base != 0ul) fb.v[tid] = f16vec4(o0);
+
+    vec4 o1 = (sb.v[tid + 256u] * rms) * nw.v[tid + 256u];
+    db.v[tid + 256u] = o1;
+    if (f16_base != 0ul) fb.v[tid + 256u] = f16vec4(o1);
+
+    if (tid < 64u) {
+        vec4 o2 = (sb.v[tid + 512u] * rms) * nw.v[tid + 512u];
+        db.v[tid + 512u] = o2;
+        if (f16_base != 0ul) fb.v[tid + 512u] = f16vec4(o2);
+    }
 }
 
 // ============================================================================
