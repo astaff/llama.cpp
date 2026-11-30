@@ -3096,6 +3096,7 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w50_nvfp4_wo_m58_mma_f16    = nullptr;
     const agx_kernel * k_w52_nvfp4_wo_m4_f16         = nullptr;
     const agx_kernel * k_w52_nvfp4_wo_m8_f16         = nullptr;
+    const agx_kernel * k_w55_nvfp4_wo_m28_mma_f16    = nullptr;
     const agx_kernel * k_w50_nvfp4_lm_softcap_m28_mma_f16 = nullptr;
     const agx_kernel * k_w15_greedy_argmax           = nullptr;
     const agx_kernel * k_w39_nvfp4_wo_m1_f16         = nullptr;
@@ -3532,6 +3533,12 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
         o_w52_wo8.defines.emplace_back("BATCH_M=8");
         eng->k_w52_nvfp4_wo_m8_f16 = agx_compiler_compile_glsl(
             comp, "agx_w52_nvfp4_wo_m8_f16", k_agx_w52_nvfp4_wo_m28_f16_glsl, o_w52_wo8);
+
+        agx_compile_opts o_w55_mma;
+        o_w55_mma.is_hot_kernel     = true;
+        o_w55_mma.strict_zero_spill = true;
+        eng->k_w55_nvfp4_wo_m28_mma_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w55_nvfp4_wo_m28_mma_f16", k_agx_w55_nvfp4_wo_m28_mma_f16_glsl, o_w55_mma);
 
         agx_compile_opts o_lm;
         o_lm.is_hot_kernel     = true;
@@ -8970,6 +8977,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
         }();
         const uint32_t w52_nonmoe     = agx_w52_nonmoe_mask();
+        const uint32_t w55_mma_mask   = agx_w55_mma_mask();
         const agx_kernel * k_w52_attn = (M <= 4u) ? eng->k_w52_attn_in_m4_f16 : eng->k_w52_attn_in_m8_f16;
         const bool use_w52_attn_m48   = (M >= 2u && M <= 8u && ((w52_nonmoe & 0x01u) != 0u) && k_w52_attn != nullptr);
         const bool use_w48_attn_1024t = (M == 1u && ((w48_m1_mask & 0x04u) != 0u) && eng->k_w48_attn_in_m1_1024t != nullptr);
@@ -9254,8 +9262,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                                 agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D) &&
                                                 (eng->k_w39_nvfp4_wo_m1_f16 != nullptr);
-            const agx_kernel * k_w52_wo_fp4   = (M <= 4u) ? eng->k_w52_nvfp4_wo_m4_f16 : eng->k_w52_nvfp4_wo_m8_f16;
-            const bool         wo_nvfp4_w52   = (M >= 2u && M <= 8u) && ((w52_nonmoe & 0x02u) != 0u) &&
+            const bool         use_w55_wo_mma = (M >= 2u && M <= 8u) && ((w55_mma_mask & 0x01u) != 0u) &&
+                                                (eng->k_w55_nvfp4_wo_m28_mma_f16 != nullptr);
+            const agx_kernel * k_w52_wo_fp4   = use_w55_wo_mma
+                                              ? eng->k_w55_nvfp4_wo_m28_mma_f16
+                                              : ((M <= 4u) ? eng->k_w52_nvfp4_wo_m4_f16 : eng->k_w52_nvfp4_wo_m8_f16);
+            const bool         wo_nvfp4_w52   = (M >= 2u && M <= 8u) &&
+                                                (use_w55_wo_mma || ((w52_nonmoe & 0x02u) != 0u)) &&
                                                 (layer.wo->type == GGML_TYPE_NVFP4) &&
                                                 agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D) &&
