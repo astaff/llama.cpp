@@ -3129,6 +3129,7 @@ struct agx_inkling2_engine {
 
     // Minimal SLC-pinned argmax + Wave 38B hm3/hm4 lock-free sync scratch BO
     agx_bo * slc_bo        = nullptr;
+    agx_bo * prof_args_bo  = nullptr; // Wave 49: lazily allocated 64KB BO only when GGML_AGX_MK_PROFILE=1
     uint64_t va_part_val   = 0;
     uint64_t va_part_idx   = 0;
     uint64_t va_greedy_tok = 0;
@@ -3275,6 +3276,7 @@ void agx_inkling2_engine_destroy(agx_inkling2_engine * eng) {
         }
         if (eng->dspark_scratch_bo) agx_bo_free(eng->ctx->drm, eng->dspark_scratch_bo);
         if (eng->batch_fa_bo)       agx_bo_free(eng->ctx->drm, eng->batch_fa_bo);
+        if (eng->prof_args_bo)      agx_bo_free(eng->ctx->drm, eng->prof_args_bo);
         if (eng->slc_bo)            agx_bo_free(eng->ctx->drm, eng->slc_bo);
     }
     delete eng;
@@ -7495,6 +7497,15 @@ extern "C" uint32_t agx_inkling2_consume_dspark_active_drafts(void) {
     return g_dspark_active_drafts.exchange(0u, std::memory_order_relaxed);
 }
 
+struct agx_moe_mk_prof_ns {
+    uint64_t     grp_ns    = 0;
+    uint64_t     s5_ns     = 0;
+    uint64_t     s6_ns     = 0;
+    uint64_t     reduce_ns = 0;
+    const char * mode      = "other";
+};
+void agx_moe_set_mk_profile(agx_moe_runner * r, agx_moe_mk_prof_ns * prof);
+
 extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_cgraph * cgraph) {
     if (!ctx || !ctx->drm || !ctx->stream || !ctx->compiler || !cgraph) {
         return false;
@@ -7606,10 +7617,70 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
     const uint64_t va_h_alt    = slc->res_blocks[6];
     const uint64_t va_ffn_inp  = slc->res_blocks[7];
 
+    // Wave 49: Opt-in per-stage GPU profiler (GGML_AGX_MK_PROFILE=1). Zero overhead when unset/0!
+    static const bool mk_profile = agx_env_nonzero("GGML_AGX_MK_PROFILE");
+    constexpr size_t PROF_ARGS_TOTAL_B = 131072u;
+    constexpr size_t PROF_ARGS_QD_OFF  = 122880u; // Fixed 8KB tail slot for per-layer qd
+    size_t prof_args_off = 0u;
+    if (mk_profile && !eng->prof_args_bo) {
+        eng->prof_args_bo = agx_bo_alloc(ctx->drm, PROF_ARGS_TOTAL_B,
+                                         AGX_BO_SLC_PIN | AGX_BO_WRITEBACK | AGX_BO_ZERO,
+                                         "inkling2-mk-prof-args");
+        if (!eng->prof_args_bo) {
+            AGX_LOG_ERROR("agx_inkling2_try_execute: failed to allocate prof_args_bo");
+            return false;
+        }
+    }
+    auto alloc_prof_args = [&](size_t bytes, size_t align, void ** out_cpu) -> uint64_t {
+        if (!mk_profile) {
+            return agx_cdm_alloc_args(stream, bytes, align, out_cpu);
+        }
+        const size_t aligned = agx_align_up(prof_args_off, align);
+        if (aligned + bytes > PROF_ARGS_QD_OFF || !eng->prof_args_bo || !eng->prof_args_bo->cpu_ptr) {
+            return 0ull;
+        }
+        prof_args_off = aligned + bytes;
+        if (out_cpu) {
+            *out_cpu = static_cast<uint8_t *>(eng->prof_args_bo->cpu_ptr) + aligned;
+        }
+        return eng->prof_args_bo->gpu_va + aligned;
+    };
+    uint64_t prof_step0_ns     = 0;
+    uint64_t prof_attn_in_ns   = 0;
+    uint64_t prof_qkv_ns       = 0;
+    uint64_t prof_rel_ns       = 0;
+    uint64_t prof_fa_swa_ns    = 0;
+    uint64_t prof_fa_full_ns   = 0;
+    uint64_t prof_wo_ns        = 0;
+    uint64_t prof_moe_other_ns = 0;
+    uint64_t prof_lm_ns        = 0;
+    uint64_t prof_greedy_ns    = 0;
+    agx_w17_hm3_prof   prof_hm3{};
+    agx_w17_hm4_prof   prof_hm4{};
+    agx_moe_mk_prof_ns prof_moe{};
+    uint32_t prof_uniq_sum = 0u;
+    uint32_t prof_uniq_min = 0xFFFFFFFFu;
+    uint32_t prof_uniq_max = 0u;
+    auto prof_flush = [&](uint64_t & accum_ns) -> bool {
+        if (!mk_profile) return true;
+        uint64_t ns = 0;
+        if (agx_cdm_submit(stream, true, &ns) != 0) return false;
+        agx_cdm_stream_reset(stream);
+        accum_ns += ns;
+        return true;
+    };
+    struct mk_moe_prof_guard {
+        agx_moe_runner * r;
+        ~mk_moe_prof_guard() { if (r) agx_moe_set_mk_profile(r, nullptr); }
+    } moe_prof_guard{ mk_profile ? moe_runner : nullptr };
+    if (mk_profile) {
+        agx_moe_set_mk_profile(moe_runner, &prof_moe);
+    }
+
     auto alloc_block_ptrs = [&](const std::vector<uint64_t> & blk_vec) -> uint64_t {
         if (blk_vec.empty()) return 0ull;
         void * cpu_p = nullptr;
-        uint64_t va = agx_cdm_alloc_args(stream, blk_vec.size() * sizeof(uint64_t), 16, &cpu_p);
+        uint64_t va = alloc_prof_args(blk_vec.size() * sizeof(uint64_t), 16, &cpu_p);
         if (!va || !cpu_p) return 0ull;
         // Order: [b_{k-1}, ..., b_0] matching llama_model_inkling2::graph::mix_stack
         auto * dst = static_cast<uint64_t *>(cpu_p);
@@ -8562,11 +8633,12 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         }
 
         void * md_cpu = nullptr;
-        const uint64_t w5m_descs_gpu_va = agx_cdm_alloc_args(stream, sizeof(mdescs), AGX_CACHE_LINE_BYTES, &md_cpu);
+        const uint64_t w5m_descs_gpu_va = alloc_prof_args(sizeof(mdescs), AGX_CACHE_LINE_BYTES, &md_cpu);
         if (!w5m_descs_gpu_va || !md_cpu) return false;
         std::memcpy(md_cpu, mdescs, sizeof(mdescs));
 
         if (!emit_step0()) return false;
+        if (!prof_flush(prof_step0_ns)) return false;
         agx_slc_arena_reset_sense_barrier(slc, 40u);
 
         static const uint32_t w45_m1_mask = []() -> uint32_t {
@@ -8673,6 +8745,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                       &apc, sizeof(apc), AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
+                if (!prof_flush(prof_attn_in_ns)) return false;
             }
 
             // Stage 1a: Concurrent 40-WG QKV-Prep (AGX_BARRIER_NONE) + 24-head/2-tok uvec4 RelBias
@@ -8773,7 +8846,14 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 qd.inv_log_floor       = 1.0f / (float) hp.n_log_scale_floor;
 
                 void * d_cpu = nullptr;
-                uint64_t d_va = agx_cdm_alloc_args(stream, sizeof(qd), 16, &d_cpu);
+                uint64_t d_va = 0ull;
+                if (mk_profile) {
+                    static_assert(sizeof(qd) <= (PROF_ARGS_TOTAL_B - PROF_ARGS_QD_OFF), "qd fits in tail slot");
+                    d_cpu = static_cast<uint8_t *>(eng->prof_args_bo->cpu_ptr) + PROF_ARGS_QD_OFF;
+                    d_va  = eng->prof_args_bo->gpu_va + PROF_ARGS_QD_OFF;
+                } else {
+                    d_va = agx_cdm_alloc_args(stream, sizeof(qd), 16, &d_cpu);
+                }
                 if (!d_va || !d_cpu) return false;
                 std::memcpy(d_cpu, &qd, sizeof(qd));
                 agx_w4_desc_va_push pc{ d_va };
@@ -8791,6 +8871,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                       use_inline_swa_m1 ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_NONE)) {
                     return false;
                 }
+                if (!prof_flush(prof_qkv_ns)) return false;
                 if (use_inline_swa_m1) {
                     // Wave 41: SWA rel_bias + sink computed inline inside M1_TK4 (0 swa_rel_mask dispatches!)
                 } else if (use_banded_table) {
@@ -8823,6 +8904,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                         return false;
                     }
                 }
+                if (!prof_flush(prof_rel_ns)) return false;
             }
 
             // Stage 1b: FlashAttention (+ fused FWHT64 + sigmoid(qgate) + OUT_F16!) -> slc->attn_out
@@ -8971,6 +9053,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                         return false;
                     }
                 }
+                if (!prof_flush(P.is_swa ? prof_fa_swa_ns : prof_fa_full_ns)) return false;
             }
 
             // Stage 1c: W_o GEMM (Wave 31 Q8_0 / Wave 39 NVFP4: direct-L1 FP16 high-occupancy GEMV!)
@@ -9021,13 +9104,15 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     return false;
                 }
             }
+            if (!prof_flush(prof_wo_ns)) return false;
 
             // Stage 1c (Fused W_o) + Stage 2a + FFN Loop Ctrl + Stage 2b (Router):
             // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=3)
             if (use_ctrl_bf16) {
                 const uint64_t hm3_sync_va = (M == 1u && hp.n_expert <= 128u) ? eng->va_hm_sync : 0ull;
                 if (!agx_w17_hm3_dispatch(stream, &eng->w17_hm3, w5m_descs_gpu_va, v, M, P.has_loop,
-                                          AGX_BARRIER_STRONG_USC, hm3_sync_va)) {
+                                          AGX_BARRIER_STRONG_USC, hm3_sync_va,
+                                          mk_profile ? &prof_hm3 : nullptr)) {
                     return false;
                 }
             } else {
@@ -9040,6 +9125,28 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                       40u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
+                if (!prof_flush(prof_hm3.router_ns)) return false;
+            }
+            if (mk_profile && slc->cpu_base) {
+                const int32_t * topk_cpu = reinterpret_cast<const int32_t *>(
+                    static_cast<const uint8_t *>(slc->cpu_base) + (slc->router_topk - slc->base_va));
+                uint64_t seen[4] = { 0ull, 0ull, 0ull, 0ull };
+                uint32_t uniq = 0u;
+                const uint32_t total_a = M * hp.n_expert_used;
+                for (uint32_t a = 0u; a < total_a; ++a) {
+                    const int32_t eid = topk_cpu[a];
+                    if (eid >= 0 && (uint32_t) eid < hp.n_expert && (uint32_t) eid < 256u) {
+                        const uint32_t w = (uint32_t) eid >> 6u;
+                        const uint64_t b = 1ull << ((uint32_t) eid & 63u);
+                        if ((seen[w] & b) == 0ull) {
+                            seen[w] |= b;
+                            uniq++;
+                        }
+                    }
+                }
+                prof_uniq_sum += uniq;
+                if (uniq < prof_uniq_min) prof_uniq_min = uniq;
+                if (uniq > prof_uniq_max) prof_uniq_max = uniq;
             }
 
             // Stage 2c + Stage 3a: Fused 2-Stage MoE (gate_up+SiTU -> slc->moe_inter -> down+wsum -> L.moe_out)
@@ -9092,6 +9199,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 if (!agx_moe_dispatch_fused_situ_down(moe_runner, stream, margs, AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
+                if (!prof_flush(prof_moe_other_ns)) return false;
             }
 
             // Stage 3b -> NEXT PASS Stage 0a FUSED:
@@ -9100,7 +9208,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             if (use_ctrl_bf16) {
                 const uint64_t hm4_sync_va = (M == 1u) ? eng->va_hm_sync : 0ull;
                 if (!agx_w17_hm4_dispatch(stream, &eng->w17_hm4, w5m_descs_gpu_va, v, M, next_has_loop,
-                                          hm4_sync_va, s6_post_conv_v[v])) {
+                                          hm4_sync_va, s6_post_conv_v[v],
+                                          mk_profile ? &prof_hm4 : nullptr)) {
                     return false;
                 }
             } else {
@@ -9115,6 +9224,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                       &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
+                if (!prof_flush(prof_hm4.s0_ns)) return false;
             }
             if (!emit_layer_inp_stores(P.layer_inp_stores, mdescs[v].next_cur_va)) {
                 return false;
@@ -9122,6 +9232,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             if (v == 47u && !emit_layer_inp_stores(G.out_norm_stores, L.x_q)) {
                 return false;
             }
+            if (!prof_flush(prof_hm4.s0_ns)) return false;
         }
     }
 
@@ -9258,6 +9369,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             hp.f_final_logit_softcapping, false, lm_final_bar)) {
         return false;
     }
+    if (!prof_flush(prof_lm_ns)) return false;
 
     // Wave 15: Optional -bs backend greedy sampling epilogue (0 extra submits, 1 lock-free SLC-hot dispatch!)
     if (!G.logits_copies.empty()) {
@@ -9309,15 +9421,62 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             return false;
         }
     }
+    if (!prof_flush(prof_greedy_ns)) return false;
 
     const auto t_enc_end = std::chrono::steady_clock::now();
     const uint64_t cpu_enc_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_enc_end - t_enc_beg).count();
 
     const bool   emit_stats = agx_flag_stats();
     uint64_t gpu_ns = 0;
-    if (agx_cdm_submit(stream, true, emit_stats ? &gpu_ns : nullptr) != 0) {
-        AGX_LOG_ERROR("agx_inkling2_try_execute: CDM submit failed");
-        return false;
+    if (!mk_profile) {
+        if (agx_cdm_submit(stream, true, emit_stats ? &gpu_ns : nullptr) != 0) {
+            AGX_LOG_ERROR("agx_inkling2_try_execute: CDM submit failed");
+            return false;
+        }
+    }
+
+    if (mk_profile) {
+        const uint64_t fa_ns   = prof_fa_swa_ns + prof_fa_full_ns;
+        const uint64_t hm3_ns  = prof_hm3.s0_ns + prof_hm3.ctrl_ns + prof_hm3.router_ns;
+        const uint64_t moe_ns  = prof_moe.grp_ns + prof_moe.s5_ns + prof_moe.s6_ns + prof_moe.reduce_ns + prof_moe_other_ns;
+        const uint64_t hm4_ns  = prof_hm4.s0_ns + prof_hm4.ctrl_ns;
+        const uint64_t sum_ns  = prof_step0_ns + prof_attn_in_ns + prof_qkv_ns + prof_rel_ns +
+                                 fa_ns + prof_wo_ns + hm3_ns + moe_ns + hm4_ns + prof_lm_ns + prof_greedy_ns;
+        const double   avg_u   = (double) prof_uniq_sum / 48.0;
+        const uint32_t min_u   = (prof_uniq_min == 0xFFFFFFFFu) ? 0u : prof_uniq_min;
+        std::fprintf(stderr,
+                     "[ggml-agx MK_PROFILE] M=%u n_out=%u kv=%s n_kv=%u/%u moe=%s | "
+                     "step0=%.3f attn_in=%.3f qkv=%.3f rel=%.3f fa=%.3f(swa=%.3f,full=%.3f) wo=%.3f "
+                     "hm3=%.3f(s0=%.3f,ctrl=%.3f,rtr=%.3f) "
+                     "moe=%.3f(grp=%.3f,s5=%.3f,s6=%.3f,red=%.3f) "
+                     "hm4=%.3f(s0=%.3f,ctrl=%.3f) lm=%.3f greedy=%.3f | "
+                     "sum=%.3fms | uniq_exp=%.2f(min=%u,max=%u)\n",
+                     M, G.n_out, G.passes[0].kv_is_q8 ? "Q8_0" : "F16",
+                     G.passes[0].n_kv, G.passes[5].n_kv, prof_moe.mode,
+                     (double) prof_step0_ns     * 1e-6,
+                     (double) prof_attn_in_ns   * 1e-6,
+                     (double) prof_qkv_ns       * 1e-6,
+                     (double) prof_rel_ns       * 1e-6,
+                     (double) fa_ns             * 1e-6,
+                     (double) prof_fa_swa_ns    * 1e-6,
+                     (double) prof_fa_full_ns   * 1e-6,
+                     (double) prof_wo_ns        * 1e-6,
+                     (double) hm3_ns            * 1e-6,
+                     (double) prof_hm3.s0_ns    * 1e-6,
+                     (double) prof_hm3.ctrl_ns  * 1e-6,
+                     (double) prof_hm3.router_ns * 1e-6,
+                     (double) moe_ns            * 1e-6,
+                     (double) prof_moe.grp_ns   * 1e-6,
+                     (double) prof_moe.s5_ns    * 1e-6,
+                     (double) prof_moe.s6_ns    * 1e-6,
+                     (double) prof_moe.reduce_ns * 1e-6,
+                     (double) hm4_ns            * 1e-6,
+                     (double) prof_hm4.s0_ns    * 1e-6,
+                     (double) prof_hm4.ctrl_ns  * 1e-6,
+                     (double) prof_lm_ns        * 1e-6,
+                     (double) prof_greedy_ns    * 1e-6,
+                     (double) sum_ns            * 1e-6,
+                     avg_u, min_u, prof_uniq_max);
     }
 
     if (emit_stats) {

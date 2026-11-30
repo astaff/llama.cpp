@@ -1831,10 +1831,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    static const bool host_prof = []() {
+        const char * e = std::getenv("GGML_AGX_HOST_PROFILE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const int64_t t_ub0 = host_prof ? ggml_time_us() : 0;
+    int64_t t_build_us = 0, t_alloc_us = 0, t_inp_us = 0, t_comp_us = 0;
+    bool was_reused = false;
+
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        was_reused = true;
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -1842,11 +1851,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        const int64_t t_b0 = host_prof ? ggml_time_us() : 0;
 
         gf = model.build_graph(gparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        const int64_t t_b1 = host_prof ? ggml_time_us() : 0;
+        t_build_us = t_b1 - t_b0;
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -1859,21 +1869,35 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        t_alloc_us = host_prof ? (ggml_time_us() - t_b1) : 0;
 
         gf_res_prev_active = res;
     }
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
+        const int64_t t_i0 = host_prof ? ggml_time_us() : 0;
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        t_inp_us = host_prof ? (ggml_time_us() - t_i0) : 0;
     }
 
+    const int64_t t_c0 = host_prof ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    t_comp_us = host_prof ? (ggml_time_us() - t_c0) : 0;
+    if (host_prof) {
+        const int64_t t_tot = ggml_time_us() - t_ub0;
+        std::fprintf(stderr,
+                     "[HOST_PROF ubatch] ctx=%p n_tok=%u n_out=%d n_lay=%u reused=%d | "
+                     "build=%.3f alloc=%.3f set_inp=%.3f comp=%.3f tot=%.3fms\n",
+                     (const void *) this, ubatch.n_tokens, (int) n_outputs,
+                     model.hparams.n_layer(), was_reused ? 1 : 0,
+                     (double) t_build_us * 1e-3, (double) t_alloc_us * 1e-3,
+                     (double) t_inp_us * 1e-3, (double) t_comp_us * 1e-3,
+                     (double) t_tot * 1e-3);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

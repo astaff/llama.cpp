@@ -107,6 +107,23 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
     return k->compiled;
 }
 
+struct agx_w17_hm4_prof {
+    uint64_t s0_ns   = 0;
+    uint64_t ctrl_ns = 0;
+};
+
+static inline bool agx_w17_hm4_prof_flush(agx_cdm_stream * stream, uint64_t * accum_ns) {
+    uint64_t ns = 0;
+    if (agx_cdm_submit(stream, true, &ns) != 0) {
+        return false;
+    }
+    agx_cdm_stream_reset(stream);
+    if (accum_ns) {
+        *accum_ns += ns;
+    }
+    return true;
+}
+
 static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
                                         const agx_w17_hm4_kernels * k,
                                         uint64_t                    descs_gpu_va,
@@ -114,7 +131,8 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
                                         uint32_t                    M,
                                         bool                        next_has_loop,
                                         uint64_t                    sync_va      = 0ull,
-                                        bool                        s6_post_conv = false) {
+                                        bool                        s6_post_conv = false,
+                                        agx_w17_hm4_prof *          prof         = nullptr) {
     if (!stream || !k || !k->compiled || descs_gpu_va == 0ull || M == 0u || M > 8u) {
         return false;
     }
@@ -163,6 +181,9 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
                 return false;
             }
         }
+        if (prof && !agx_w17_hm4_prof_flush(stream, &prof->s0_ns)) {
+            return false;
+        }
         return true;
     }
 
@@ -182,6 +203,9 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
                               &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
+    }
+    if (prof && !agx_w17_hm4_prof_flush(stream, &prof->s0_ns)) {
+        return false;
     }
 
     static const uint32_t w43_mask = []() -> uint32_t {
@@ -232,6 +256,9 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
                               &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
+    }
+    if (prof && !agx_w17_hm4_prof_flush(stream, &prof->ctrl_ns)) {
+        return false;
     }
     return true;
 }

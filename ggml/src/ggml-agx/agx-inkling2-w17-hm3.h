@@ -105,6 +105,24 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     return k->ok;
 }
 
+struct agx_w17_hm3_prof {
+    uint64_t s0_ns     = 0;
+    uint64_t ctrl_ns   = 0;
+    uint64_t router_ns = 0;
+};
+
+static inline bool agx_w17_hm3_prof_flush(agx_cdm_stream * stream, uint64_t * accum_ns) {
+    uint64_t ns = 0;
+    if (agx_cdm_submit(stream, true, &ns) != 0) {
+        return false;
+    }
+    agx_cdm_stream_reset(stream);
+    if (accum_ns) {
+        *accum_ns += ns;
+    }
+    return true;
+}
+
 static inline bool agx_w17_hm3_dispatch(
         agx_cdm_stream *            stream,
         const agx_w17_hm3_kernels * kernels,
@@ -113,7 +131,8 @@ static inline bool agx_w17_hm3_dispatch(
         uint32_t                    M,
         bool                        has_loop,
         agx_barrier_mode            post_barrier = AGX_BARRIER_STRONG_USC,
-        uint64_t                    sync_va      = 0ull) {
+        uint64_t                    sync_va      = 0ull,
+        agx_w17_hm3_prof *          prof         = nullptr) {
     if (!stream || !kernels || !kernels->ok || M == 0u || M > 8u) {
         return false;
     }
@@ -154,6 +173,9 @@ static inline bool agx_w17_hm3_dispatch(
                               s0_wg, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
+    }
+    if (prof && !agx_w17_hm3_prof_flush(stream, &prof->s0_ns)) {
+        return false;
     }
 
     static const uint32_t w43_mask = []() -> uint32_t {
@@ -203,6 +225,9 @@ static inline bool agx_w17_hm3_dispatch(
                 return false;
             }
         }
+        if (prof && !agx_w17_hm3_prof_flush(stream, &prof->ctrl_ns)) {
+            return false;
+        }
     }
 
     // Stage 3a: Router GEMM (Wave 46 Bit 0: 64-WG x 256T single-wave + -1 barrier Top-8!)
@@ -232,6 +257,9 @@ static inline bool agx_w17_hm3_dispatch(
                               s4_wg, 1u, 1u, &ppc, sizeof(ppc), post_barrier)) {
             return false;
         }
+    }
+    if (prof && !agx_w17_hm3_prof_flush(stream, &prof->router_ns)) {
+        return false;
     }
 
     return true;

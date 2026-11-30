@@ -1750,16 +1750,30 @@ struct dspark_width_planner {
         }
 
         // 2. Update steady-state round latency model:
-        //    Skip switch rounds in v3 (llama_decode graph-rebuild/alloc adds ~4-5 ms on M change)
-        //    so round_ms[k] tracks true steady-state latency!
-        const bool skip_lat_sample = planner_v3_enabled() ? is_switch : (m8_cache ? is_cold_k : is_switch);
+        //    Skip switch rounds AND cold-k warmup rounds (round 0 pays ~16ms cold CDM encode;
+        //    M switches pay ~4-5ms host graph rebuild) so round_ms[k] tracks true steady-state!
+        static const uint32_t w49_host_mask = []() -> uint32_t {
+            const char * e = std::getenv("GGML_AGX_W49_HOST");
+            if (!e || !*e) return 0x0Du;
+            return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+        }();
+        const bool w49_lat_fix = (w49_host_mask & 0x04u) != 0u;
+        const bool skip_lat_sample = w49_lat_fix
+            ? (is_switch || is_cold_k)
+            : (planner_v3_enabled() ? is_switch : (m8_cache ? is_cold_k : is_switch));
+        const float * priors = planner_v3_enabled() ? k_v3_round_ms : k_default_round_ms;
+        auto prior_floor = [&](int32_t j) -> float {
+            if (!w49_lat_fix) return 1.0f;
+            const float p = (j < 8) ? priors[j] : (priors[7] + 2.0f * (float) (j - 7));
+            return std::max(1.0f, 0.65f * p);
+        };
         if (single_seq && !skip_lat_sample && t_start > 0 && t_now_us > t_start) {
             const float obs_ms = (float) (t_now_us - t_start) * 1e-3f;
             const float cur_ms = round_ms[k];
             if (obs_ms >= 1.0f && obs_ms <= 500.0f && (obs_count[k] == 0 || obs_ms <= 3.0f * cur_ms)) {
-                const float alpha = (obs_count[k] == 0) ? 0.85f : ((obs_count[k] < 3) ? 0.40f : 0.15f);
+                const float alpha = (obs_count[k] == 0) ? (w49_lat_fix ? 0.55f : 0.85f) : ((obs_count[k] < 3) ? 0.35f : 0.15f);
                 const float delta = obs_ms - cur_ms;
-                round_ms[k] += alpha * delta;
+                round_ms[k] = std::max(prior_floor(k), round_ms[k] + alpha * delta);
                 obs_count[k]++;
 
                 // Distance-weighted coupled shift for unvisited widths
@@ -1768,14 +1782,14 @@ struct dspark_width_planner {
                         continue;
                     }
                     const float dist    = (float) std::abs(j - k);
-                    const float c_alpha = (obs_count[j] == 0) ? (std::min(alpha, 0.40f) / (1.0f + 0.50f * dist)) : 0.02f;
-                    round_ms[j] = std::max(1.0f, round_ms[j] + c_alpha * delta);
+                    const float c_alpha = (obs_count[j] == 0) ? (std::min(alpha, 0.35f) / (1.0f + 0.50f * dist)) : 0.02f;
+                    round_ms[j] = std::max(prior_floor(j), round_ms[j] + c_alpha * delta);
                 }
 
                 // Enforce strict monotonicity round_ms[j] <= round_ms[j+1] - 0.05f around k
                 for (int32_t j = k - 1; j >= 0; --j) {
                     if (round_ms[j] > round_ms[j + 1] - 0.05f) {
-                        round_ms[j] = std::max(1.0f, round_ms[j + 1] - 0.05f);
+                        round_ms[j] = std::max(prior_floor(j), round_ms[j + 1] - 0.05f);
                     }
                 }
                 for (int32_t j = k + 1; j <= K_MAX; ++j) {
@@ -1811,7 +1825,11 @@ struct dspark_width_planner {
             const bool std_prose_byp   = (n_rounds >= 8u && p_hat < 0.44f);
             if (!probe_recovered && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * 1.04) {
                 bypass_rem         = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : bypass_len;
-                bypass_len         = std::min<int32_t>(bypass_rem + 4, fast_prose_byp ? 24 : 18);
+                if ((w49_host_mask & 0x08u) != 0u) {
+                    bypass_len     = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 64 : 32);
+                } else {
+                    bypass_len     = std::min<int32_t>(bypass_rem + 4, fast_prose_byp ? 24 : 18);
+                }
                 probe_after_bypass = true;
                 active_k           = k_mid;
                 steady_rounds      = 0;
@@ -2102,6 +2120,9 @@ public:
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (params.n_max <= 0) {
+            return;
+        }
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();

@@ -2049,9 +2049,22 @@ private:
                 return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
             }();
 
+            // Wave 49 (GGML_AGX_W49_HOST bit 0, default ON): lift `!spec` so k_w15_greedy_argmax
+            // runs for ALL M=1..8 verification rows and k=0 bypass rounds when pure greedy (temp<=0),
+            // eliminating M x 804 KB logits readback + M x 201k CPU argmax.
+            static const uint32_t w49_host_mask = []() -> uint32_t {
+                const char * e = std::getenv("GGML_AGX_W49_HOST");
+                if (!e || !*e) return 0x0Du;
+                return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+            }();
+            const bool allow_spec_greedy = !spec ||
+                (((w49_host_mask & 0x01u) != 0u) &&
+                 common_speculative_get_synth_probs(spec.get()).empty() &&
+                 task.params.sampling.temp <= 0.0f);
+
             bool auto_backend_greedy = false;
             if (((w47_m1_srv_mask & 0x01u) != 0u) &&
-                !spec &&
+                allow_spec_greedy &&
                 task.type != SERVER_TASK_TYPE_TTS &&
                 !need_pre_sample_logits) {
                 const auto & sp = task.params.sampling;
@@ -4968,7 +4981,12 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -4994,11 +5012,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {

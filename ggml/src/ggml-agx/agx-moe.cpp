@@ -145,9 +145,30 @@ static_assert(sizeof(agx_push_moe_reduce_sconv) == 120, "agx_push_moe_reduce_sco
 
 static constexpr uint32_t AGX_MOE_WEIGHT_MODES = 9u;
 
+struct agx_moe_mk_prof_ns {
+    uint64_t     grp_ns    = 0;
+    uint64_t     s5_ns     = 0;
+    uint64_t     s6_ns     = 0;
+    uint64_t     reduce_ns = 0;
+    const char * mode      = "other";
+};
+
+static inline bool agx_moe_prof_flush(agx_cdm_stream * stream, uint64_t * accum_ns) {
+    uint64_t ns = 0;
+    if (agx_cdm_submit(stream, true, &ns) != 0) {
+        return false;
+    }
+    agx_cdm_stream_reset(stream);
+    if (accum_ns) {
+        *accum_ns += ns;
+    }
+    return true;
+}
+
 struct agx_moe_runner {
     agx_drm_device * dev      = nullptr;
     agx_compiler *   compiler = nullptr;
+    agx_moe_mk_prof_ns * mk_prof = nullptr;
 
     // SLC-pinned bucket & sort workspace (grows lazily for prefill M up to 8192)
     agx_bo * meta_bo            = nullptr;
@@ -1516,6 +1537,13 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
         *out_ok = false;
         return true;
     }
+    if (r->mk_prof) {
+        r->mk_prof->mode = "grp";
+        if (!agx_moe_prof_flush(stream, &r->mk_prof->grp_ns)) {
+            *out_ok = false;
+            return true;
+        }
+    }
 
     uint32_t act_flags = AGX_MOE_FLAG_INTER_F16;
     if (args.act_op == AGX_MOE_ACT_SILU) act_flags |= AGX_MOE_FLAG_ACT_SILU;
@@ -1548,6 +1576,10 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
         *out_ok = false;
         return true;
     }
+    if (r->mk_prof && !agx_moe_prof_flush(stream, &r->mk_prof->s5_ns)) {
+        *out_ok = false;
+        return true;
+    }
 
     // 3. Indirect Stage 6 (`n_uniq` WGs): single-read Down -> SLC F32 down_bo[slot, N]
     agx_push_moe_exec p_dn = {};
@@ -1571,6 +1603,10 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
         *out_ok = false;
         return true;
     }
+    if (r->mk_prof && !agx_moe_prof_flush(stream, &r->mk_prof->s6_ns)) {
+        *out_ok = false;
+        return true;
+    }
 
     // 4. 32T Exact 0-ULP sequential FP32 weighted-sum reduce [+ res_va] -> moe_out
     agx_push_moe_bucket pr = {};
@@ -1588,6 +1624,10 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
     const uint32_t red_gx = ((args.n_embd >> 2u) + 31u) / 32u;
     const bool ok = agx_cdm_dispatch(stream, k_red, red_gx, args.n_tokens, 1u,
                                      &pr, sizeof(pr), post_barrier);
+    if (ok && r->mk_prof && !agx_moe_prof_flush(stream, &r->mk_prof->reduce_ns)) {
+        *out_ok = false;
+        return true;
+    }
     if (ok) {
         moe_exit_record(r, stream);
     }
@@ -1724,6 +1764,10 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
         *out_ok = false;
         return true;
     }
+    if (r->mk_prof && !agx_moe_prof_flush(stream, &r->mk_prof->s5_ns)) {
+        *out_ok = false;
+        return true;
+    }
 
     // Stage 3 (PASS_STAGE=6): Wave 46 Direct Zero-Indirect 4-Way Warp-Ballot Deduped Down (M=2..8 NVFP4)
     //   - Cuts W_down DRAM reads by ~40% at M=4 and ~55% at M=8 vs w15b_s6_m24, zero meta_bo / zero indirect!
@@ -1759,6 +1803,13 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
                 *out_ok = false;
                 return true;
             }
+            if (r->mk_prof) {
+                r->mk_prof->mode = "s56d";
+                if (!agx_moe_prof_flush(stream, &r->mk_prof->s6_ns)) {
+                    *out_ok = false;
+                    return true;
+                }
+            }
             agx_push_moe_bucket pr = {};
             pr.topk_ids_va       = args.topk_ids_va;
             pr.topk_w_va         = args.topk_w_va;
@@ -1774,6 +1825,10 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
             const uint32_t red_gx = ((args.n_embd >> 2u) + 31u) / 32u;
             const bool ok = agx_cdm_dispatch(stream, k_red, red_gx, args.n_tokens, 1u,
                                              &pr, sizeof(pr), post_barrier);
+            if (ok && r->mk_prof && !agx_moe_prof_flush(stream, &r->mk_prof->reduce_ns)) {
+                *out_ok = false;
+                return true;
+            }
             if (ok) {
                 moe_exit_record(r, stream);
             }
@@ -1810,6 +1865,13 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
     const uint32_t dn_gz     = swap_xz ? dn_grid_x     : args.n_tokens;
     const bool ok = agx_cdm_dispatch(stream, k_dn, dn_gx, 1u, dn_gz,
                                      &p_dn, sizeof(p_dn), post_barrier);
+    if (ok && r->mk_prof) {
+        r->mk_prof->mode = "s56";
+        if (!agx_moe_prof_flush(stream, &r->mk_prof->s6_ns)) {
+            *out_ok = false;
+            return true;
+        }
+    }
     if (ok && inter_va != args.moe_inter_va) {
         moe_exit_record(r, stream);
     }
@@ -2391,6 +2453,12 @@ bool agx_moe_dispatch_down_reduce_bf16_sconv(agx_moe_runner * r,
 // ============================================================================
 // Fused 2-Stage MoE (`gate_up + SiTU -> SLC moe_inter -> down + wsum [+ res_va]`)
 // ============================================================================
+
+void agx_moe_set_mk_profile(agx_moe_runner * r, agx_moe_mk_prof_ns * prof) {
+    if (r) {
+        r->mk_prof = prof;
+    }
+}
 
 bool agx_moe_dispatch_fused_situ_down(agx_moe_runner *           r,
                                       agx_cdm_stream *           stream,
