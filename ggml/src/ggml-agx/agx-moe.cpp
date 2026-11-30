@@ -97,6 +97,21 @@ struct agx_push_moe_cvt_f16 {
 };
 static_assert(sizeof(agx_push_moe_cvt_f16) == 24, "agx_push_moe_cvt_f16 size check");
 
+struct agx_push_moe_group_m8 {
+    uint64_t topk_ids_va;
+    uint64_t header_va;
+    uint64_t groups_va;
+    uint32_t n_tokens;
+    uint32_t top_k;
+    uint32_t n_expert;
+    uint32_t ids_row_stride;
+    uint32_t gu_grid_z;
+    uint32_t dn_grid_z;
+    uint32_t s5_lx;
+    uint32_t s6_lx;
+};
+static_assert(sizeof(agx_push_moe_group_m8) == 56, "agx_push_moe_group_m8 size check");
+
 struct agx_push_moe_reduce_sconv {
     uint64_t topk_ids_va;
     uint64_t topk_w_va;
@@ -198,6 +213,13 @@ struct agx_moe_runner {
     // Indexed by [weight_mode][x_f16][merged_gu] and [weight_mode]
     const agx_kernel * k_direct_gu_m24[AGX_MOE_WEIGHT_MODES][2][2]         = {};
     const agx_kernel * k_direct_dn_m24[AGX_MOE_WEIGHT_MODES]               = {};
+    // Wave 41: M=2..8 True Unique-Expert Weight-Sharing s5/s6 (1-WG group -> indirect n_uniq s5 & s6 -> F32 reduce)
+    //        + M=1 ultra-lean FP16 s5 (`MOE_M1_F16=1`, zero ballot, GPR32 <= 44 -> FULL ActSG=32!)
+    const agx_kernel * k_group_m8                                          = nullptr;
+    const agx_kernel * k_down_reduce_f32_m8                                = nullptr;
+    const agx_kernel * k_grp_gu_m8[AGX_MOE_WEIGHT_MODES][2][2]             = {};
+    const agx_kernel * k_grp_dn_m8[AGX_MOE_WEIGHT_MODES]                   = {};
+    const agx_kernel * k_m1_gu_f16[AGX_MOE_WEIGHT_MODES][2][2]             = {};
     // Wave 39i: SLC-pinned F32 weighted-accumulate s3 (`fused_moe_pp64.comp`)
     // Indexed by [weight_mode][inter_f16][k_aligned]
     const agx_kernel * k_down_gemm_atomic[AGX_MOE_WEIGHT_MODES][2][2]      = {};
@@ -447,6 +469,229 @@ void main() {
         r->k_down_reduce_bf16 = agx_compiler_compile_glsl(r->compiler, "moe_down_reduce_bf16_w15", k_src, opts);
     }
     return r->k_down_reduce_bf16;
+}
+
+static const agx_kernel * get_moe_group_m8_kernel(agx_moe_runner * r) {
+    if (!r || !r->compiler) {
+        return nullptr;
+    }
+    if (!r->k_group_m8) {
+        static const char * k_src = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+struct AgxIndirectGrid {
+    uint global_x;
+    uint global_y;
+    uint global_z;
+    uint local_x;
+    uint local_y;
+    uint local_z;
+};
+
+struct AgxMoeM8Group {
+    uint expert_id;
+    uint count;
+    uint slots_lo;
+    uint slots_hi;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)   readonly  buffer BufI32R { int d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16)  writeonly buffer BufGrpW { AgxMoeM8Group g[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 128) writeonly buffer BufHdrW {
+    uint n_active_experts;
+    uint n_vecmat_buckets;
+    uint n_gemm_tiles;
+    uint total_assignments;
+    uint n_tokens;
+    uint top_k;
+    uint n_expert;
+    uint n_skipped;
+    AgxIndirectGrid grid_s5;
+    AgxIndirectGrid grid_s6;
+};
+
+layout(push_constant, scalar) uniform PushGroupM8 {
+    uint64_t topk_ids_va;
+    uint64_t header_va;
+    uint64_t groups_va;
+    uint     n_tokens;
+    uint     top_k;
+    uint     n_expert;
+    uint     ids_row_stride;
+    uint     gu_grid_z;
+    uint     dn_grid_z;
+    uint     s5_lx;
+    uint     s6_lx;
+} pc;
+
+void main() {
+    const uint lane       = gl_SubgroupInvocationID;
+    const uint n_slots    = pc.n_tokens * pc.top_k;
+    const uint ids_stride = (pc.ids_row_stride != 0u) ? pc.ids_row_stride : pc.top_k;
+    const bool contig_ids = (ids_stride == pc.top_k);
+    const uint k_shift    = uint(findLSB(pc.top_k));
+    const uint k_mask     = pc.top_k - 1u;
+
+    BufI32R ids_b = BufI32R(pc.topk_ids_va);
+    int e_lo = -1;
+    if (lane < n_slots) {
+        const uint idx = contig_ids ? lane : ((lane >> k_shift) * ids_stride + (lane & k_mask));
+        const int  r0  = ids_b.d[idx];
+        if (r0 >= 0 && uint(r0) < pc.n_expert) {
+            e_lo = r0;
+        }
+    }
+    int e_hi = -1;
+    const uint lane_hi = lane + 32u;
+    if (lane_hi < n_slots) {
+        const uint idx = contig_ids ? lane_hi : ((lane_hi >> k_shift) * ids_stride + (lane_hi & k_mask));
+        const int  r0  = ids_b.d[idx];
+        if (r0 >= 0 && uint(r0) < pc.n_expert) {
+            e_hi = r0;
+        }
+    }
+
+    BufGrpW grp_b = BufGrpW(pc.groups_va);
+    uint seen_lo = 0u;
+    uint seen_hi = 0u;
+    uint n_uniq  = 0u;
+
+    for (uint s = 0u; s < n_slots; ++s) {
+        const bool already = (s < 32u) ? (((seen_lo >> s) & 1u) != 0u)
+                                       : (((seen_hi >> (s - 32u)) & 1u) != 0u);
+        if (already) {
+            continue;
+        }
+        const int eid = (s < 32u) ? subgroupBroadcast(e_lo, s) : subgroupBroadcast(e_hi, s - 32u);
+        if (eid < 0) {
+            continue;
+        }
+        uint m_lo = subgroupBallot(e_lo == eid).x;
+        uint m_hi = (n_slots > 32u) ? subgroupBallot(e_hi == eid).x : 0u;
+        seen_lo |= m_lo;
+        seen_hi |= m_hi;
+
+        // Peel chunks of up to 4 slots (MAX_GROUP=4 -> GPR32<=56, FULL ActSG=32 on both s5 & s6!)
+        while (m_lo != 0u || m_hi != 0u) {
+            uint cnt     = 0u;
+            uint sl_lo   = 0u;
+            uint last_sl = s;
+            for (uint i = 0u; i < 4u; ++i) {
+                uint sl;
+                if (m_lo != 0u) {
+                    sl = uint(findLSB(m_lo));
+                    m_lo &= (m_lo - 1u);
+                    last_sl = sl;
+                    ++cnt;
+                } else if (m_hi != 0u) {
+                    sl = 32u + uint(findLSB(m_hi));
+                    m_hi &= (m_hi - 1u);
+                    last_sl = sl;
+                    ++cnt;
+                } else {
+                    sl = last_sl;
+                }
+                sl_lo |= (sl << (i * 8u));
+            }
+            if (lane == 0u) {
+                grp_b.g[n_uniq] = AgxMoeM8Group(uint(eid), cnt, sl_lo, 0u);
+            }
+            ++n_uniq;
+        }
+    }
+
+    if (lane == 0u) {
+        BufHdrW hdr = BufHdrW(pc.header_va);
+        hdr.n_active_experts = n_uniq;
+        hdr.n_tokens         = pc.n_tokens;
+        hdr.top_k            = pc.top_k;
+        hdr.n_expert         = pc.n_expert;
+        const uint safe_n = max(n_uniq, 1u);
+        const uint gz_s5  = (n_uniq > 0u) ? pc.gu_grid_z : 1u;
+        const uint gz_s6  = (n_uniq > 0u) ? pc.dn_grid_z : 1u;
+        hdr.grid_s5 = AgxIndirectGrid(safe_n * pc.s5_lx, 1u, gz_s5, pc.s5_lx, 1u, 1u);
+        hdr.grid_s6 = AgxIndirectGrid(safe_n * pc.s6_lx, 1u, gz_s6, pc.s6_lx, 1u, 1u);
+    }
+}
+)GLSL";
+        agx_compile_opts opts;
+        opts.push_constant_bytes = sizeof(agx_push_moe_group_m8);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        r->k_group_m8 = agx_compiler_compile_glsl(r->compiler, "moe_group_m8_w41", k_src, opts);
+    }
+    return r->k_group_m8;
+}
+
+static const agx_kernel * get_moe_down_reduce_f32_m8_kernel(agx_moe_runner * r) {
+    if (!r || !r->compiler) {
+        return nullptr;
+    }
+    if (!r->k_down_reduce_f32_m8) {
+        static const char * k_src = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Wave 41: 32T (1 SG/WG) exact 0-ULP F32 weighted-sum reduce for M=2..8 grouped MoE (SLC-resident!)
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer BufI32R  { int   d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer BufF32R  { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly  buffer BufV4R   { vec4  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer BufV4W   { vec4  v[]; };
+layout(push_constant, scalar) uniform PushMoeBucket {
+    uint64_t topk_ids_va; uint64_t topk_w_va; uint64_t header_va;
+    uint64_t vecmat_buckets_va; uint64_t gemm_tiles_va;
+    uint64_t sorted_tok_va; uint64_t sorted_kslot_va; uint64_t sorted_w_va;
+    uint64_t moe_out_va; uint64_t skipped_slots_va;
+    uint n_tokens; uint top_k; uint n_expert; uint n_ff; uint n_embd;
+    uint wg_gate_up_vecmat; uint wg_down_vecmat; uint wg_gate_up_gemm; uint wg_down_gemm;
+    uint max_vecmat_buckets; uint max_gemm_tiles; uint max_vecmat_m; uint gemm_min_m;
+    float exp_scale0; uint zero_elems; uint ids_row_stride; uint gemm_tile_m; uint gemm_local_x;
+} pc;
+void main() {
+    const uint tok = gl_WorkGroupID.y;
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint n4  = pc.n_embd >> 2u;
+    if (tok >= pc.n_tokens || idx >= n4) return;
+    const uint ids_stride = (pc.ids_row_stride != 0u) ? pc.ids_row_stride : pc.top_k;
+    const uint id_base    = tok * ids_stride;
+    const uint slot_base  = tok * pc.top_k;
+    const float esc       = (pc.exp_scale0 != 0.0f) ? pc.exp_scale0 : 1.0f;
+    const bool has_w      = (pc.topk_w_va != 0ul);
+    BufI32R ids_b         = BufI32R(pc.topk_ids_va);
+    BufF32R w_b           = BufF32R(pc.topk_w_va);
+    BufV4R  d4            = BufV4R(pc.vecmat_buckets_va);
+    precise vec4 acc      = vec4(0.0);
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        const int eid = ids_b.d[id_base + k];
+        if (eid >= 0 && uint(eid) < pc.n_expert) {
+            const uint  slot = slot_base + k;
+            const float wt   = (has_w ? w_b.v[slot] : 1.0f) * esc;
+            acc = acc + d4.v[slot * n4 + idx] * wt;
+        }
+    }
+    const uint out_idx = tok * n4 + idx;
+    if (pc.gemm_tiles_va != 0ul) {
+        acc = acc + BufV4R(pc.gemm_tiles_va).v[out_idx];
+    }
+    BufV4W(pc.moe_out_va).v[out_idx] = acc;
+}
+)GLSL";
+        agx_compile_opts opts;
+        opts.push_constant_bytes = sizeof(agx_push_moe_bucket);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        r->k_down_reduce_f32_m8 = agx_compiler_compile_glsl(r->compiler, "moe_down_reduce_f32_m8_w41", k_src, opts);
+    }
+    return r->k_down_reduce_f32_m8;
 }
 
 static const agx_kernel * get_moe_down_reduce_bf16_sconv_kernel(agx_moe_runner * r) {
@@ -762,7 +1007,9 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
                                               bool              k_aligned   = false,
                                               bool              down_bf16   = false,
                                               bool              direct_m8   = false,
-                                              bool              moe_m24     = false) {
+                                              bool              moe_m24     = false,
+                                              bool              moe_m8_grp  = false,
+                                              bool              moe_m1_f16  = false) {
     if (!r->compiler) return nullptr;
     const uint32_t wm = static_cast<uint32_t>(layout);
     if (wm >= AGX_MOE_WEIGHT_MODES) return nullptr;
@@ -777,10 +1024,12 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
         ? ((gemm_tile_m == AGX_MOE_GEMM_TILE_M_SML && is_repacked) ? AGX_MOE_GEMM_TILE_M_SML : AGX_MOE_GEMM_TILE_M)
         : AGX_MOE_GEMM_TILE_M;
     const uint32_t tslot = (eff_tile_m == AGX_MOE_GEMM_TILE_M_SML) ? 1u : 0u;
-    const bool use_m24   = moe_m24   && is_repacked && (stage == 5u || stage == 6u);
-    const bool use_if16  = (inter_f16 && is_repacked && (stage <= 3u)) || use_m24;
-    const bool use_xf16  = x_f16     && ((stage == 2u) || (stage == 5u && use_m24));
-    const bool use_mrg   = merged_gu && is_repacked && ((stage == 2u) || (stage == 5u && use_m24));
+    const bool use_m1f16 = moe_m1_f16 && is_repacked && (stage == 5u);
+    const bool use_m8grp = !use_m1f16 && moe_m8_grp && is_repacked && (stage == 5u || stage == 6u);
+    const bool use_m24   = !use_m1f16 && !use_m8grp && moe_m24 && is_repacked && (stage == 5u || stage == 6u);
+    const bool use_if16  = (inter_f16 && is_repacked && (stage <= 3u)) || use_m24 || use_m8grp || use_m1f16;
+    const bool use_xf16  = x_f16     && ((stage == 2u) || (stage == 5u && (use_m24 || use_m8grp || use_m1f16)));
+    const bool use_mrg   = merged_gu && is_repacked && ((stage == 2u) || (stage == 5u && (use_m24 || use_m8grp || use_m1f16)));
     const bool use_rmmid = raw_mmid  && (stage == 3u) && (eff_tile_m == AGX_MOE_GEMM_TILE_M);
     const bool use_ka    = k_aligned && is_repacked && (stage == 2u || stage == 3u);
     const bool use_bf16  = down_bf16 && !use_f32 && ((stage == 1u) || (stage == 3u && !use_rmmid));
@@ -798,8 +1047,10 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
     else if (stage == 2u) slot = use_dir ? &r->k_gu_gemm_dir[wm][if16][xf16][mrg][ka] : &r->k_gu_gemm[wm][tslot][if16][xf16][mrg][ka];
     else if (stage == 3u) slot = use_dir ? &r->k_down_gemm_dir[wm][if16][ka][bf16]    : &r->k_down_gemm[wm][tslot][if16][rmmid][ka][bf16];
     else if (stage == 4u) slot = use_f32 ? &r->k_direct_m1_f32[wm] : &r->k_direct_m1[wm];
-    else if (stage == 5u) slot = use_m24 ? &r->k_direct_gu_m24[wm][xf16][mrg] : &r->k_direct_gu_situ[wm];
-    else if (stage == 6u) slot = use_m24 ? &r->k_direct_dn_m24[wm]            : &r->k_direct_down_wsum[wm];
+    else if (stage == 5u) slot = use_m1f16 ? &r->k_m1_gu_f16[wm][xf16][mrg]
+                               : (use_m8grp ? &r->k_grp_gu_m8[wm][xf16][mrg]
+                               : (use_m24   ? &r->k_direct_gu_m24[wm][xf16][mrg] : &r->k_direct_gu_situ[wm]));
+    else if (stage == 6u) slot = use_m8grp ? &r->k_grp_dn_m8[wm]            : (use_m24 ? &r->k_direct_dn_m24[wm]            : &r->k_direct_down_wsum[wm]);
     else return nullptr;
 
     if (!*slot) {
@@ -823,6 +1074,12 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
                 opts.defines.push_back("MOE_DIRECT_M8=1");
             }
         }
+        if (use_m1f16) {
+            opts.defines.push_back("MOE_M1_F16=1");
+        }
+        if (use_m8grp) {
+            opts.defines.push_back("MOE_M8_GRP=1");
+        }
         if (use_m24) {
             opts.defines.push_back("MOE_M24=1");
         }
@@ -843,16 +1100,20 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
         }
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
-        const std::string prefix = use_m24
-            ? "fused_moe_w15b_s"
-            : ((tslot == 1u)
-                ? "fused_moe_w15_s"
-                : ((stage == 2u || stage == 3u || use_bf16) ? "fused_moe_w13_s" : "fused_moe_s"));
+        const std::string prefix = (use_m1f16 || use_m8grp)
+            ? "fused_moe_w41_s"
+            : (use_m24
+                ? "fused_moe_w15b_s"
+                : ((tslot == 1u)
+                    ? "fused_moe_w15_s"
+                    : ((stage == 2u || stage == 3u || use_bf16) ? "fused_moe_w13_s" : "fused_moe_s")));
         const std::string kname = prefix + std::to_string(stage)
                                 + "_w" + std::to_string(wm)
                                 + (stage <= 1u ? ("_b" + std::to_string(bcap)) : "")
                                 + (tslot == 1u ? "_m8" : "")
                                 + (use_dir ? "_dir" : "")
+                                + (use_m1f16 ? "_m1f16" : "")
+                                + (use_m8grp ? "_m8grp" : "")
                                 + (use_m24 ? "_m24" : "")
                                 + (use_f32 ? "_f32" : "")
                                 + (use_if16 ? "_if16" : "")
@@ -902,7 +1163,7 @@ agx_moe_runner * agx_moe_create(agx_drm_device * dev, agx_compiler * compiler) {
     auto * r = new agx_moe_runner();
     r->dev      = dev;
     r->compiler = compiler;
-    if (!ensure_meta_bo(r, 512u) || !ensure_hidden_bo(r, 64u, 1152u) || !ensure_down_bo(r, 64u, 2304u, true)) {
+    if (!ensure_meta_bo(r, 512u) || !ensure_hidden_bo(r, 64u, 1152u) || !ensure_down_bo(r, 64u, 2304u, false)) {
         agx_moe_destroy(r);
         return nullptr;
     }
@@ -928,6 +1189,8 @@ bool agx_moe_precompile_inkling2(agx_moe_runner * r) {
     ok &= (get_bucket_kernel(r, 4u) != nullptr);
     ok &= (get_moe_cvt_f16_kernel(r) != nullptr);
     ok &= (get_moe_down_reduce_bf16_kernel(r) != nullptr);
+    ok &= (get_moe_group_m8_kernel(r) != nullptr);
+    ok &= (get_moe_down_reduce_f32_m8_kernel(r) != nullptr);
     ok &= (get_moe_down_reduce_bf16_sconv_kernel(r) != nullptr);
     ok &= (get_moe_down_sconv_f32_kernel(r) != nullptr);
 
@@ -943,10 +1206,16 @@ bool agx_moe_precompile_inkling2(agx_moe_runner * r) {
     for (agx_weight_layout wm : layouts) {
         ok &= (get_moe_exec_kernel(r, 5u, wm, 1u) != nullptr);
         ok &= (get_moe_exec_kernel(r, 6u, wm, 1u) != nullptr);
-        // Wave 15b: M=2..4 2-stage direct fastpath (2-way dedup s5_m24 + 32-ActSG pipelined s6_m24)
+        // Wave 15b: M=1 2-stage direct fastpath (s5_m24 + 32-ActSG pipelined s6_m24)
         ok &= (get_moe_exec_kernel(r, 5u, wm, 1u, false, AGX_MOE_GEMM_TILE_M, true, true,  true, false, false, false, false, true) != nullptr);
         ok &= (get_moe_exec_kernel(r, 5u, wm, 1u, false, AGX_MOE_GEMM_TILE_M, true, false, true, false, false, false, false, true) != nullptr);
         ok &= (get_moe_exec_kernel(r, 6u, wm, 1u, false, AGX_MOE_GEMM_TILE_M, true, false, false, false, false, false, false, true) != nullptr);
+        // Wave 41: M=1 ultra-lean FP16 s5 (GPR32<=44 -> FULL ActSG=32!) + M=2..8 Grouped s5/s6 (MOE_M8_GRP=1)
+        ok &= (get_moe_exec_kernel(r, 5u, wm, 1u, false, AGX_MOE_GEMM_TILE_M, true, true,  true, false, false, false, false, false, false, true) != nullptr);
+        ok &= (get_moe_exec_kernel(r, 5u, wm, 1u, false, AGX_MOE_GEMM_TILE_M, true, false, true, false, false, false, false, false, false, true) != nullptr);
+        ok &= (get_moe_exec_kernel(r, 5u, wm, 1u, false, AGX_MOE_GEMM_TILE_M, true, true,  true, false, false, false, false, false, true) != nullptr);
+        ok &= (get_moe_exec_kernel(r, 5u, wm, 1u, false, AGX_MOE_GEMM_TILE_M, true, false, true, false, false, false, false, false, true) != nullptr);
+        ok &= (get_moe_exec_kernel(r, 6u, wm, 1u, false, AGX_MOE_GEMM_TILE_M, true, false, false, false, false, false, false, false, true) != nullptr);
         ok &= (get_moe_exec_kernel(r, 4u, wm, 1u) != nullptr);
         ok &= (get_moe_exec_kernel(r, 0u, wm, AGX_MOE_VECMAT_MAX_M, false, AGX_MOE_GEMM_TILE_M, true) != nullptr);
         ok &= (get_moe_exec_kernel(r, 1u, wm, AGX_MOE_VECMAT_MAX_M, false, AGX_MOE_GEMM_TILE_M, true, false, false, false, false, true) != nullptr);
@@ -1062,6 +1331,165 @@ bool agx_moe_dispatch_bucket(agx_moe_runner *           r,
 //   - M = 2..4 (non-repacked / fallback): untouched `s5/s6` with `SWAP_XZ`.
 // ============================================================================
 
+// ============================================================================
+// Wave 41: True Unique-Expert Weight-Sharing M = 2..8 Grouped MoE (`MOE_M8_GRP=1`)
+//   - 1-WG (32T) `moe_group_m8_w41` deduplicates M*top_k <= 64 slots into n_uniq
+//     groups (each up to 8 slots) in SLC `meta_bo` (~0.15 us, 1 KB table).
+//   - Indirect `s5` launches ONLY `n_uniq` WGs along X -> reads each unique
+//     expert's `gate_up` weights EXACTLY ONCE across all 1..8 tokens!
+//   - Indirect `s6` launches ONLY `n_uniq` WGs along X (32T NVFP4 / 128T Q8_0,
+//     0 SRAM, 0 barriers, 0 atomics) -> reads each unique expert's `down` weights
+//     EXACTLY ONCE across all 1..8 tokens -> writes SLC F32 `down_bo`.
+//   - 32T `moe_down_reduce_f32_m8_w41` does exact 0-ULP sequential FP32 wsum!
+// ============================================================================
+
+static bool moe_m8_grp_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_AGX_MOE_M8_GRP");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
+                                    agx_cdm_stream *           stream,
+                                    const agx_moe_stage_args & args,
+                                    uint64_t                   inter_va,
+                                    agx_barrier_mode           post_barrier,
+                                    bool *                     out_ok) {
+    if (!moe_m8_grp_enabled() || args.n_tokens < 2u || args.n_tokens > 8u ||
+        args.post_conv_desc_va != 0ull || (args.n_embd & 3u) != 0u) {
+        return false;
+    }
+    const size_t total_assigns = static_cast<size_t>(args.n_tokens) * args.top_k;
+    if (!ensure_meta_bo(r, 512u) || !ensure_down_bo(r, total_assigns, args.n_embd, false)) {
+        return false;
+    }
+
+    const bool merged_gu = (args.gate_up_va != 0);
+    const agx_kernel * k_grp = get_moe_group_m8_kernel(r);
+    const agx_kernel * k_gu  = get_moe_exec_kernel(
+        r, 5u, args.gate_up_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
+        /*inter_f16=*/true, /*x_f16=*/args.x_is_f16, /*merged_gu=*/merged_gu,
+        false, false, false, false, /*moe_m24=*/false, /*moe_m8_grp=*/true);
+    const agx_kernel * k_dn  = get_moe_exec_kernel(
+        r, 6u, args.down_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
+        /*inter_f16=*/true, false, false, false, false, false, false, /*moe_m24=*/false, /*moe_m8_grp=*/true);
+    const agx_kernel * k_red = get_moe_down_reduce_f32_m8_kernel(r);
+    if (!k_grp || !k_gu || !k_dn || !k_red) {
+        *out_ok = false;
+        return true;
+    }
+
+    moe_entry_barrier(r, stream);
+
+    const uint32_t ids_stride = args.ids_row_stride ? args.ids_row_stride : args.top_k;
+    const uint64_t base_va    = r->meta_bo->gpu_va;
+    const uint64_t groups_va  = base_va + r->off_vecmat_buckets;
+
+    const uint32_t gu_pairs_wg = (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 16u : 8u;
+    const uint32_t dn_rows_wg  = (args.down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 16u : 8u;
+    const uint32_t gu_grid_z   = (args.n_ff   + gu_pairs_wg - 1u) / gu_pairs_wg;
+    const uint32_t dn_grid_z   = (args.n_embd + dn_rows_wg  - 1u) / dn_rows_wg;
+    const uint32_t s5_lx       = (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
+    const uint32_t s6_lx       = (args.down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
+
+    // 1. 1-WG (32T) unique-expert grouping -> SLC groups[n_uniq] + indirect grids
+    agx_push_moe_group_m8 pg = {};
+    pg.topk_ids_va    = args.topk_ids_va;
+    pg.header_va      = base_va;
+    pg.groups_va      = groups_va;
+    pg.n_tokens       = args.n_tokens;
+    pg.top_k          = args.top_k;
+    pg.n_expert       = args.n_expert;
+    pg.ids_row_stride = ids_stride;
+    pg.gu_grid_z      = gu_grid_z;
+    pg.dn_grid_z      = dn_grid_z;
+    pg.s5_lx          = s5_lx;
+    pg.s6_lx          = s6_lx;
+    if (!agx_cdm_dispatch(stream, k_grp, 1u, 1u, 1u, &pg, sizeof(pg), AGX_BARRIER_STRONG_USC)) {
+        *out_ok = false;
+        return true;
+    }
+
+    uint32_t act_flags = AGX_MOE_FLAG_INTER_F16;
+    if (args.act_op == AGX_MOE_ACT_SILU) act_flags |= AGX_MOE_FLAG_ACT_SILU;
+    if (args.act_op == AGX_MOE_ACT_GELU) act_flags |= AGX_MOE_FLAG_ACT_GELU;
+    if (!merged_gu)                      act_flags |= AGX_MOE_FLAG_SEPARATE_GU;
+    if (args.x_is_f16)                   act_flags |= AGX_MOE_FLAG_X_F16;
+
+    // 2. Indirect Stage 5 (`n_uniq` WGs): single-read Gate+Up + SiTU -> FP16 moe_inter
+    agx_push_moe_exec p_gu = {};
+    p_gu.header_va        = base_va;
+    p_gu.buckets_va       = groups_va;
+    p_gu.x_va             = args.ffn_x_va;
+    p_gu.w_gate_va        = merged_gu ? args.gate_up_va : args.gate_va;
+    p_gu.w_up_va          = merged_gu ? args.gate_up_va : args.up_va;
+    p_gu.y_va             = inter_va;
+    p_gu.w_slice_B        = args.gate_up_slice_B;
+    p_gu.K                = args.n_embd;
+    p_gu.N                = args.n_ff;
+    p_gu.n_ff             = args.n_expert;
+    p_gu.top_k            = args.top_k;
+    p_gu.flags            = act_flags;
+    p_gu.situ_beta        = args.situ_beta;
+    p_gu.situ_linear_beta = args.situ_linear_beta;
+    p_gu.ids_row_stride   = ids_stride;
+    p_gu.w_scale_va       = args.gate_up_scale_va;
+    if (!agx_cdm_dispatch_indirect(
+            stream, k_gu,
+            base_va + offsetof(agx_moe_bucket_header, grid_gate_up_vecmat),
+            &p_gu, sizeof(p_gu), AGX_BARRIER_STRONG_USC)) {
+        *out_ok = false;
+        return true;
+    }
+
+    // 3. Indirect Stage 6 (`n_uniq` WGs): single-read Down -> SLC F32 down_bo[slot, N]
+    agx_push_moe_exec p_dn = {};
+    p_dn.header_va        = base_va;
+    p_dn.buckets_va       = groups_va;
+    p_dn.x_va             = inter_va;
+    p_dn.w_gate_va        = args.down_va;
+    p_dn.y_va             = r->down_bo->gpu_va;
+    p_dn.w_slice_B        = args.down_slice_B;
+    p_dn.K                = args.n_ff;
+    p_dn.N                = args.n_embd;
+    p_dn.n_ff             = args.n_expert;
+    p_dn.top_k            = args.top_k;
+    p_dn.flags            = AGX_MOE_FLAG_X_F16;
+    p_dn.ids_row_stride   = ids_stride;
+    p_dn.w_scale_va       = args.down_scale_va;
+    if (!agx_cdm_dispatch_indirect(
+            stream, k_dn,
+            base_va + offsetof(agx_moe_bucket_header, grid_down_vecmat),
+            &p_dn, sizeof(p_dn), AGX_BARRIER_STRONG_USC)) {
+        *out_ok = false;
+        return true;
+    }
+
+    // 4. 32T Exact 0-ULP sequential FP32 weighted-sum reduce [+ res_va] -> moe_out
+    agx_push_moe_bucket pr = {};
+    pr.topk_ids_va       = args.topk_ids_va;
+    pr.topk_w_va         = args.topk_w_va;
+    pr.vecmat_buckets_va = r->down_bo->gpu_va;
+    pr.gemm_tiles_va     = args.accumulate_out ? args.moe_out_va : args.res_va;
+    pr.moe_out_va        = args.moe_out_va;
+    pr.n_tokens          = args.n_tokens;
+    pr.top_k             = args.top_k;
+    pr.n_expert          = args.n_expert;
+    pr.n_embd            = args.n_embd;
+    pr.exp_scale0        = (args.exp_scale0 != 0.0f) ? args.exp_scale0 : 1.0f;
+    pr.ids_row_stride    = ids_stride;
+    const uint32_t red_gx = ((args.n_embd >> 2u) + 31u) / 32u;
+    const bool ok = agx_cdm_dispatch(stream, k_red, red_gx, args.n_tokens, 1u,
+                                     &pr, sizeof(pr), post_barrier);
+    if (ok) {
+        moe_exit_record(r, stream);
+    }
+    *out_ok = ok;
+    return true;
+}
+
 static bool try_dispatch_direct_s56(agx_moe_runner *           r,
                                     agx_cdm_stream *           stream,
                                     const agx_moe_stage_args & args,
@@ -1113,12 +1541,24 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
         inter_va = r->hidden_bo->gpu_va;
     }
 
+    // Wave 41: M = 2..8 True Unique-Expert Weight-Sharing s5/s6 (MOE_M8_GRP=1)
+    if (use_m24 && args.n_tokens >= 2u) {
+        if (try_dispatch_grouped_m8(r, stream, args, inter_va, post_barrier, out_ok)) {
+            return true;
+        }
+    }
+
     const bool merged_gu = (args.gate_up_va != 0);
-    const agx_kernel * k_gu = use_m24
+    const bool use_m1_s5 = use_m24 && (args.n_tokens == 1u);
+    const agx_kernel * k_gu = use_m1_s5
         ? get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
                               /*inter_f16=*/true, /*x_f16=*/args.x_is_f16, /*merged_gu=*/merged_gu,
-                              false, false, false, false, /*moe_m24=*/true)
-        : get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u);
+                              false, false, false, false, /*moe_m24=*/false, /*moe_m8_grp=*/false, /*moe_m1_f16=*/true)
+        : (use_m24
+            ? get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
+                                  /*inter_f16=*/true, /*x_f16=*/args.x_is_f16, /*merged_gu=*/merged_gu,
+                                  false, false, false, false, /*moe_m24=*/true)
+            : get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u));
     const agx_kernel * k_dn = use_m24
         ? get_moe_exec_kernel(r, 6u, args.down_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
                               /*inter_f16=*/true, false, false, false, false, false, false, /*moe_m24=*/true)

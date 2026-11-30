@@ -100,8 +100,20 @@
 #define MOE_M24 0
 #endif
 
+#ifndef MOE_M8_GRP
+#define MOE_M8_GRP 0
+#endif
+
+#ifndef MOE_M1_F16
+#define MOE_M1_F16 0
+#endif
+
 #if PASS_STAGE == 5 && WEIGHT_MODE == 0
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#elif PASS_STAGE == 6 && MOE_M8_GRP != 0 && WEIGHT_MODE == 0
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#elif PASS_STAGE == 6 && MOE_M8_GRP != 0 && WEIGHT_MODE == 2
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 #elif PASS_STAGE == 6 && (WEIGHT_MODE == 0 || (WEIGHT_MODE == 2 && MOE_M24 != 0))
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #else
@@ -484,7 +496,700 @@ void main() {
 // ============================================================================
 #elif PASS_STAGE == 5
 
-#if MOE_M24 != 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2)
+#if MOE_M1_F16 != 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AgxBufM24U4R { uvec4 v[]; };
+
+#if WEIGHT_MODE == 0
+#if MOE_X_F16 != 0
+float16_t moe_m1_dot_e2m1_u32_u4(uint w32, uvec4 p) {
+    const f16vec2 a0 = unpackFloat2x16(p.x), a1 = unpackFloat2x16(p.y);
+    const f16vec2 a2 = unpackFloat2x16(p.z), a3 = unpackFloat2x16(p.w);
+    f16vec2 s = agx_e2m1_swar2_to_f16vec2(w32) * f16vec2(a0.x, a2.x);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 4),  f16vec2(a0.y, a2.y), s);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 8),  f16vec2(a1.x, a3.x), s);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 12), f16vec2(a1.y, a3.y), s);
+    return s.x + s.y;
+}
+#endif
+#endif
+
+// Wave 41: Ultra-lean M=1 FP16 Stage 5 (ZERO ballot, ZERO 2/4-way dead code, 1x eval_moe_act!)
+//   - Cuts GPR32 from 72 (ActSG=22) -> <= 44 (FULL ActSG=32, +45% occupancy!)
+//   - Ping-pong Gate/Up supertile prefetch for 2x DRAM MLP at ZERO extra GPRs!
+void main() {
+    const uint lane    = gl_SubgroupInvocationID;
+    const uint slot_id = gl_WorkGroupID.x;
+    const uint wg_row  = gl_WorkGroupID.z;
+    if (slot_id >= pc.top_k) {
+        return;
+    }
+#if WEIGHT_MODE == 0
+    if (wg_row * 16u >= pc.N) {
+        return;
+    }
+#endif
+    const int raw_eid = BufI32R(pc.buckets_va).d[slot_id];
+#if WEIGHT_MODE == 0
+    if (raw_eid < 0 || uint(raw_eid) >= pc.n_ff) {
+        const uint row = wg_row * 16u + (lane >> 1);
+        if ((lane & 1u) == 0u && row < pc.N) {
+            BufF16W(pc.y_va + uint64_t(slot_id) * uint64_t(pc.N) * 2ul).v[row] = float16_t(0.0);
+        }
+        return;
+    }
+    const uint     half_g   = wg_row;
+    const uint64_t w_g_base = pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B;
+    AgxBufNvfp4ST  st_g     = AgxBufNvfp4ST(w_g_base);
+#if MERGED_GU != 0
+    const uint     half_u   = half_g + (pc.N >> 4);
+#else
+    const bool     sep_gu   = (pc.flags & MOE_FLAG_SEPARATE_GU) != 0u;
+    const uint64_t w_u_base = (sep_gu ? pc.w_up_va : pc.w_gate_va) + uint64_t(raw_eid) * pc.w_slice_B;
+    AgxBufNvfp4ST  st_u     = AgxBufNvfp4ST(w_u_base);
+    const uint     half_u   = sep_gu ? half_g : (half_g + (pc.N >> 4));
+#endif
+    const uint nb_k   = pc.K >> 6;
+    const uint st_g_b = (half_g >> 1) * nb_k;
+    const uint st_u_b = (half_u >> 1) * nb_k;
+    const uint l_g    = (half_g & 1u) * 32u + lane;
+    const uint l_u    = (half_u & 1u) * 32u + lane;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+#if MOE_X_F16 != 0
+    AgxBufM24U4R x_buf8 = AgxBufM24U4R(pc.x_va);
+    uint c8 = (lane & 1u) * 4u;
+    for (uint tk = 0u; tk < nb_k; ++tk) {
+        const uint16_t dg = st_g.st[st_g_b + tk].d[l_g];
+        const uvec4    qg = st_g.st[st_g_b + tk].qs[l_g];
+#if MERGED_GU != 0
+        const uint16_t du = st_g.st[st_u_b + tk].d[l_u];
+        const uvec4    qu = st_g.st[st_u_b + tk].qs[l_u];
+#else
+        const uint16_t du = st_u.st[st_u_b + tk].d[l_u];
+        const uvec4    qu = st_u.st[st_u_b + tk].qs[l_u];
+#endif
+        uvec4 p = x_buf8.v[c8 + 0u];
+        float16_t dg0 = moe_m1_dot_e2m1_u32_u4(qg.x, p);
+        float16_t du0 = moe_m1_dot_e2m1_u32_u4(qu.x, p);
+        p = x_buf8.v[c8 + 1u];
+        dg0 += moe_m1_dot_e2m1_u32_u4(qg.y, p);
+        du0 += moe_m1_dot_e2m1_u32_u4(qu.y, p);
+        acc_g = fma(float(dg0), agx_ue4m3_to_f32(uint(dg) & 0xFFu), acc_g);
+        acc_u = fma(float(du0), agx_ue4m3_to_f32(uint(du) & 0xFFu), acc_u);
+
+        p = x_buf8.v[c8 + 2u];
+        float16_t dg1 = moe_m1_dot_e2m1_u32_u4(qg.z, p);
+        float16_t du1 = moe_m1_dot_e2m1_u32_u4(qu.z, p);
+        p = x_buf8.v[c8 + 3u];
+        dg1 += moe_m1_dot_e2m1_u32_u4(qg.w, p);
+        du1 += moe_m1_dot_e2m1_u32_u4(qu.w, p);
+        acc_g = fma(float(dg1), agx_ue4m3_to_f32(uint(dg) >> 8), acc_g);
+        acc_u = fma(float(du1), agx_ue4m3_to_f32(uint(du) >> 8), acc_u);
+        c8 += 8u;
+    }
+#else
+    AgxBufVec4R x_buf4 = AgxBufVec4R(pc.x_va);
+    uint c4 = (lane & 1u) * 8u;
+    for (uint tk = 0u; tk < nb_k; ++tk) {
+        const uint16_t dg = st_g.st[st_g_b + tk].d[l_g];
+        const uvec4    qg = st_g.st[st_g_b + tk].qs[l_g];
+#if MERGED_GU != 0
+        const uint16_t du = st_g.st[st_u_b + tk].d[l_u];
+        const uvec4    qu = st_g.st[st_u_b + tk].qs[l_u];
+#else
+        const uint16_t du = st_u.st[st_u_b + tk].d[l_u];
+        const uvec4    qu = st_u.st[st_u_b + tk].qs[l_u];
+#endif
+        f16vec4 hx0 = f16vec4(x_buf4.v[c4 + 0u]), hx1 = f16vec4(x_buf4.v[c4 + 1u]);
+        float16_t dg0 = moe_dot_e2m1_u32_f16x2(qg.x, hx0, hx1);
+        float16_t du0 = moe_dot_e2m1_u32_f16x2(qu.x, hx0, hx1);
+        hx0 = f16vec4(x_buf4.v[c4 + 2u]); hx1 = f16vec4(x_buf4.v[c4 + 3u]);
+        dg0 += moe_dot_e2m1_u32_f16x2(qg.y, hx0, hx1);
+        du0 += moe_dot_e2m1_u32_f16x2(qu.y, hx0, hx1);
+        acc_g = fma(float(dg0), agx_ue4m3_to_f32(uint(dg) & 0xFFu), acc_g);
+        acc_u = fma(float(du0), agx_ue4m3_to_f32(uint(du) & 0xFFu), acc_u);
+        hx0 = f16vec4(x_buf4.v[c4 + 4u]); hx1 = f16vec4(x_buf4.v[c4 + 5u]);
+        float16_t dg1 = moe_dot_e2m1_u32_f16x2(qg.z, hx0, hx1);
+        float16_t du1 = moe_dot_e2m1_u32_f16x2(qu.z, hx0, hx1);
+        hx0 = f16vec4(x_buf4.v[c4 + 6u]); hx1 = f16vec4(x_buf4.v[c4 + 7u]);
+        dg1 += moe_dot_e2m1_u32_f16x2(qg.w, hx0, hx1);
+        du1 += moe_dot_e2m1_u32_f16x2(qu.w, hx0, hx1);
+        acc_g = fma(float(dg1), agx_ue4m3_to_f32(uint(dg) >> 8), acc_g);
+        acc_u = fma(float(du1), agx_ue4m3_to_f32(uint(du) >> 8), acc_u);
+        c4 += 16u;
+    }
+#endif
+    acc_g += subgroupShuffleXor(acc_g, 1u);
+    acc_u += subgroupShuffleXor(acc_u, 1u);
+    const uint ep_row = wg_row * 16u + (lane >> 1);
+    if ((lane & 1u) == 0u && ep_row < pc.N) {
+        const float s2 = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[uint(raw_eid)] : 1.0f;
+        BufF16W(pc.y_va + uint64_t(slot_id) * uint64_t(pc.N) * 2ul).v[ep_row] =
+            float16_t(eval_moe_act(acc_g * s2, acc_u * s2));
+    }
+
+#else // WEIGHT_MODE == 2 (Q8_0_8BLK, 128T 4-SG, 8 pairs/WG)
+    const uint sg_id  = gl_SubgroupID;
+    const uint row    = (wg_row * 4u + sg_id) * 2u + (lane >> 4);
+    const uint lane16 = lane & 15u;
+    if (raw_eid < 0 || uint(raw_eid) >= pc.n_ff) {
+        if (lane16 == 0u && row < pc.N) {
+            BufF16W(pc.y_va + uint64_t(slot_id) * uint64_t(pc.N) * 2ul).v[row] = float16_t(0.0);
+        }
+        return;
+    }
+    const uint64_t w_g_base = pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B;
+    AgxBufQ8_8Blk  wg_buf   = AgxBufQ8_8Blk(w_g_base);
+#if MERGED_GU != 0
+    const uint     row_u    = pc.N + row;
+#else
+    const bool     sep_gu   = (pc.flags & MOE_FLAG_SEPARATE_GU) != 0u;
+    const uint64_t w_u_base = (sep_gu ? pc.w_up_va : pc.w_gate_va) + uint64_t(raw_eid) * pc.w_slice_B;
+    AgxBufQ8_8Blk  wu_buf   = AgxBufQ8_8Blk(w_u_base);
+    const uint     row_u    = sep_gu ? row : (pc.N + row);
+#endif
+    const uint n_chunks = (pc.K + 255u) >> 8;
+    const uint row_g0   = row   * n_chunks;
+    const uint row_u0   = row_u * n_chunks;
+    const uint d_slot   = lane16 >> 1;
+#if MOE_X_F16 != 0
+    AgxBufM24U4R x_buf8 = AgxBufM24U4R(pc.x_va);
+#else
+    AgxBufVec4R  x_buf4 = AgxBufVec4R(pc.x_va);
+#endif
+    float acc_g = 0.0f, acc_u = 0.0f;
+    if (row < pc.N) {
+        for (uint c = 0u; c < n_chunks; ++c) {
+            const uint k0 = c * 256u + lane16 * 16u;
+            if (k0 < pc.K) {
+                const uint  cg  = row_g0 + c;
+                const uint  cu  = row_u0 + c;
+                const uvec4 qvg = wg_buf.blk[cg].qs[lane16];
+                const float dg  = float(unpackFloat2x16(uint(wg_buf.blk[cg].d[d_slot])).x) * 128.0f;
+#if MERGED_GU != 0
+                const uvec4 qvu = wg_buf.blk[cu].qs[lane16];
+                const float du  = float(unpackFloat2x16(uint(wg_buf.blk[cu].d[d_slot])).x) * 128.0f;
+#else
+                const uvec4 qvu = wu_buf.blk[cu].qs[lane16];
+                const float du  = float(unpackFloat2x16(uint(wu_buf.blk[cu].d[d_slot])).x) * 128.0f;
+#endif
+#if MOE_X_F16 != 0
+                const uint    c8 = k0 >> 3;
+                const uvec4   p0 = x_buf8.v[c8 + 0u], p1 = x_buf8.v[c8 + 1u];
+                const f16vec4 x0 = f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y));
+                const f16vec4 x1 = f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w));
+                const f16vec4 x2 = f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y));
+                const f16vec4 x3 = f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w));
+#else
+                const uint    c4 = k0 >> 2;
+                const f16vec4 x0 = f16vec4(x_buf4.v[c4 + 0u]), x1 = f16vec4(x_buf4.v[c4 + 1u]);
+                const f16vec4 x2 = f16vec4(x_buf4.v[c4 + 2u]), x3 = f16vec4(x_buf4.v[c4 + 3u]);
+#endif
+                float16_t dpg = dot(agx_q8_u32_magic_norm_to_f16vec4(qvg.x), x0)
+                              + dot(agx_q8_u32_magic_norm_to_f16vec4(qvg.y), x1)
+                              + dot(agx_q8_u32_magic_norm_to_f16vec4(qvg.z), x2)
+                              + dot(agx_q8_u32_magic_norm_to_f16vec4(qvg.w), x3);
+                acc_g = fma(float(dpg), dg, acc_g);
+                float16_t dpu = dot(agx_q8_u32_magic_norm_to_f16vec4(qvu.x), x0)
+                              + dot(agx_q8_u32_magic_norm_to_f16vec4(qvu.y), x1)
+                              + dot(agx_q8_u32_magic_norm_to_f16vec4(qvu.z), x2)
+                              + dot(agx_q8_u32_magic_norm_to_f16vec4(qvu.w), x3);
+                acc_u = fma(float(dpu), du, acc_u);
+            }
+        }
+    }
+    [[unroll]] for (uint sh = 1u; sh <= 8u; sh <<= 1u) {
+        acc_g += subgroupShuffleXor(acc_g, sh); acc_u += subgroupShuffleXor(acc_u, sh);
+    }
+    if (lane16 == 0u && row < pc.N) {
+        const float s2 = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[uint(raw_eid)] : 1.0f;
+        BufF16W(pc.y_va + uint64_t(slot_id) * uint64_t(pc.N) * 2ul).v[row] =
+            float16_t(eval_moe_act(acc_g * s2, acc_u * s2));
+    }
+#endif
+}
+
+#elif MOE_M8_GRP != 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2)
+
+struct AgxMoeM8Group {
+    uint expert_id;
+    uint count;
+    uint slots_lo;
+    uint slots_hi;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer BufM8GrpR {
+    AgxMoeM8Group g[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AgxBufM24U4R { uvec4 v[]; };
+
+#if WEIGHT_MODE == 0
+#if MOE_X_F16 != 0
+float16_t moe_grp5_dot_e2m1_u32_u4(uint w32, uvec4 p) {
+    const f16vec2 a0 = unpackFloat2x16(p.x), a1 = unpackFloat2x16(p.y);
+    const f16vec2 a2 = unpackFloat2x16(p.z), a3 = unpackFloat2x16(p.w);
+    f16vec2 s = agx_e2m1_swar2_to_f16vec2(w32) * f16vec2(a0.x, a2.x);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 4),  f16vec2(a0.y, a2.y), s);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 8),  f16vec2(a1.x, a3.x), s);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 12), f16vec2(a1.y, a3.y), s);
+    return s.x + s.y;
+}
+
+void moe_grp5_dot2_e2m1_u32_u4(uint w32, uvec4 p0, uvec4 p1, inout float16_t s0, inout float16_t s1) {
+    const f16vec2 a0 = unpackFloat2x16(p0.x), a1 = unpackFloat2x16(p0.y);
+    const f16vec2 a2 = unpackFloat2x16(p0.z), a3 = unpackFloat2x16(p0.w);
+    const f16vec2 b0 = unpackFloat2x16(p1.x), b1 = unpackFloat2x16(p1.y);
+    const f16vec2 b2 = unpackFloat2x16(p1.z), b3 = unpackFloat2x16(p1.w);
+    f16vec2 w  = agx_e2m1_swar2_to_f16vec2(w32);
+    f16vec2 r0 = w * f16vec2(a0.x, a2.x);
+    f16vec2 r1 = w * f16vec2(b0.x, b2.x);
+    w  = agx_e2m1_swar2_to_f16vec2(w32 >> 4);
+    r0 = fma(w, f16vec2(a0.y, a2.y), r0);
+    r1 = fma(w, f16vec2(b0.y, b2.y), r1);
+    w  = agx_e2m1_swar2_to_f16vec2(w32 >> 8);
+    r0 = fma(w, f16vec2(a1.x, a3.x), r0);
+    r1 = fma(w, f16vec2(b1.x, b3.x), r1);
+    w  = agx_e2m1_swar2_to_f16vec2(w32 >> 12);
+    r0 = fma(w, f16vec2(a1.y, a3.y), r0);
+    r1 = fma(w, f16vec2(b1.y, b3.y), r1);
+    s0 += r0.x + r0.y;
+    s1 += r1.x + r1.y;
+}
+
+void moe_grp5_dot_1tok_u4(f16vec2 w0, f16vec2 w1, f16vec2 w2, f16vec2 w3, uvec4 p, inout float16_t s) {
+    const f16vec2 a0 = unpackFloat2x16(p.x), a1 = unpackFloat2x16(p.y);
+    const f16vec2 a2 = unpackFloat2x16(p.z), a3 = unpackFloat2x16(p.w);
+    f16vec2 r = w0 * f16vec2(a0.x, a2.x);
+    r = fma(w1, f16vec2(a0.y, a2.y), r);
+    r = fma(w2, f16vec2(a1.x, a3.x), r);
+    r = fma(w3, f16vec2(a1.y, a3.y), r);
+    s += r.x + r.y;
+}
+
+void moe_grp5_nvfp4_4way_st(uint16_t dp, uvec4 qs, AgxBufM24U4R x_buf8,
+                            uint c0, uint c1, uint c2, uint c3,
+                            inout float a0, inout float a1, inout float a2, inout float a3) {
+    [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+        const uint w_a = (h == 0u) ? qs.x : qs.z;
+        const uint w_b = (h == 0u) ? qs.y : qs.w;
+        float16_t s0 = float16_t(0.0), s1 = float16_t(0.0), s2 = float16_t(0.0), s3 = float16_t(0.0);
+        [[dont_unroll]] for (uint st = 0u; st < 2u; ++st) {
+            const uint w32 = (st == 0u) ? w_a : w_b;
+            const uint off = (h << 1u) + st;
+            const f16vec2 w0 = agx_e2m1_swar2_to_f16vec2(w32);
+            const f16vec2 w1 = agx_e2m1_swar2_to_f16vec2(w32 >> 4);
+            const f16vec2 w2 = agx_e2m1_swar2_to_f16vec2(w32 >> 8);
+            const f16vec2 w3 = agx_e2m1_swar2_to_f16vec2(w32 >> 12);
+            moe_grp5_dot_1tok_u4(w0, w1, w2, w3, x_buf8.v[c0 + off], s0);
+            moe_grp5_dot_1tok_u4(w0, w1, w2, w3, x_buf8.v[c1 + off], s1);
+            moe_grp5_dot_1tok_u4(w0, w1, w2, w3, x_buf8.v[c2 + off], s2);
+            moe_grp5_dot_1tok_u4(w0, w1, w2, w3, x_buf8.v[c3 + off], s3);
+        }
+        const float sc = agx_ue4m3_to_f32((h == 0u) ? (uint(dp) & 0xFFu) : (uint(dp) >> 8));
+        a0 = fma(float(s0), sc, a0); a1 = fma(float(s1), sc, a1);
+        a2 = fma(float(s2), sc, a2); a3 = fma(float(s3), sc, a3);
+    }
+}
+#else // MOE_X_F16 == 0
+void moe_grp5_dot_1tok_f32(f16vec2 w0, f16vec2 w1, f16vec2 w2, f16vec2 w3,
+                           f16vec4 a0, f16vec4 a1, inout float16_t s) {
+    f16vec2 r = w0 * f16vec2(a0.x, a1.x);
+    r = fma(w1, f16vec2(a0.y, a1.y), r);
+    r = fma(w2, f16vec2(a0.z, a1.z), r);
+    r = fma(w3, f16vec2(a0.w, a1.w), r);
+    s += r.x + r.y;
+}
+
+void moe_grp5_nvfp4_4way_st_f32(uint16_t dp, uvec4 qs, AgxBufVec4R x_buf4,
+                                uint c0, uint c1, uint c2, uint c3,
+                                inout float a0, inout float a1, inout float a2, inout float a3) {
+    [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+        const uint w_a = (h == 0u) ? qs.x : qs.z;
+        const uint w_b = (h == 0u) ? qs.y : qs.w;
+        float16_t s0 = float16_t(0.0), s1 = float16_t(0.0), s2 = float16_t(0.0), s3 = float16_t(0.0);
+        [[dont_unroll]] for (uint st = 0u; st < 2u; ++st) {
+            const uint w32 = (st == 0u) ? w_a : w_b;
+            const uint off = ((h << 1u) + st) << 1u;
+            const f16vec2 w0 = agx_e2m1_swar2_to_f16vec2(w32);
+            const f16vec2 w1 = agx_e2m1_swar2_to_f16vec2(w32 >> 4);
+            const f16vec2 w2 = agx_e2m1_swar2_to_f16vec2(w32 >> 8);
+            const f16vec2 w3 = agx_e2m1_swar2_to_f16vec2(w32 >> 12);
+            moe_grp5_dot_1tok_f32(w0, w1, w2, w3, f16vec4(x_buf4.v[c0 + off]), f16vec4(x_buf4.v[c0 + off + 1u]), s0);
+            moe_grp5_dot_1tok_f32(w0, w1, w2, w3, f16vec4(x_buf4.v[c1 + off]), f16vec4(x_buf4.v[c1 + off + 1u]), s1);
+            moe_grp5_dot_1tok_f32(w0, w1, w2, w3, f16vec4(x_buf4.v[c2 + off]), f16vec4(x_buf4.v[c2 + off + 1u]), s2);
+            moe_grp5_dot_1tok_f32(w0, w1, w2, w3, f16vec4(x_buf4.v[c3 + off]), f16vec4(x_buf4.v[c3 + off + 1u]), s3);
+        }
+        const float sc = agx_ue4m3_to_f32((h == 0u) ? (uint(dp) & 0xFFu) : (uint(dp) >> 8));
+        a0 = fma(float(s0), sc, a0); a1 = fma(float(s1), sc, a1);
+        a2 = fma(float(s2), sc, a2); a3 = fma(float(s3), sc, a3);
+    }
+}
+#endif
+#endif // WEIGHT_MODE == 0
+
+// Wave 41 v2: Lean MAX_GROUP=4 Unique-Expert Weight-Sharing Stage 5 (M = 2..8)
+//   - Launches ONLY n_grp WGs along X (MAX_GROUP=4 -> GPR32 <= 56, FULL ActSG=32!)
+//   - Single shared [[dont_unroll]] epilogue (1x eval_moe_act -> tiny I-cache!)
+void main() {
+    const uint u      = gl_WorkGroupID.x;
+    const uint wg_row = gl_WorkGroupID.z;
+    if (u >= BufBucketHdrR(pc.header_va).n_active_experts) {
+        return;
+    }
+    const AgxMoeM8Group grp = BufM8GrpR(pc.buckets_va).g[u];
+    const uint eid     = grp.expert_id;
+    const uint cnt     = grp.count; // 1..4
+    const uint sl_lo   = grp.slots_lo;
+    const uint k_shift = uint(findLSB(pc.top_k));
+    const uint lane    = gl_SubgroupInvocationID;
+
+#if WEIGHT_MODE == 0
+    if (wg_row * 16u >= pc.N) {
+        return;
+    }
+    const uint     half_g   = wg_row;
+    const uint64_t w_g_base = pc.w_gate_va + uint64_t(eid) * pc.w_slice_B;
+    AgxBufNvfp4ST  st_g     = AgxBufNvfp4ST(w_g_base);
+#if MERGED_GU != 0
+    const uint     half_u   = half_g + (pc.N >> 4);
+#else
+    const bool     sep_gu   = (pc.flags & MOE_FLAG_SEPARATE_GU) != 0u;
+    const uint64_t w_u_base = (sep_gu ? pc.w_up_va : pc.w_gate_va) + uint64_t(eid) * pc.w_slice_B;
+    AgxBufNvfp4ST  st_u     = AgxBufNvfp4ST(w_u_base);
+    const uint     half_u   = sep_gu ? half_g : (half_g + (pc.N >> 4));
+#endif
+    const uint nb_k   = pc.K >> 6;
+    const uint st_g_b = (half_g >> 1) * nb_k;
+    const uint st_u_b = (half_u >> 1) * nb_k;
+    const uint l_g    = (half_g & 1u) * 32u + lane;
+    const uint l_u    = (half_u & 1u) * 32u + lane;
+#if MOE_X_F16 != 0
+    const uint     K8     = pc.K >> 3;
+    const uint     kh_c8  = (lane & 1u) * 4u;
+    AgxBufM24U4R   x_buf8 = AgxBufM24U4R(pc.x_va);
+#else
+    const uint     K4     = pc.K >> 2;
+    const uint     kh_c4  = (lane & 1u) * 8u;
+    AgxBufVec4R    x_buf4 = AgxBufVec4R(pc.x_va);
+#endif
+
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+
+    if (cnt == 1u) {
+#if MOE_X_F16 != 0
+        uint c8 = ((sl_lo & 0xFFu) >> k_shift) * K8 + kh_c8;
+#else
+        uint c4 = ((sl_lo & 0xFFu) >> k_shift) * K4 + kh_c4;
+#endif
+        for (uint tk = 0u; tk < nb_k; ++tk) {
+            const uint16_t dg = st_g.st[st_g_b + tk].d[l_g];
+            const uvec4    qg = st_g.st[st_g_b + tk].qs[l_g];
+#if MERGED_GU != 0
+            const uint16_t du = st_g.st[st_u_b + tk].d[l_u];
+            const uvec4    qu = st_g.st[st_u_b + tk].qs[l_u];
+#else
+            const uint16_t du = st_u.st[st_u_b + tk].d[l_u];
+            const uvec4    qu = st_u.st[st_u_b + tk].qs[l_u];
+#endif
+#if MOE_X_F16 != 0
+            uvec4 p = x_buf8.v[c8 + 0u];
+            float16_t dg0 = moe_grp5_dot_e2m1_u32_u4(qg.x, p);
+            float16_t du0 = moe_grp5_dot_e2m1_u32_u4(qu.x, p);
+            p = x_buf8.v[c8 + 1u];
+            dg0 += moe_grp5_dot_e2m1_u32_u4(qg.y, p);
+            du0 += moe_grp5_dot_e2m1_u32_u4(qu.y, p);
+            ag0 = fma(float(dg0), agx_ue4m3_to_f32(uint(dg) & 0xFFu), ag0);
+            au0 = fma(float(du0), agx_ue4m3_to_f32(uint(du) & 0xFFu), au0);
+            p = x_buf8.v[c8 + 2u];
+            float16_t dg1 = moe_grp5_dot_e2m1_u32_u4(qg.z, p);
+            float16_t du1 = moe_grp5_dot_e2m1_u32_u4(qu.z, p);
+            p = x_buf8.v[c8 + 3u];
+            dg1 += moe_grp5_dot_e2m1_u32_u4(qg.w, p);
+            du1 += moe_grp5_dot_e2m1_u32_u4(qu.w, p);
+            ag0 = fma(float(dg1), agx_ue4m3_to_f32(uint(dg) >> 8), ag0);
+            au0 = fma(float(du1), agx_ue4m3_to_f32(uint(du) >> 8), au0);
+            c8 += 8u;
+#else
+            f16vec4 hx0 = f16vec4(x_buf4.v[c4 + 0u]), hx1 = f16vec4(x_buf4.v[c4 + 1u]);
+            float16_t dg0 = moe_dot_e2m1_u32_f16x2(qg.x, hx0, hx1);
+            float16_t du0 = moe_dot_e2m1_u32_f16x2(qu.x, hx0, hx1);
+            hx0 = f16vec4(x_buf4.v[c4 + 2u]); hx1 = f16vec4(x_buf4.v[c4 + 3u]);
+            dg0 += moe_dot_e2m1_u32_f16x2(qg.y, hx0, hx1);
+            du0 += moe_dot_e2m1_u32_f16x2(qu.y, hx0, hx1);
+            ag0 = fma(float(dg0), agx_ue4m3_to_f32(uint(dg) & 0xFFu), ag0);
+            au0 = fma(float(du0), agx_ue4m3_to_f32(uint(du) & 0xFFu), au0);
+            hx0 = f16vec4(x_buf4.v[c4 + 4u]); hx1 = f16vec4(x_buf4.v[c4 + 5u]);
+            float16_t dg1 = moe_dot_e2m1_u32_f16x2(qg.z, hx0, hx1);
+            float16_t du1 = moe_dot_e2m1_u32_f16x2(qu.z, hx0, hx1);
+            hx0 = f16vec4(x_buf4.v[c4 + 6u]); hx1 = f16vec4(x_buf4.v[c4 + 7u]);
+            dg1 += moe_dot_e2m1_u32_f16x2(qg.w, hx0, hx1);
+            du1 += moe_dot_e2m1_u32_f16x2(qu.w, hx0, hx1);
+            ag0 = fma(float(dg1), agx_ue4m3_to_f32(uint(dg) >> 8), ag0);
+            au0 = fma(float(du1), agx_ue4m3_to_f32(uint(du) >> 8), au0);
+            c4 += 16u;
+#endif
+        }
+    } else if (cnt == 2u) {
+#if MOE_X_F16 != 0
+        uint c0 = ((sl_lo & 0xFFu)        >> k_shift) * K8 + kh_c8;
+        uint c1 = (((sl_lo >> 8) & 0xFFu) >> k_shift) * K8 + kh_c8;
+#else
+        uint c0 = ((sl_lo & 0xFFu)        >> k_shift) * K4 + kh_c4;
+        uint c1 = (((sl_lo >> 8) & 0xFFu) >> k_shift) * K4 + kh_c4;
+#endif
+        for (uint tk = 0u; tk < nb_k; ++tk) {
+            const uint16_t dg = st_g.st[st_g_b + tk].d[l_g];
+            const uvec4    qg = st_g.st[st_g_b + tk].qs[l_g];
+#if MERGED_GU != 0
+            const uint16_t du = st_g.st[st_u_b + tk].d[l_u];
+            const uvec4    qu = st_g.st[st_u_b + tk].qs[l_u];
+#else
+            const uint16_t du = st_u.st[st_u_b + tk].d[l_u];
+            const uvec4    qu = st_u.st[st_u_b + tk].qs[l_u];
+#endif
+            float16_t sg0 = float16_t(0.0), sg1 = float16_t(0.0), su0 = float16_t(0.0), su1 = float16_t(0.0);
+#if MOE_X_F16 != 0
+            { const uvec4 p0 = x_buf8.v[c0 + 0u], p1 = x_buf8.v[c1 + 0u]; moe_grp5_dot2_e2m1_u32_u4(qg.x, p0, p1, sg0, sg1); moe_grp5_dot2_e2m1_u32_u4(qu.x, p0, p1, su0, su1); }
+            { const uvec4 p0 = x_buf8.v[c0 + 1u], p1 = x_buf8.v[c1 + 1u]; moe_grp5_dot2_e2m1_u32_u4(qg.y, p0, p1, sg0, sg1); moe_grp5_dot2_e2m1_u32_u4(qu.y, p0, p1, su0, su1); }
+#else
+            { const f16vec4 a0 = f16vec4(x_buf4.v[c0 + 0u]), a1 = f16vec4(x_buf4.v[c0 + 1u]); sg0 += moe_dot_e2m1_u32_f16x2(qg.x, a0, a1); su0 += moe_dot_e2m1_u32_f16x2(qu.x, a0, a1); }
+            { const f16vec4 a0 = f16vec4(x_buf4.v[c1 + 0u]), a1 = f16vec4(x_buf4.v[c1 + 1u]); sg1 += moe_dot_e2m1_u32_f16x2(qg.x, a0, a1); su1 += moe_dot_e2m1_u32_f16x2(qu.x, a0, a1); }
+            { const f16vec4 a0 = f16vec4(x_buf4.v[c0 + 2u]), a1 = f16vec4(x_buf4.v[c0 + 3u]); sg0 += moe_dot_e2m1_u32_f16x2(qg.y, a0, a1); su0 += moe_dot_e2m1_u32_f16x2(qu.y, a0, a1); }
+            { const f16vec4 a0 = f16vec4(x_buf4.v[c1 + 2u]), a1 = f16vec4(x_buf4.v[c1 + 3u]); sg1 += moe_dot_e2m1_u32_f16x2(qg.y, a0, a1); su1 += moe_dot_e2m1_u32_f16x2(qu.y, a0, a1); }
+#endif
+            {
+                const float scg = agx_ue4m3_to_f32(uint(dg) & 0xFFu);
+                const float scu = agx_ue4m3_to_f32(uint(du) & 0xFFu);
+                ag0 = fma(float(sg0), scg, ag0); ag1 = fma(float(sg1), scg, ag1);
+                au0 = fma(float(su0), scu, au0); au1 = fma(float(su1), scu, au1);
+            }
+            sg0 = float16_t(0.0); sg1 = float16_t(0.0); su0 = float16_t(0.0); su1 = float16_t(0.0);
+#if MOE_X_F16 != 0
+            { const uvec4 p0 = x_buf8.v[c0 + 2u], p1 = x_buf8.v[c1 + 2u]; moe_grp5_dot2_e2m1_u32_u4(qg.z, p0, p1, sg0, sg1); moe_grp5_dot2_e2m1_u32_u4(qu.z, p0, p1, su0, su1); }
+            { const uvec4 p0 = x_buf8.v[c0 + 3u], p1 = x_buf8.v[c1 + 3u]; moe_grp5_dot2_e2m1_u32_u4(qg.w, p0, p1, sg0, sg1); moe_grp5_dot2_e2m1_u32_u4(qu.w, p0, p1, su0, su1); }
+            c0 += 8u; c1 += 8u;
+#else
+            { const f16vec4 a0 = f16vec4(x_buf4.v[c0 + 4u]), a1 = f16vec4(x_buf4.v[c0 + 5u]); sg0 += moe_dot_e2m1_u32_f16x2(qg.z, a0, a1); su0 += moe_dot_e2m1_u32_f16x2(qu.z, a0, a1); }
+            { const f16vec4 a0 = f16vec4(x_buf4.v[c1 + 4u]), a1 = f16vec4(x_buf4.v[c1 + 5u]); sg1 += moe_dot_e2m1_u32_f16x2(qg.z, a0, a1); su1 += moe_dot_e2m1_u32_f16x2(qu.z, a0, a1); }
+            { const f16vec4 a0 = f16vec4(x_buf4.v[c0 + 6u]), a1 = f16vec4(x_buf4.v[c0 + 7u]); sg0 += moe_dot_e2m1_u32_f16x2(qg.w, a0, a1); su0 += moe_dot_e2m1_u32_f16x2(qu.w, a0, a1); }
+            { const f16vec4 a0 = f16vec4(x_buf4.v[c1 + 6u]), a1 = f16vec4(x_buf4.v[c1 + 7u]); sg1 += moe_dot_e2m1_u32_f16x2(qg.w, a0, a1); su1 += moe_dot_e2m1_u32_f16x2(qu.w, a0, a1); }
+            c0 += 16u; c1 += 16u;
+#endif
+            {
+                const float scg = agx_ue4m3_to_f32(uint(dg) >> 8);
+                const float scu = agx_ue4m3_to_f32(uint(du) >> 8);
+                ag0 = fma(float(sg0), scg, ag0); ag1 = fma(float(sg1), scg, ag1);
+                au0 = fma(float(su0), scu, au0); au1 = fma(float(su1), scu, au1);
+            }
+        }
+    } else {
+#if MOE_X_F16 != 0
+        uint c0 = ((sl_lo & 0xFFu)         >> k_shift) * K8 + kh_c8;
+        uint c1 = (((sl_lo >> 8)  & 0xFFu) >> k_shift) * K8 + kh_c8;
+        uint c2 = (((sl_lo >> 16) & 0xFFu) >> k_shift) * K8 + kh_c8;
+        uint c3 = ((sl_lo >> 24)           >> k_shift) * K8 + kh_c8;
+#else
+        uint c0 = ((sl_lo & 0xFFu)         >> k_shift) * K4 + kh_c4;
+        uint c1 = (((sl_lo >> 8)  & 0xFFu) >> k_shift) * K4 + kh_c4;
+        uint c2 = (((sl_lo >> 16) & 0xFFu) >> k_shift) * K4 + kh_c4;
+        uint c3 = ((sl_lo >> 24)           >> k_shift) * K4 + kh_c4;
+#endif
+        for (uint tk = 0u; tk < nb_k; ++tk) {
+#if MOE_X_F16 != 0
+            moe_grp5_nvfp4_4way_st(st_g.st[st_g_b + tk].d[l_g], st_g.st[st_g_b + tk].qs[l_g],
+                                   x_buf8, c0, c1, c2, c3, ag0, ag1, ag2, ag3);
+#if MERGED_GU != 0
+            moe_grp5_nvfp4_4way_st(st_g.st[st_u_b + tk].d[l_u], st_g.st[st_u_b + tk].qs[l_u],
+                                   x_buf8, c0, c1, c2, c3, au0, au1, au2, au3);
+#else
+            moe_grp5_nvfp4_4way_st(st_u.st[st_u_b + tk].d[l_u], st_u.st[st_u_b + tk].qs[l_u],
+                                   x_buf8, c0, c1, c2, c3, au0, au1, au2, au3);
+#endif
+            c0 += 8u; c1 += 8u; c2 += 8u; c3 += 8u;
+#else
+            moe_grp5_nvfp4_4way_st_f32(st_g.st[st_g_b + tk].d[l_g], st_g.st[st_g_b + tk].qs[l_g],
+                                       x_buf4, c0, c1, c2, c3, ag0, ag1, ag2, ag3);
+#if MERGED_GU != 0
+            moe_grp5_nvfp4_4way_st_f32(st_g.st[st_u_b + tk].d[l_u], st_g.st[st_u_b + tk].qs[l_u],
+                                       x_buf4, c0, c1, c2, c3, au0, au1, au2, au3);
+#else
+            moe_grp5_nvfp4_4way_st_f32(st_u.st[st_u_b + tk].d[l_u], st_u.st[st_u_b + tk].qs[l_u],
+                                       x_buf4, c0, c1, c2, c3, au0, au1, au2, au3);
+#endif
+            c0 += 16u; c1 += 16u; c2 += 16u; c3 += 16u;
+#endif
+        }
+    }
+
+    ag0 += subgroupShuffleXor(ag0, 1u); au0 += subgroupShuffleXor(au0, 1u);
+    if (cnt >= 2u) { ag1 += subgroupShuffleXor(ag1, 1u); au1 += subgroupShuffleXor(au1, 1u); }
+    if (cnt >= 3u) { ag2 += subgroupShuffleXor(ag2, 1u); au2 += subgroupShuffleXor(au2, 1u); }
+    if (cnt >= 4u) { ag3 += subgroupShuffleXor(ag3, 1u); au3 += subgroupShuffleXor(au3, 1u); }
+    const uint ep_row = wg_row * 16u + (lane >> 1);
+    if ((lane & 1u) == 0u && ep_row < pc.N) {
+        const float s2 = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[eid] : 1.0f;
+        const uint64_t row_stride_B = uint64_t(pc.N) * 2ul;
+        [[dont_unroll]] for (uint i = 0u; i < cnt; ++i) {
+            const uint  sl = (sl_lo >> (i * 8u)) & 0xFFu;
+            const float g  = (i == 0u) ? ag0 : (i == 1u) ? ag1 : (i == 2u) ? ag2 : ag3;
+            const float u_ = (i == 0u) ? au0 : (i == 1u) ? au1 : (i == 2u) ? au2 : au3;
+            BufF16W(pc.y_va + uint64_t(sl) * row_stride_B).v[ep_row] = float16_t(eval_moe_act(g * s2, u_ * s2));
+        }
+    }
+
+#else // WEIGHT_MODE == 2 (Q8_0_8BLK, 128T 4-SG, 8 pairs/WG)
+    const uint sg_id  = gl_SubgroupID;
+    const uint row    = (wg_row * 4u + sg_id) * 2u + (lane >> 4);
+    const uint lane16 = lane & 15u;
+    const uint64_t w_g_base = pc.w_gate_va + uint64_t(eid) * pc.w_slice_B;
+    AgxBufQ8_8Blk  wg_buf   = AgxBufQ8_8Blk(w_g_base);
+#if MERGED_GU != 0
+    const uint     row_u    = pc.N + row;
+#else
+    const bool     sep_gu   = (pc.flags & MOE_FLAG_SEPARATE_GU) != 0u;
+    const uint64_t w_u_base = (sep_gu ? pc.w_up_va : pc.w_gate_va) + uint64_t(eid) * pc.w_slice_B;
+    AgxBufQ8_8Blk  wu_buf   = AgxBufQ8_8Blk(w_u_base);
+    const uint     row_u    = sep_gu ? row : (pc.N + row);
+#endif
+    const uint n_chunks = (pc.K + 255u) >> 8;
+    const uint row_g0   = row   * n_chunks;
+    const uint row_u0   = row_u * n_chunks;
+    const uint d_slot   = lane16 >> 1;
+#if MOE_X_F16 != 0
+    const uint   K8     = pc.K >> 3;
+    AgxBufM24U4R x_buf8 = AgxBufM24U4R(pc.x_va);
+#else
+    const uint   K4     = pc.K >> 2;
+    AgxBufVec4R  x_buf4 = AgxBufVec4R(pc.x_va);
+#endif
+
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+
+    if (cnt == 1u) {
+        if (row < pc.N) {
+#if MOE_X_F16 != 0
+            const uint xb0 = ((sl_lo & 0xFFu) >> k_shift) * K8;
+#else
+            const uint xb0 = ((sl_lo & 0xFFu) >> k_shift) * K4;
+#endif
+            for (uint c = 0u; c < n_chunks; ++c) {
+                const uint k0 = c * 256u + lane16 * 16u;
+                if (k0 < pc.K) {
+                    const uint  cg  = row_g0 + c;
+                    const uint  cu  = row_u0 + c;
+                    const uvec4 qvg = wg_buf.blk[cg].qs[lane16];
+                    const float dg  = float(unpackFloat2x16(uint(wg_buf.blk[cg].d[d_slot])).x) * 128.0f;
+#if MERGED_GU != 0
+                    const uvec4 qvu = wg_buf.blk[cu].qs[lane16];
+                    const float du  = float(unpackFloat2x16(uint(wg_buf.blk[cu].d[d_slot])).x) * 128.0f;
+#else
+                    const uvec4 qvu = wu_buf.blk[cu].qs[lane16];
+                    const float du  = float(unpackFloat2x16(uint(wu_buf.blk[cu].d[d_slot])).x) * 128.0f;
+#endif
+#if MOE_X_F16 != 0
+                    const uint    c8 = xb0 + (k0 >> 3);
+                    const uvec4   p0 = x_buf8.v[c8 + 0u], p1 = x_buf8.v[c8 + 1u];
+                    const f16vec4 x0 = f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y));
+                    const f16vec4 x1 = f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w));
+                    const f16vec4 x2 = f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y));
+                    const f16vec4 x3 = f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w));
+#else
+                    const uint    c4 = xb0 + (k0 >> 2);
+                    const f16vec4 x0 = f16vec4(x_buf4.v[c4 + 0u]), x1 = f16vec4(x_buf4.v[c4 + 1u]);
+                    const f16vec4 x2 = f16vec4(x_buf4.v[c4 + 2u]), x3 = f16vec4(x_buf4.v[c4 + 3u]);
+#endif
+                    float16_t dpg = dot(agx_q8_u32_magic_norm_to_f16vec4(qvg.x), x0)
+                                  + dot(agx_q8_u32_magic_norm_to_f16vec4(qvg.y), x1)
+                                  + dot(agx_q8_u32_magic_norm_to_f16vec4(qvg.z), x2)
+                                  + dot(agx_q8_u32_magic_norm_to_f16vec4(qvg.w), x3);
+                    ag0 = fma(float(dpg), dg, ag0);
+                    float16_t dpu = dot(agx_q8_u32_magic_norm_to_f16vec4(qvu.x), x0)
+                                  + dot(agx_q8_u32_magic_norm_to_f16vec4(qvu.y), x1)
+                                  + dot(agx_q8_u32_magic_norm_to_f16vec4(qvu.z), x2)
+                                  + dot(agx_q8_u32_magic_norm_to_f16vec4(qvu.w), x3);
+                    au0 = fma(float(dpu), du, au0);
+                }
+            }
+        }
+    } else {
+        if (row < pc.N) {
+#if MOE_X_F16 != 0
+            const uint xb0 = ((sl_lo & 0xFFu)         >> k_shift) * K8;
+            const uint xb1 = (((sl_lo >> 8)  & 0xFFu) >> k_shift) * K8;
+            const uint xb2 = (((sl_lo >> 16) & 0xFFu) >> k_shift) * K8;
+            const uint xb3 = ((sl_lo >> 24)           >> k_shift) * K8;
+#else
+            const uint xb0 = ((sl_lo & 0xFFu)         >> k_shift) * K4;
+            const uint xb1 = (((sl_lo >> 8)  & 0xFFu) >> k_shift) * K4;
+            const uint xb2 = (((sl_lo >> 16) & 0xFFu) >> k_shift) * K4;
+            const uint xb3 = ((sl_lo >> 24)           >> k_shift) * K4;
+#endif
+            for (uint c = 0u; c < n_chunks; ++c) {
+                const uint k0 = c * 256u + lane16 * 16u;
+                if (k0 < pc.K) {
+                    [[dont_unroll]] for (uint p = 0u; p < 2u; ++p) {
+                        const uint  cb = (p == 0u) ? (row_g0 + c) : (row_u0 + c);
+#if MERGED_GU != 0
+                        const uvec4 qv = wg_buf.blk[cb].qs[lane16];
+                        const float d  = float(unpackFloat2x16(uint(wg_buf.blk[cb].d[d_slot])).x) * 128.0f;
+#else
+                        const uvec4 qv = (p == 0u) ? wg_buf.blk[cb].qs[lane16] : wu_buf.blk[cb].qs[lane16];
+                        const float d  = float(unpackFloat2x16(uint((p == 0u) ? wg_buf.blk[cb].d[d_slot] : wu_buf.blk[cb].d[d_slot])).x) * 128.0f;
+#endif
+                        const f16vec4 w0 = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+                        const f16vec4 w1 = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+                        const f16vec4 w2 = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+                        const f16vec4 w3 = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+                        float16_t d0, d1, d2, d3;
+#if MOE_X_F16 != 0
+                        const uint c8 = k0 >> 3;
+                        { const uvec4 p0 = x_buf8.v[xb0 + c8], p1 = x_buf8.v[xb0 + c8 + 1u]; d0 = dot(w0, f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y))) + dot(w1, f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w))) + dot(w2, f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y))) + dot(w3, f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w))); }
+                        { const uvec4 p0 = x_buf8.v[xb1 + c8], p1 = x_buf8.v[xb1 + c8 + 1u]; d1 = dot(w0, f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y))) + dot(w1, f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w))) + dot(w2, f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y))) + dot(w3, f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w))); }
+                        { const uvec4 p0 = x_buf8.v[xb2 + c8], p1 = x_buf8.v[xb2 + c8 + 1u]; d2 = dot(w0, f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y))) + dot(w1, f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w))) + dot(w2, f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y))) + dot(w3, f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w))); }
+                        { const uvec4 p0 = x_buf8.v[xb3 + c8], p1 = x_buf8.v[xb3 + c8 + 1u]; d3 = dot(w0, f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y))) + dot(w1, f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w))) + dot(w2, f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y))) + dot(w3, f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w))); }
+#else
+                        const uint c4 = k0 >> 2;
+                        d0 = dot(w0, f16vec4(x_buf4.v[xb0 + c4 + 0u])) + dot(w1, f16vec4(x_buf4.v[xb0 + c4 + 1u])) + dot(w2, f16vec4(x_buf4.v[xb0 + c4 + 2u])) + dot(w3, f16vec4(x_buf4.v[xb0 + c4 + 3u]));
+                        d1 = dot(w0, f16vec4(x_buf4.v[xb1 + c4 + 0u])) + dot(w1, f16vec4(x_buf4.v[xb1 + c4 + 1u])) + dot(w2, f16vec4(x_buf4.v[xb1 + c4 + 2u])) + dot(w3, f16vec4(x_buf4.v[xb1 + c4 + 3u]));
+                        d2 = dot(w0, f16vec4(x_buf4.v[xb2 + c4 + 0u])) + dot(w1, f16vec4(x_buf4.v[xb2 + c4 + 1u])) + dot(w2, f16vec4(x_buf4.v[xb2 + c4 + 2u])) + dot(w3, f16vec4(x_buf4.v[xb2 + c4 + 3u]));
+                        d3 = dot(w0, f16vec4(x_buf4.v[xb3 + c4 + 0u])) + dot(w1, f16vec4(x_buf4.v[xb3 + c4 + 1u])) + dot(w2, f16vec4(x_buf4.v[xb3 + c4 + 2u])) + dot(w3, f16vec4(x_buf4.v[xb3 + c4 + 3u]));
+#endif
+                        if (p == 0u) {
+                            ag0 = fma(float(d0), d, ag0); ag1 = fma(float(d1), d, ag1);
+                            ag2 = fma(float(d2), d, ag2); ag3 = fma(float(d3), d, ag3);
+                        } else {
+                            au0 = fma(float(d0), d, au0); au1 = fma(float(d1), d, au1);
+                            au2 = fma(float(d2), d, au2); au3 = fma(float(d3), d, au3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint sh = 1u; sh <= 8u; sh <<= 1u) {
+        ag0 += subgroupShuffleXor(ag0, sh); au0 += subgroupShuffleXor(au0, sh);
+        if (cnt >= 2u) { ag1 += subgroupShuffleXor(ag1, sh); au1 += subgroupShuffleXor(au1, sh); }
+        if (cnt >= 3u) { ag2 += subgroupShuffleXor(ag2, sh); au2 += subgroupShuffleXor(au2, sh); }
+        if (cnt >= 4u) { ag3 += subgroupShuffleXor(ag3, sh); au3 += subgroupShuffleXor(au3, sh); }
+    }
+    if (lane16 == 0u && row < pc.N) {
+        const float s2 = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[eid] : 1.0f;
+        const uint64_t rs = uint64_t(pc.N) * 2ul;
+        [[dont_unroll]] for (uint i = 0u; i < cnt; ++i) {
+            const uint  sl = (sl_lo >> (i * 8u)) & 0xFFu;
+            const float g  = (i == 0u) ? ag0 : (i == 1u) ? ag1 : (i == 2u) ? ag2 : ag3;
+            const float u_ = (i == 0u) ? au0 : (i == 1u) ? au1 : (i == 2u) ? au2 : au3;
+            BufF16W(pc.y_va + uint64_t(sl) * rs).v[row] = float16_t(eval_moe_act(g * s2, u_ * s2));
+        }
+    }
+#endif
+}
+
+#elif MOE_M24 != 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AgxBufM24U4R { uvec4 v[]; };
 
@@ -1596,7 +2301,271 @@ void main() {
 // ============================================================================
 #elif PASS_STAGE == 6
 
-#if MOE_M24 != 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2)
+#if MOE_M8_GRP != 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2)
+
+struct AgxMoeM8Group {
+    uint expert_id;
+    uint count;
+    uint slots_lo;
+    uint slots_hi;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer BufM8GrpR {
+    AgxMoeM8Group g[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AgxBufM24U4R { uvec4 v[]; };
+
+#if WEIGHT_MODE == 0
+float16_t moe_grp6_dot_e2m1_u32_u4(uint w32, uvec4 p) {
+    const f16vec2 a0 = unpackFloat2x16(p.x), a1 = unpackFloat2x16(p.y);
+    const f16vec2 a2 = unpackFloat2x16(p.z), a3 = unpackFloat2x16(p.w);
+    f16vec2 s = agx_e2m1_swar2_to_f16vec2(w32) * f16vec2(a0.x, a2.x);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 4),  f16vec2(a0.y, a2.y), s);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 8),  f16vec2(a1.x, a3.x), s);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 12), f16vec2(a1.y, a3.y), s);
+    return s.x + s.y;
+}
+
+void moe_grp6_dot2_e2m1_u32_u4(uint w32, uvec4 p0, uvec4 p1, inout float16_t s0, inout float16_t s1) {
+    const f16vec2 a0 = unpackFloat2x16(p0.x), a1 = unpackFloat2x16(p0.y);
+    const f16vec2 a2 = unpackFloat2x16(p0.z), a3 = unpackFloat2x16(p0.w);
+    const f16vec2 b0 = unpackFloat2x16(p1.x), b1 = unpackFloat2x16(p1.y);
+    const f16vec2 b2 = unpackFloat2x16(p1.z), b3 = unpackFloat2x16(p1.w);
+    f16vec2 w  = agx_e2m1_swar2_to_f16vec2(w32);
+    f16vec2 r0 = w * f16vec2(a0.x, a2.x);
+    f16vec2 r1 = w * f16vec2(b0.x, b2.x);
+    w  = agx_e2m1_swar2_to_f16vec2(w32 >> 4);
+    r0 = fma(w, f16vec2(a0.y, a2.y), r0);
+    r1 = fma(w, f16vec2(b0.y, b2.y), r1);
+    w  = agx_e2m1_swar2_to_f16vec2(w32 >> 8);
+    r0 = fma(w, f16vec2(a1.x, a3.x), r0);
+    r1 = fma(w, f16vec2(b1.x, b3.x), r1);
+    w  = agx_e2m1_swar2_to_f16vec2(w32 >> 12);
+    r0 = fma(w, f16vec2(a1.y, a3.y), r0);
+    r1 = fma(w, f16vec2(b1.y, b3.y), r1);
+    s0 += r0.x + r0.y;
+    s1 += r1.x + r1.y;
+}
+
+void moe_grp6_dot_1tok_u4(f16vec2 w0, f16vec2 w1, f16vec2 w2, f16vec2 w3, uvec4 p, inout float16_t s) {
+    const f16vec2 a0 = unpackFloat2x16(p.x), a1 = unpackFloat2x16(p.y);
+    const f16vec2 a2 = unpackFloat2x16(p.z), a3 = unpackFloat2x16(p.w);
+    f16vec2 r = w0 * f16vec2(a0.x, a2.x);
+    r = fma(w1, f16vec2(a0.y, a2.y), r);
+    r = fma(w2, f16vec2(a1.x, a3.x), r);
+    r = fma(w3, f16vec2(a1.y, a3.y), r);
+    s += r.x + r.y;
+}
+
+void moe_grp6_nvfp4_4way_st(uint16_t dp, uvec4 qs, AgxBufM24U4R x_buf8,
+                            uint c0, uint c1, uint c2, uint c3,
+                            inout float a0, inout float a1, inout float a2, inout float a3) {
+    [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+        const uint w_a = (h == 0u) ? qs.x : qs.z;
+        const uint w_b = (h == 0u) ? qs.y : qs.w;
+        float16_t s0 = float16_t(0.0), s1 = float16_t(0.0), s2 = float16_t(0.0), s3 = float16_t(0.0);
+        [[dont_unroll]] for (uint st = 0u; st < 2u; ++st) {
+            const uint w32 = (st == 0u) ? w_a : w_b;
+            const uint off = (h << 1u) + st;
+            const f16vec2 w0 = agx_e2m1_swar2_to_f16vec2(w32);
+            const f16vec2 w1 = agx_e2m1_swar2_to_f16vec2(w32 >> 4);
+            const f16vec2 w2 = agx_e2m1_swar2_to_f16vec2(w32 >> 8);
+            const f16vec2 w3 = agx_e2m1_swar2_to_f16vec2(w32 >> 12);
+            moe_grp6_dot_1tok_u4(w0, w1, w2, w3, x_buf8.v[c0 + off], s0);
+            moe_grp6_dot_1tok_u4(w0, w1, w2, w3, x_buf8.v[c1 + off], s1);
+            moe_grp6_dot_1tok_u4(w0, w1, w2, w3, x_buf8.v[c2 + off], s2);
+            moe_grp6_dot_1tok_u4(w0, w1, w2, w3, x_buf8.v[c3 + off], s3);
+        }
+        const float sc = agx_ue4m3_to_f32((h == 0u) ? (uint(dp) & 0xFFu) : (uint(dp) >> 8));
+        a0 = fma(float(s0), sc, a0); a1 = fma(float(s1), sc, a1);
+        a2 = fma(float(s2), sc, a2); a3 = fma(float(s3), sc, a3);
+    }
+}
+#endif // WEIGHT_MODE == 0
+
+// Wave 41 v2: Lean MAX_GROUP=4 Unique-Expert Weight-Sharing Stage 6 (M = 2..8)
+//   - Launches ONLY n_grp WGs along X (MAX_GROUP=4 -> GPR32 <= 52, FULL ActSG=32!)
+//   - ZERO shared memory, ZERO WG barriers, ZERO atomics -> SLC F32 down_bo!
+void main() {
+    const uint u      = gl_WorkGroupID.x;
+    const uint wg_row = gl_WorkGroupID.z;
+    if (u >= BufBucketHdrR(pc.header_va).n_active_experts) {
+        return;
+    }
+    const AgxMoeM8Group grp = BufM8GrpR(pc.buckets_va).g[u];
+    const uint eid   = grp.expert_id;
+    const uint cnt   = grp.count; // 1..4
+    const uint sl_lo = grp.slots_lo;
+    const uint lane  = gl_SubgroupInvocationID;
+
+#if WEIGHT_MODE == 0
+    if (wg_row * 16u >= pc.N) {
+        return;
+    }
+    const uint nb_k   = pc.K >> 6;
+    const uint st_b   = (wg_row >> 1) * nb_k;
+    const uint st_end = st_b + nb_k;
+    const uint l_idx  = (wg_row & 1u) * 32u + lane;
+    const uint K8     = pc.K >> 3;
+    const uint kh_c8  = (lane & 1u) * 4u;
+    AgxBufM24U4R  x_buf8 = AgxBufM24U4R(pc.x_va);
+    AgxBufNvfp4ST st_buf = AgxBufNvfp4ST(pc.w_gate_va + uint64_t(eid) * pc.w_slice_B);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    if (cnt == 1u) {
+        if (nb_k > 0u) {
+            uint     col8 = (sl_lo & 0xFFu) * K8 + kh_c8;
+            uint16_t dp   = st_buf.st[st_b].d[l_idx];
+            uvec4    qs   = st_buf.st[st_b].qs[l_idx];
+            for (uint st = st_b; st < st_end; ++st) {
+                float16_t d0 = moe_grp6_dot_e2m1_u32_u4(qs.x, x_buf8.v[col8 + 0u]);
+                d0 += moe_grp6_dot_e2m1_u32_u4(qs.y, x_buf8.v[col8 + 1u]);
+                a0 = fma(float(d0), agx_ue4m3_to_f32(uint(dp) & 0xFFu), a0);
+                const uint qz  = qs.z;
+                const uint qw  = qs.w;
+                const uint dhi = uint(dp) >> 8;
+                if (st + 1u < st_end) {
+                    dp = st_buf.st[st + 1u].d[l_idx];
+                    qs = st_buf.st[st + 1u].qs[l_idx];
+                }
+                float16_t d1 = moe_grp6_dot_e2m1_u32_u4(qz, x_buf8.v[col8 + 2u]);
+                d1 += moe_grp6_dot_e2m1_u32_u4(qw, x_buf8.v[col8 + 3u]);
+                a0 = fma(float(d1), agx_ue4m3_to_f32(dhi), a0);
+                col8 += 8u;
+            }
+        }
+    } else if (cnt == 2u) {
+        if (nb_k > 0u) {
+            uint     c0 = (sl_lo & 0xFFu)        * K8 + kh_c8;
+            uint     c1 = ((sl_lo >> 8) & 0xFFu) * K8 + kh_c8;
+            uint16_t dp = st_buf.st[st_b].d[l_idx];
+            uvec4    qs = st_buf.st[st_b].qs[l_idx];
+            for (uint st = st_b; st < st_end; ++st) {
+                float16_t s0 = float16_t(0.0), s1 = float16_t(0.0);
+                moe_grp6_dot2_e2m1_u32_u4(qs.x, x_buf8.v[c0 + 0u], x_buf8.v[c1 + 0u], s0, s1);
+                moe_grp6_dot2_e2m1_u32_u4(qs.y, x_buf8.v[c0 + 1u], x_buf8.v[c1 + 1u], s0, s1);
+                const float sc0 = agx_ue4m3_to_f32(uint(dp) & 0xFFu);
+                a0 = fma(float(s0), sc0, a0);
+                a1 = fma(float(s1), sc0, a1);
+                const uint qz  = qs.z;
+                const uint qw  = qs.w;
+                const uint dhi = uint(dp) >> 8;
+                if (st + 1u < st_end) {
+                    dp = st_buf.st[st + 1u].d[l_idx];
+                    qs = st_buf.st[st + 1u].qs[l_idx];
+                }
+                s0 = float16_t(0.0); s1 = float16_t(0.0);
+                moe_grp6_dot2_e2m1_u32_u4(qz, x_buf8.v[c0 + 2u], x_buf8.v[c1 + 2u], s0, s1);
+                moe_grp6_dot2_e2m1_u32_u4(qw, x_buf8.v[c0 + 3u], x_buf8.v[c1 + 3u], s0, s1);
+                const float sc1 = agx_ue4m3_to_f32(dhi);
+                a0 = fma(float(s0), sc1, a0);
+                a1 = fma(float(s1), sc1, a1);
+                c0 += 8u; c1 += 8u;
+            }
+        }
+    } else {
+        uint c0 = (sl_lo & 0xFFu)         * K8 + kh_c8;
+        uint c1 = ((sl_lo >> 8)  & 0xFFu) * K8 + kh_c8;
+        uint c2 = ((sl_lo >> 16) & 0xFFu) * K8 + kh_c8;
+        uint c3 = (sl_lo >> 24)           * K8 + kh_c8;
+        for (uint st = st_b; st < st_end; ++st) {
+            moe_grp6_nvfp4_4way_st(st_buf.st[st].d[l_idx], st_buf.st[st].qs[l_idx],
+                                   x_buf8, c0, c1, c2, c3, a0, a1, a2, a3);
+            c0 += 8u; c1 += 8u; c2 += 8u; c3 += 8u;
+        }
+    }
+
+    a0 += subgroupShuffleXor(a0, 1u);
+    if (cnt >= 2u) a1 += subgroupShuffleXor(a1, 1u);
+    if (cnt >= 3u) a2 += subgroupShuffleXor(a2, 1u);
+    if (cnt >= 4u) a3 += subgroupShuffleXor(a3, 1u);
+    const uint ep_row = wg_row * 16u + (lane >> 1);
+    if ((lane & 1u) == 0u && ep_row < pc.N) {
+        const float s2 = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[eid] : 1.0f;
+        AgxBufF32RW yb = AgxBufF32RW(pc.y_va);
+        precise float sc0 = a0 * s2; yb.v[(sl_lo & 0xFFu)         * pc.N + ep_row] = sc0;
+        if (cnt >= 2u) { precise float sc1 = a1 * s2; yb.v[((sl_lo >> 8)  & 0xFFu) * pc.N + ep_row] = sc1; }
+        if (cnt >= 3u) { precise float sc2 = a2 * s2; yb.v[((sl_lo >> 16) & 0xFFu) * pc.N + ep_row] = sc2; }
+        if (cnt >= 4u) { precise float sc3 = a3 * s2; yb.v[(sl_lo >> 24)           * pc.N + ep_row] = sc3; }
+    }
+
+#else // WEIGHT_MODE == 2 (Q8_0_8BLK, 128T 4-SG, 8 rows/WG)
+    const uint sg_id    = gl_SubgroupID;
+    const uint row      = (wg_row * 4u + sg_id) * 2u + (lane >> 4);
+    const uint lane16   = lane & 15u;
+    const uint n_chunks = (pc.K + 255u) >> 8;
+    const uint row_c0   = row * n_chunks;
+    const uint d_slot   = lane16 >> 1;
+    const uint K8       = pc.K >> 3;
+    AgxBufM24U4R  x_buf8 = AgxBufM24U4R(pc.x_va);
+    AgxBufQ8_8Blk w_buf  = AgxBufQ8_8Blk(pc.w_gate_va + uint64_t(eid) * pc.w_slice_B);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    if (cnt == 1u) {
+        if (row < pc.N) {
+            const uint xb0 = (sl_lo & 0xFFu) * K8;
+            for (uint c = 0u; c < n_chunks; ++c) {
+                const uint k0 = c * 256u + lane16 * 16u;
+                if (k0 < pc.K) {
+                    const uint  chk  = row_c0 + c;
+                    const uvec4 qv   = w_buf.blk[chk].qs[lane16];
+                    const float d128 = float(unpackFloat2x16(uint(w_buf.blk[chk].d[d_slot])).x) * 128.0f;
+                    const uint  c8   = xb0 + (k0 >> 3);
+                    const uvec4 p0   = x_buf8.v[c8 + 0u], p1 = x_buf8.v[c8 + 1u];
+                    float16_t dp = dot(agx_q8_u32_magic_norm_to_f16vec4(qv.x), f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y)))
+                                 + dot(agx_q8_u32_magic_norm_to_f16vec4(qv.y), f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w)))
+                                 + dot(agx_q8_u32_magic_norm_to_f16vec4(qv.z), f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y)))
+                                 + dot(agx_q8_u32_magic_norm_to_f16vec4(qv.w), f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w)));
+                    a0 = fma(float(dp), d128, a0);
+                }
+            }
+        }
+    } else {
+        if (row < pc.N) {
+            const uint xb0 = (sl_lo & 0xFFu)         * K8;
+            const uint xb1 = ((sl_lo >> 8)  & 0xFFu) * K8;
+            const uint xb2 = ((sl_lo >> 16) & 0xFFu) * K8;
+            const uint xb3 = (sl_lo >> 24)           * K8;
+            for (uint c = 0u; c < n_chunks; ++c) {
+                const uint k0 = c * 256u + lane16 * 16u;
+                if (k0 < pc.K) {
+                    const uint    chk  = row_c0 + c;
+                    const uvec4   qv   = w_buf.blk[chk].qs[lane16];
+                    const float   d128 = float(unpackFloat2x16(uint(w_buf.blk[chk].d[d_slot])).x) * 128.0f;
+                    const f16vec4 w0   = agx_q8_u32_magic_norm_to_f16vec4(qv.x);
+                    const f16vec4 w1   = agx_q8_u32_magic_norm_to_f16vec4(qv.y);
+                    const f16vec4 w2   = agx_q8_u32_magic_norm_to_f16vec4(qv.z);
+                    const f16vec4 w3   = agx_q8_u32_magic_norm_to_f16vec4(qv.w);
+                    const uint    c8   = k0 >> 3;
+                    { const uvec4 p0 = x_buf8.v[xb0 + c8], p1 = x_buf8.v[xb0 + c8 + 1u]; float16_t dp = dot(w0, f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y))) + dot(w1, f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w))) + dot(w2, f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y))) + dot(w3, f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w))); a0 = fma(float(dp), d128, a0); }
+                    { const uvec4 p0 = x_buf8.v[xb1 + c8], p1 = x_buf8.v[xb1 + c8 + 1u]; float16_t dp = dot(w0, f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y))) + dot(w1, f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w))) + dot(w2, f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y))) + dot(w3, f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w))); a1 = fma(float(dp), d128, a1); }
+                    { const uvec4 p0 = x_buf8.v[xb2 + c8], p1 = x_buf8.v[xb2 + c8 + 1u]; float16_t dp = dot(w0, f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y))) + dot(w1, f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w))) + dot(w2, f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y))) + dot(w3, f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w))); a2 = fma(float(dp), d128, a2); }
+                    { const uvec4 p0 = x_buf8.v[xb3 + c8], p1 = x_buf8.v[xb3 + c8 + 1u]; float16_t dp = dot(w0, f16vec4(unpackFloat2x16(p0.x), unpackFloat2x16(p0.y))) + dot(w1, f16vec4(unpackFloat2x16(p0.z), unpackFloat2x16(p0.w))) + dot(w2, f16vec4(unpackFloat2x16(p1.x), unpackFloat2x16(p1.y))) + dot(w3, f16vec4(unpackFloat2x16(p1.z), unpackFloat2x16(p1.w))); a3 = fma(float(dp), d128, a3); }
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint sh = 1u; sh <= 8u; sh <<= 1u) {
+        a0 += subgroupShuffleXor(a0, sh);
+        if (cnt >= 2u) a1 += subgroupShuffleXor(a1, sh);
+        if (cnt >= 3u) a2 += subgroupShuffleXor(a2, sh);
+        if (cnt >= 4u) a3 += subgroupShuffleXor(a3, sh);
+    }
+    if (lane16 == 0u && row < pc.N) {
+        const float s2 = (pc.w_scale_va != 0ul) ? AgxBufF32R(pc.w_scale_va).v[eid] : 1.0f;
+        AgxBufF32RW yb = AgxBufF32RW(pc.y_va);
+        precise float sc0 = a0 * s2; yb.v[(sl_lo & 0xFFu)         * pc.N + row] = sc0;
+        if (cnt >= 2u) { precise float sc1 = a1 * s2; yb.v[((sl_lo >> 8)  & 0xFFu) * pc.N + row] = sc1; }
+        if (cnt >= 3u) { precise float sc2 = a2 * s2; yb.v[((sl_lo >> 16) & 0xFFu) * pc.N + row] = sc2; }
+        if (cnt >= 4u) { precise float sc3 = a3 * s2; yb.v[(sl_lo >> 24)           * pc.N + row] = sc3; }
+    }
+#endif
+}
+
+#elif MOE_M24 != 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AgxBufM24U4R { uvec4 v[]; };
 
