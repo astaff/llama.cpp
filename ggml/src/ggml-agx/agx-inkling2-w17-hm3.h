@@ -2,6 +2,7 @@
 
 #include "agx-cdm.h"
 #include "agx-compiler.h"
+#include "agx-m48-shaders.h"
 #include "kernels/agx_inkling2_w4.h"
 
 #include <cstdint>
@@ -33,6 +34,8 @@ struct agx_w17_hm3_kernels {
     const agx_kernel * k_stage3_rtr[6] = {};      // [m_bkt]:    Router GEMM (128 WGs x 128T; M=1 fuses Bitonic Top-8!)
     const agx_kernel * k_stage3_rtr_m1_w43 = nullptr; // Wave 43: M=1 64-WG x 512T Router + 1-barrier Top-8
     const agx_kernel * k_stage3_rtr_m1_w46 = nullptr; // Wave 46: M=1 64-WG x 256T Router + Top-8 (-1 barrier!)
+    const agx_kernel * k_stage3_rtr_m4_w50 = nullptr; // Wave 50: M=2..4 64-WG x 256T scalar-reg single-wave Router
+    const agx_kernel * k_stage3_rtr_m8_w50 = nullptr; // Wave 50: M=5..8 64-WG x 256T scalar-reg single-wave Router
     const agx_kernel * k_stage3_top8   = nullptr; //             Bitonic Top-8 + 9-WG WAR-safe cell_va[2] rollback
     bool               compiled        = false;
     bool               ok              = false;
@@ -91,6 +94,18 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     k->k_stage3_rtr[5] = compile_hm3("agx_w17_hm3_s3_rtr_m8",  3, 0, 8);
     k->k_stage3_rtr_m1_w43 = compile_hm3("agx_w43_hm3_s3_rtr_m1",  7, 0, 1);
     k->k_stage3_rtr_m1_w46 = compile_hm3("agx_w46_hm3_s3_rtr_m1", 12, 0, 1);
+    {
+        agx_compile_opts o4;
+        o4.is_hot_kernel     = true;
+        o4.strict_zero_spill = true;
+        o4.defines.emplace_back("BATCH_M=4");
+        k->k_stage3_rtr_m4_w50 = agx_compiler_compile_glsl(comp, "agx_w50_hm3_s3_rtr_m4_v2", k_agx_w50_hm3_s3_rtr_m28_glsl, o4);
+        agx_compile_opts o8;
+        o8.is_hot_kernel     = true;
+        o8.strict_zero_spill = true;
+        o8.defines.emplace_back("BATCH_M=8");
+        k->k_stage3_rtr_m8_w50 = agx_compiler_compile_glsl(comp, "agx_w50_hm3_s3_rtr_m8_v2", k_agx_w50_hm3_s3_rtr_m28_glsl, o8);
+    }
     k->k_stage3_top8   = compile_hm3("agx_w17_hm3_s3_top8_rb", 4, 0, 0);
 
     k->ok = k->k_stage0[0] && k->k_stage0[1] &&
@@ -238,6 +253,14 @@ static inline bool agx_w17_hm3_dispatch(
         ppc.n_wg = 64u;
         if (!agx_cdm_dispatch(stream, k_rtr,
                               64u, 1u, 1u, &ppc, sizeof(ppc), post_barrier)) {
+            return false;
+        }
+    } else if (!fuse_m1 && M >= 2u && ((agx_w50_m48_mask() & 0x08u) != 0u) &&
+               ((M <= 4u) ? kernels->k_stage3_rtr_m4_w50 : kernels->k_stage3_rtr_m8_w50) != nullptr) {
+        const agx_kernel * k_rtr_w50 = (M <= 4u) ? kernels->k_stage3_rtr_m4_w50 : kernels->k_stage3_rtr_m8_w50;
+        ppc.n_wg = 64u;
+        if (!agx_cdm_dispatch(stream, k_rtr_w50,
+                              64u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
     } else {

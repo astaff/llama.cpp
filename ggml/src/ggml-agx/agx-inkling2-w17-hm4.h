@@ -24,6 +24,7 @@
 
 #include "agx-cdm.h"
 #include "agx-compiler.h"
+#include "agx-m48-shaders.h"
 #include "kernels/agx_inkling2_w4.h"
 
 #include <cstdint>
@@ -38,6 +39,8 @@ struct agx_w17_hm4_kernels {
     const agx_kernel * k_stage2[5]    = {};      // HM4_STAGE=2, HAS_LOOP=1, [0:M==1, 1:M<=3, 2:M==4, 3:M==5, 4:M=6..8]
     const agx_kernel * k_stage2_m1_w43 = nullptr; // Wave 43: HM4_STAGE=7 192-WG x 256T uvec4 zero-loop 3x ctrl_down
     const agx_kernel * k_stage2_m1_w46 = nullptr; // Wave 46: HM4_STAGE=12 96-WG x 256T 2-row single-wave 3x ctrl_down
+    const agx_kernel * k_stage2_m4_w50 = nullptr; // Wave 50: M=2..4 96-WG x 256T 2-row scalar-reg 3x ctrl_down
+    const agx_kernel * k_stage2_m8_w50 = nullptr; // Wave 50: M=5..8 96-WG x 256T 2-row scalar-reg 3x ctrl_down
     const agx_kernel * k_stage3      = nullptr; // HM4_STAGE=3, HAS_LOOP=1 (Wave 30: 216-WG x 256T 40-core 3x ctrl_up_mix)
     const agx_kernel * k_stage3_m1   = nullptr; // HM4_STAGE=3, HAS_LOOP=1, BATCH_M=1 (Wave 38B: fused 3x ctrl_up_mix + last-WG RMSNorm)
     const agx_kernel * k_stage3_m1_w43 = nullptr; // Wave 43: HM4_STAGE=8 216-WG x 256T uvec4 fused 3x ctrl_up_mix + RMSNorm
@@ -80,6 +83,18 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
     k->k_stage2[4]  = compile_variant("agx_w17_hm4_s2_m8",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=8" });
     k->k_stage2_m1_w43 = compile_variant("agx_w43_hm4_s2_m1",     { "HM4_STAGE=7",  "HAS_LOOP=1", "BATCH_M=1" });
     k->k_stage2_m1_w46 = compile_variant("agx_w46_hm4_s2_m1",     { "HM4_STAGE=12", "HAS_LOOP=1", "BATCH_M=1" });
+    {
+        agx_compile_opts o4;
+        o4.is_hot_kernel     = true;
+        o4.strict_zero_spill = true;
+        o4.defines.emplace_back("BATCH_M=4");
+        k->k_stage2_m4_w50 = agx_compiler_compile_glsl(comp, "agx_w50_hm4_s2_m4_v2", k_agx_w50_hm4_s2_m28_glsl, o4);
+        agx_compile_opts o8;
+        o8.is_hot_kernel     = true;
+        o8.strict_zero_spill = true;
+        o8.defines.emplace_back("BATCH_M=8");
+        k->k_stage2_m8_w50 = agx_compiler_compile_glsl(comp, "agx_w50_hm4_s2_m8_v2", k_agx_w50_hm4_s2_m28_glsl, o8);
+    }
     k->k_stage3      = compile_variant("agx_w30_hm4_s3_up216",    { "HM4_STAGE=3", "HAS_LOOP=1" });
     k->k_stage3_m1   = compile_variant("agx_w38_hm4_s3_up216_m1", { "HM4_STAGE=3", "HAS_LOOP=1", "BATCH_M=1" });
     k->k_stage3_m1_w43 = compile_variant("agx_w43_hm4_s3_up216_m1", { "HM4_STAGE=8",  "HAS_LOOP=1", "BATCH_M=1" });
@@ -221,12 +236,17 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
         return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
     }();
 
-    // Stage 2: 3x ctrl_down (Wave 46 Bit 6: 96-WG x 256T 2-row single wave!)
+    // Stage 2: 3x ctrl_down (Wave 46 Bit 6 M=1 / Wave 50 Bit 3 M=2..8: 96-WG x 256T 2-row single wave!)
     const uint32_t m_bkt = (M <= 1u) ? 0u : ((M <= 3u) ? 1u : ((M == 4u) ? 2u : ((M == 5u) ? 3u : 4u)));
     const bool use_w46_s2 = fuse_m1 && ((w46_mask & 0x40u) != 0u) && (k->k_stage2_m1_w46 != nullptr);
-    const uint32_t s2_wg  = use_w46_s2 ? 96u : 192u;
+    const agx_kernel * k_s2_w50 = (M <= 4u) ? k->k_stage2_m4_w50 : k->k_stage2_m8_w50;
+    const bool use_w50_s2 = !fuse_m1 && (M >= 2u) && ((agx_w50_m48_mask() & 0x08u) != 0u) && (k_s2_w50 != nullptr);
+    const uint32_t s2_wg  = (use_w46_s2 || use_w50_s2) ? 96u : 192u;
+    const agx_kernel * k_s2_sel = use_w46_s2 ? k->k_stage2_m1_w46
+                                : (use_w50_s2 ? k_s2_w50
+                                : (use_w43_ctrl ? k->k_stage2_m1_w43 : k->k_stage2[m_bkt]));
     ppc.n_wg = s2_wg;
-    if (!agx_cdm_dispatch(stream, use_w46_s2 ? k->k_stage2_m1_w46 : (use_w43_ctrl ? k->k_stage2_m1_w43 : k->k_stage2[m_bkt]),
+    if (!agx_cdm_dispatch(stream, k_s2_sel,
                           s2_wg, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
         return false;
     }

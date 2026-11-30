@@ -3070,6 +3070,10 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w43_swa_rel_mask_m1         = nullptr;
     const agx_kernel * k_w12_rel_bias_table_m        = nullptr;
     const agx_kernel * k_w45_rel_bias_table_m1       = nullptr;
+    const agx_kernel * k_w50_rel_bias_table_m28      = nullptr;
+    const agx_kernel * k_w50_swa_rel_mask_m28        = nullptr;
+    const agx_kernel * k_w50_nvfp4_wo_m58_mma_f16    = nullptr;
+    const agx_kernel * k_w50_nvfp4_lm_softcap_m28_mma_f16 = nullptr;
     const agx_kernel * k_w15_greedy_argmax           = nullptr;
     const agx_kernel * k_w39_nvfp4_wo_m1_f16         = nullptr;
     const agx_kernel * k_w44_nvfp4_wo_288x64_m1_f16  = nullptr;
@@ -3464,6 +3468,25 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
     eng->k_w43_swa_rel_mask_m1       = compile_inline("agx_w43_swa_rel_mask_m1",     k_glsl_w43_swa_rel_mask_m1);
     eng->k_w12_rel_bias_table_m      = compile_inline("agx_w12_rel_bias_table_m",    k_glsl_w12_rel_bias_table_m);
     eng->k_w45_rel_bias_table_m1     = compile_inline("agx_w45_rel_bias_table_m1",   k_glsl_w45_rel_bias_table_m1);
+    eng->k_w50_rel_bias_table_m28    = compile_inline("agx_w50_rel_bias_table_m28",  k_agx_w50_rel_bias_table_m28_glsl);
+    eng->k_w50_swa_rel_mask_m28      = compile_inline("agx_w50_swa_rel_mask_m28",    k_agx_w50_swa_rel_mask_m28_glsl);
+    {
+        agx_compile_opts o_wo;
+        o_wo.is_hot_kernel     = true;
+        o_wo.strict_zero_spill = true;
+        o_wo.defines.emplace_back("WG_N=32");
+        o_wo.defines.emplace_back("SOFTCAP_EPILOGUE=0");
+        eng->k_w50_nvfp4_wo_m58_mma_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w50_nvfp4_wo_m58_mma_f16", k_agx_w50_nvfp4_m8_mma_f16_glsl, o_wo);
+
+        agx_compile_opts o_lm;
+        o_lm.is_hot_kernel     = true;
+        o_lm.strict_zero_spill = true;
+        o_lm.defines.emplace_back("WG_N=64");
+        o_lm.defines.emplace_back("SOFTCAP_EPILOGUE=1");
+        eng->k_w50_nvfp4_lm_softcap_m28_mma_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w50_nvfp4_lm_softcap_m28_mma_f16", k_agx_w50_nvfp4_m8_mma_f16_glsl, o_lm);
+    }
     eng->k_w15_greedy_argmax         = compile_inline("agx_w15b_greedy_argmax",      k_glsl_w15_greedy_argmax);
     eng->k_w39_nvfp4_wo_m1_f16       = compile_inline("agx_w39_nvfp4_wo_m1_f16",     k_glsl_w39_nvfp4_wo_m1_f16);
     eng->k_w44_nvfp4_wo_288x64_m1_f16  = compile_inline("agx_w44_nvfp4_wo_288x64_m1_f16",  k_glsl_w44_nvfp4_wo_288x64_m1_f16);
@@ -8886,6 +8909,12 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                               &rtpc, sizeof(rtpc), AGX_BARRIER_STRONG_USC)) {
                             return false;
                         }
+                    } else if (M >= 2u && M <= 8u && ((agx_w50_m48_mask() & 0x02u) != 0u) && eng->k_w50_rel_bias_table_m28) {
+                        if (!agx_cdm_dispatch(stream, eng->k_w50_rel_bias_table_m28,
+                                              (P.rel_table_len + 127u) / 128u, (M + 1u) / 2u, 24u,
+                                              &rtpc, sizeof(rtpc), AGX_BARRIER_STRONG_USC)) {
+                            return false;
+                        }
                     } else if (!agx_cdm_dispatch(stream, eng->k_w12_rel_bias_table_m,
                                                  (P.rel_table_len + 127u) / 128u, (M + 1u) / 2u, 1u,
                                                  &rtpc, sizeof(rtpc), AGX_BARRIER_STRONG_USC)) {
@@ -8894,6 +8923,12 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 } else if (M == 1u && ((w43_m1_ctrl_mask & 16u) != 0u) && eng->k_w43_swa_rel_mask_m1) {
                     if (!agx_cdm_dispatch(stream, eng->k_w43_swa_rel_mask_m1,
                                           (P.n_kv + 127u) / 128u, 1u, 24u,
+                                          &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
+                } else if (M >= 2u && M <= 8u && ((agx_w50_m48_mask() & 0x02u) != 0u) && eng->k_w50_swa_rel_mask_m28) {
+                    if (!agx_cdm_dispatch(stream, eng->k_w50_swa_rel_mask_m28,
+                                          (P.n_kv + 127u) / 128u, M, 24u,
                                           &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
                         return false;
                     }
@@ -8922,10 +8957,16 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                                 agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D) &&
                                                 (eng->k_w39_nvfp4_wo_m1_f16 != nullptr);
+            const bool         wo_nvfp4_m58   = (M >= 5u && M <= 8u) && ((agx_w50_m48_mask() & 0x01u) != 0u) &&
+                                                (layer.wo->type == GGML_TYPE_NVFP4) &&
+                                                agx_tensor_is_repacked(layer.wo) &&
+                                                (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D) &&
+                                                (eng->k_w50_nvfp4_wo_m58_mma_f16 != nullptr);
             const bool         use_w10_wo_f16 = !use_ctrl_bf16 && wo_q8_3072;
             const bool         use_w31_wo_f16 =  use_ctrl_bf16 && wo_q8_3072 && (k_w31_wo_f16 != nullptr);
             const bool         use_w39_wo_fp4 =  use_ctrl_bf16 && wo_nvfp4_3072;
-            const bool         use_wo_out_f16 = use_w10_wo_f16 || use_w31_wo_f16 || use_w39_wo_fp4;
+            const bool         use_w50_wo_fp4 =  use_ctrl_bf16 && wo_nvfp4_m58;
+            const bool         use_wo_out_f16 = use_w10_wo_f16 || use_w31_wo_f16 || use_w39_wo_fp4 || use_w50_wo_fp4;
             {
                 const uint32_t n_str = G.n_stream;
                 const uint64_t sinks_base_va = need_pack_sinks ? L.sinks_compact : raw_va[3];
@@ -9096,6 +9137,20 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 wpc.N    = D;
                 wpc.K    = 3072u;
                 if (!agx_cdm_dispatch(stream, k_wo_fp4, wo_gx, 1u, 1u,
+                                      &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
+                    return false;
+                }
+            } else if (use_w50_wo_fp4) {
+                agx_w50_nvfp4_mma_push wpc{};
+                wpc.w_va     = agx_tensor_gpu_va(layer.wo);
+                wpc.x_va     = slc->attn_out;
+                wpc.y_va     = L.x_k;
+                wpc.M        = M;
+                wpc.N        = D;
+                wpc.K        = 3072u;
+                wpc.x_stride = 3072u;
+                wpc.y_stride = D;
+                if (!agx_cdm_dispatch(stream, eng->k_w50_nvfp4_wo_m58_mma_f16, (D + 31u) / 32u, 1u, 1u,
                                       &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
@@ -9342,6 +9397,28 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             lpc.softcap     = hp.f_final_logit_softcapping;
             lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
             if (!agx_cdm_dispatch(stream, k_lm_fp4, (hp.n_vocab_unpadded + 63u) / 64u, 1u, 1u,
+                                  &lpc, sizeof(lpc), lm_final_bar)) {
+                return false;
+            }
+            ran_fused_lm_softcap = true;
+        } else if (G.n_out >= 2u && G.n_out <= 8u &&
+                   lm_layout == AGX_WEIGHT_NVFP4_REPACKED && lm_f16_ready &&
+                   (D % 128u) == 0u && ((agx_w50_m48_mask() & 0x01u) != 0u) &&
+                   eng->k_w50_nvfp4_lm_softcap_m28_mma_f16 != nullptr &&
+                   G.result_output_va != 0ull) {
+            // Wave 50 (Bit 0): Fused Direct-FP16 64N x 8M NVFP4 MMA LM Head + Softcap + Vocab Truncation
+            agx_w50_nvfp4_mma_push lpc{};
+            lpc.w_va        = agx_tensor_gpu_va(W.output);
+            lpc.x_va        = lm_in_f16_va;
+            lpc.y_va        = G.result_output_va;
+            lpc.M           = G.n_out;
+            lpc.N           = hp.n_vocab_unpadded;
+            lpc.K           = D;
+            lpc.x_stride    = D;
+            lpc.y_stride    = hp.n_vocab_unpadded;
+            lpc.softcap     = hp.f_final_logit_softcapping;
+            lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
+            if (!agx_cdm_dispatch(stream, eng->k_w50_nvfp4_lm_softcap_m28_mma_f16, (hp.n_vocab_unpadded + 63u) / 64u, 1u, 1u,
                                   &lpc, sizeof(lpc), lm_final_bar)) {
                 return false;
             }

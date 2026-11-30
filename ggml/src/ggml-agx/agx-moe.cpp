@@ -584,24 +584,22 @@ void main() {
     }
 
     BufGrpW grp_b = BufGrpW(pc.groups_va);
-    uint seen_lo = 0u;
-    uint seen_hi = 0u;
-    uint n_uniq  = 0u;
+    uint rem_lo = (n_slots >= 32u) ? 0xFFFFFFFFu : ((1u << n_slots) - 1u);
+    uint rem_hi = (n_slots > 32u)  ? ((n_slots >= 64u) ? 0xFFFFFFFFu : ((1u << (n_slots - 32u)) - 1u)) : 0u;
+    uint n_uniq = 0u;
 
-    for (uint s = 0u; s < n_slots; ++s) {
-        const bool already = (s < 32u) ? (((seen_lo >> s) & 1u) != 0u)
-                                       : (((seen_hi >> (s - 32u)) & 1u) != 0u);
-        if (already) {
-            continue;
-        }
+    while (rem_lo != 0u || rem_hi != 0u) {
+        const uint s = (rem_lo != 0u) ? uint(findLSB(rem_lo)) : (32u + uint(findLSB(rem_hi)));
         const int eid = (s < 32u) ? subgroupBroadcast(e_lo, s) : subgroupBroadcast(e_hi, s - 32u);
         if (eid < 0) {
+            if (s < 32u) rem_lo &= ~(1u << s);
+            else         rem_hi &= ~(1u << (s - 32u));
             continue;
         }
-        uint m_lo = subgroupBallot(e_lo == eid).x;
-        uint m_hi = (n_slots > 32u) ? subgroupBallot(e_hi == eid).x : 0u;
-        seen_lo |= m_lo;
-        seen_hi |= m_hi;
+        uint m_lo = subgroupBallot(e_lo == eid).x & rem_lo;
+        uint m_hi = (n_slots > 32u) ? (subgroupBallot(e_hi == eid).x & rem_hi) : 0u;
+        rem_lo &= ~m_lo;
+        rem_hi &= ~m_hi;
 
         // Peel chunks of up to 4 slots (MAX_GROUP=4 -> GPR32<=56, FULL ActSG=32 on both s5 & s6!)
         while (m_lo != 0u || m_hi != 0u) {
@@ -650,7 +648,7 @@ void main() {
         opts.push_constant_bytes = sizeof(agx_push_moe_group_m8);
         opts.is_hot_kernel       = true;
         opts.strict_zero_spill   = true;
-        r->k_group_m8 = agx_compiler_compile_glsl(r->compiler, "moe_group_m8_w41", k_src, opts);
+        r->k_group_m8 = agx_compiler_compile_glsl(r->compiler, "moe_group_m8_w50", k_src, opts);
     }
     return r->k_group_m8;
 }
@@ -1469,12 +1467,16 @@ bool agx_moe_dispatch_bucket(agx_moe_runner *           r,
 //   - 32T `moe_down_reduce_f32_m8_w41` does exact 0-ULP sequential FP32 wsum!
 // ============================================================================
 
-static bool moe_m8_grp_enabled() {
-    static const bool enabled = []() {
+static bool moe_m8_grp_enabled(uint32_t n_tokens) {
+    static const int env_mode = []() -> int {
         const char * env = std::getenv("GGML_AGX_MOE_M8_GRP");
-        return (env && env[0] == '1');
+        if (!env || !*env) return -1;
+        return (env[0] == '1') ? 1 : 0;
     }();
-    return enabled;
+    if (env_mode >= 0) {
+        return env_mode != 0;
+    }
+    return ((agx_w50_m48_mask() & 0x04u) != 0u) && (n_tokens >= 6u && n_tokens <= 8u);
 }
 
 static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
@@ -1483,7 +1485,7 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
                                     uint64_t                   inter_va,
                                     agx_barrier_mode           post_barrier,
                                     bool *                     out_ok) {
-    if (!moe_m8_grp_enabled() || args.n_tokens < 2u || args.n_tokens > 8u ||
+    if (!moe_m8_grp_enabled(args.n_tokens) || args.n_tokens < 2u || args.n_tokens > 8u ||
         args.post_conv_desc_va != 0ull || (args.n_embd & 3u) != 0u) {
         return false;
     }
