@@ -2410,6 +2410,15 @@ void pf_load_v_2x2tiles(uint64_t v_rva0, uint64_t v_rva1, uint d_sg_base, uint c
 #ifndef W49_PPFA_LOG2
 #define W49_PPFA_LOG2 0
 #endif
+#ifndef PF4_W51
+#define PF4_W51 0
+#endif
+#ifndef PF4_SPEC
+#define PF4_SPEC 0
+#endif
+#ifndef PF4_LOG2
+#define PF4_LOG2 0
+#endif
 
 float pf_compute_invl(bool valid, uint q_row, uint h_q, float M, float L) {
     float ms = 1.0f;
@@ -2419,7 +2428,7 @@ float pf_compute_invl(bool valid, uint q_row, uint h_q, float M, float L) {
         get_sink_info(q_row, h_q, has_sink, eff_sink);
         if (has_sink) {
             float vs = 1.0f;
-#if W49_PPFA_LOG2 == 1
+#if W49_PPFA_LOG2 == 1 || PF4_LOG2 == 1
             const float eff_s2 = eff_sink * 1.4426950408889634f;
             if (eff_s2 > M) { ms = (M > -1.0e30f) ? exp2(M - eff_s2) : 0.0f; }
             else            { vs = exp2(eff_s2 - M); }
@@ -3874,6 +3883,8 @@ void main() {
 
 #else // PASS_MODE == 4
 
+#if PF4_W51 == 0
+
 // ============================================================================
 // Phase 4 (Wave 10 GQA-Grouped Zero-K/V-SRAM 8-SG Split-K Coopmat Verify, D=128):
 //   - grid = (n_head_kv, ceil(M / floor(16/gqa)), n_splits): packs ALL gqa Q-heads
@@ -4334,6 +4345,593 @@ void main() {
         }
     }
 }
+
+#else // PF4_W51 == 1
+
+// ============================================================================
+// Phase 4 Wave 51 Iter 2 (Ultra-Lean <=48-52 GPR32 Split-K Coopmat Verify, D=128):
+//   - Split-K only (n_splits > 1; single-split uses legacy PASS_MODE=4 -> -500 inst!)
+//   - Unified aliased sh4_sp[PF4_BR * 64]:
+//       BR=8  (M=2):    4,096 B -> 4 WGs/core = 32 ActSG
+//       BR=16 (M=3..5): 8,192 B -> 4 WGs/core = 32 ActSG
+//       BR=24 (M=6..8):12,288 B -> 2 WGs/core = 16 ActSG (1x KV read!)
+//   - Streaming Q*K^T (2 Km + 1 Qm) & streaming P*V (k8: 1 v_rva + 2 Vm + 1 Pm)
+//   - ZERO hoisted 64-bit pointers across kv0 loop, compile-time PF4_GQA=3,
+//     compact [[dont_unroll]] softmax loop with scalar m0/1/2 + l0/1/2 (0 dynamic arrays!)
+//   - PF4_SPEC=1 (SWA F16-mask) & PF4_SPEC=2 (Global shared-mask + banded) + PF4_LOG2 exp2
+// ============================================================================
+#ifndef PF4_BR
+#define PF4_BR       16
+#endif
+#ifndef PF4_GQA
+#define PF4_GQA      0
+#endif
+#if PF4_BR == 24
+#define PF4_BR_U     24u
+#define PF4_Q_TILES  3
+#define PF4_SM_ROWS  3
+#define PF4_Q_STR    12u
+#elif PF4_BR == 8
+#define PF4_BR_U     8u
+#define PF4_Q_TILES  1
+#define PF4_SM_ROWS  1
+#define PF4_Q_STR    4u
+#else
+#define PF4_BR_U     16u
+#define PF4_Q_TILES  2
+#define PF4_SM_ROWS  2
+#define PF4_Q_STR    8u
+#endif
+#define PF4_BC       64u
+
+#define PF4_LOG2E    1.4426950408889634f
+#define PF4_LN2      0.6931471805599453f
+#if PF4_LOG2 == 1
+#define PF4_EXP(x)   exp2(x)
+#else
+#define PF4_EXP(x)   exp(x)
+#endif
+
+shared uint sh4_q[HEAD_DIM * PF4_Q_STR]; // 2,048 B (BR=8) / 4,096 B (BR=16) / 6,144 B (BR=24)
+shared uint sh4_sp[PF4_BR_U * 64u];      // 2,048 B (BR=8) / 4,096 B (BR=16) / 6,144 B (BR=24)
+
+void pf4_load_k_2tiles(uint64_t k_rva, uint d16, uint cm_c,
+                       out f16vec2 k0, out f16vec2 k1) {
+#if KV_DTYPE_K == 2
+    const uint cidx = (d16 + cm_c) >> 1u;
+    k0 = unpackFloat2x16(BufU32(k_rva).d[cidx + 0u]);
+    k1 = unpackFloat2x16(BufU32(k_rva).d[cidx + 4u]);
+#elif KV_DTYPE_K == 4
+    const uint64_t bva = k_rva + uint64_t(d16 >> 5u) * 34ul;
+    const float16_t sc = BufF16(bva).d[0];
+    const uint qidx = ((d16 & 31u) + cm_c) >> 1u;
+    k0 = f16vec2(BufI8V2(bva + 2ul).d[qidx + 0u]) * sc;
+    k1 = f16vec2(BufI8V2(bva + 2ul).d[qidx + 4u]) * sc;
+#else
+    const uint cidx = (d16 + cm_c) >> 1u;
+    k0 = pf_e4m3_pair_to_f16x2(BufU16(k_rva).d[cidx + 0u]);
+    k1 = pf_e4m3_pair_to_f16x2(BufU16(k_rva).d[cidx + 4u]);
+#endif
+}
+
+void pf4_load_v_1x2tiles(uint64_t v_rva, uint d_sg_base, uint cm_c,
+                         out f16vec2 va0, out f16vec2 va1) {
+#if KV_DTYPE_V == 2
+    const uint vidx = (d_sg_base + cm_c) >> 1u;
+    va0 = unpackFloat2x16(BufU32(v_rva).d[vidx + 0u]);
+    va1 = unpackFloat2x16(BufU32(v_rva).d[vidx + 4u]);
+#elif KV_DTYPE_V == 4
+    const uint64_t vba = v_rva + uint64_t((d_sg_base >> 5u) * 34u);
+    const float16_t sc = BufF16(vba).d[0];
+    const uint v_qidx  = ((d_sg_base & 31u) + cm_c) >> 1u;
+    va0 = f16vec2(BufI8V2(vba + 2ul).d[v_qidx + 0u]) * sc;
+    va1 = f16vec2(BufI8V2(vba + 2ul).d[v_qidx + 4u]) * sc;
+#else
+    const uint vidx = (d_sg_base + cm_c) >> 1u;
+    va0 = pf_e4m3_pair_to_f16x2(BufU16(v_rva).d[vidx + 0u]);
+    va1 = pf_e4m3_pair_to_f16x2(BufU16(v_rva).d[vidx + 4u]);
+#endif
+}
+
+void main() {
+    const uint h_kv  = gl_WorkGroupID.x;
+#if PF4_GQA > 0
+    const uint gqa   = uint(PF4_GQA);
+#else
+    const uint gqa   = max(1u, pc.n_head_q / pc.n_head_kv);
+#endif
+    const uint m_wg  = max(1u, PF4_BR_U / gqa);
+    const uint wg_t0 = gl_WorkGroupID.y * m_wg;
+    const uint split = gl_WorkGroupID.z;
+
+    if (h_kv >= pc.n_head_kv || wg_t0 >= pc.n_tokens || split >= pc.n_splits) {
+        return;
+    }
+
+    const uint m_act  = min(m_wg, pc.n_tokens - wg_t0);
+    const uint n_q_wg = m_act * gqa;
+
+    const uint sg   = gl_LocalInvocationID.y; // 0..7
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint tid  = sg * 32u + lane;        // 0..255
+
+    // 1. Load Q[wg_t0..+m_act, h_kv*gqa..+gqa, 0..127] * q_sc -> packed 32-bit sh4_q
+    {
+        const bool  q_is_f16 = (pc.flags & FLAG_Q_F16) != 0u;
+#if PF4_LOG2 == 1
+        const float q_sc     = pc.kq_scale * PF4_LOG2E;
+#else
+        const float q_sc     = pc.kq_scale;
+#endif
+        [[dont_unroll]] for (uint idx = tid; idx < PF4_Q_STR * 32u; idx += 256u) {
+            const uint qp  = idx >> 5u;
+            const uint d4  = (idx & 31u) << 2u;
+            const uint ql0 = qp * 2u;
+            const uint ql1 = ql0 + 1u;
+            f16vec4 qv0 = f16vec4(float16_t(0.0));
+            f16vec4 qv1 = f16vec4(float16_t(0.0));
+            if (ql0 < n_q_wg) {
+                const uint q_tok = wg_t0 + (ql0 / gqa);
+                const uint h_q   = h_kv * gqa + (ql0 % gqa);
+                const uint64_t qva = pc.q_va + uint64_t(q_tok) * uint64_t(pc.q_nb1) + uint64_t(h_q) * uint64_t(pc.q_nb2);
+                qv0 = pf_load_q_f16vec4(qva, d4, q_is_f16, q_sc);
+            }
+            if (ql1 < n_q_wg) {
+                const uint q_tok = wg_t0 + (ql1 / gqa);
+                const uint h_q   = h_kv * gqa + (ql1 % gqa);
+                const uint64_t qva = pc.q_va + uint64_t(q_tok) * uint64_t(pc.q_nb1) + uint64_t(h_q) * uint64_t(pc.q_nb2);
+                qv1 = pf_load_q_f16vec4(qva, d4, q_is_f16, q_sc);
+            }
+#if PF4_BR == 16
+            const uint qp_sw = qp ^ (d4 & 4u);
+#else
+            const uint qp_sw = qp;
+#endif
+            sh4_q[(d4 + 0u) * PF4_Q_STR + qp_sw] = packFloat2x16(f16vec2(qv0.x, qv1.x));
+            sh4_q[(d4 + 1u) * PF4_Q_STR + qp_sw] = packFloat2x16(f16vec2(qv0.y, qv1.y));
+            sh4_q[(d4 + 2u) * PF4_Q_STR + qp_sw] = packFloat2x16(f16vec2(qv0.z, qv1.z));
+            sh4_q[(d4 + 3u) * PF4_Q_STR + qp_sw] = packFloat2x16(f16vec2(qv0.w, qv1.w));
+        }
+    }
+    barrier();
+
+#if PF4_SPEC != 1
+    const bool has_banded = (pc.flags & FLAG_BANDED_REL_BIAS) != 0u &&
+                            (pc.rel_table_va != 0ul) && (pc.rel_pos_pack_va != 0ul);
+    int q_pmin = 1073741824;
+    int q_pmax = -1073741824;
+    if (has_banded) {
+        [[dont_unroll]] for (uint t = 0u; t < m_act; ++t) {
+            int p = BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + wg_t0 + t];
+            q_pmin = min(q_pmin, p);
+            q_pmax = max(q_pmax, p);
+        }
+    }
+#endif
+
+    // 64-key aligned split boundaries
+    const uint n_blk64 = (pc.n_kv + 63u) >> 6u;
+    const uint b_start = uint((uint64_t(split)      * uint64_t(n_blk64)) / uint64_t(pc.n_splits));
+    const uint b_end   = uint((uint64_t(split + 1u) * uint64_t(n_blk64)) / uint64_t(pc.n_splits));
+    const uint k_start = min(b_start << 6u, pc.n_kv);
+    const uint k_end   = min(b_end   << 6u, pc.n_kv);
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> OfMat[PF4_Q_TILES][2];
+    [[unroll]] for (uint m = 0u; m < uint(PF4_Q_TILES); ++m) {
+        OfMat[m][0] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        OfMat[m][1] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    float m0 = -3.402823466e+38f, l0 = 0.0f;
+#if PF4_SM_ROWS >= 2
+    float m1 = -3.402823466e+38f, l1 = 0.0f;
+#endif
+#if PF4_SM_ROWS >= 3
+    float m2 = -3.402823466e+38f, l2 = 0.0f;
+#endif
+
+    const uint cm_r    = agx_cmat8_row(lane);    // 0..7
+    const uint cm_c    = agx_cmat8_col0(lane);   // 0, 2, 4, 6
+    const uint kv_last = (pc.n_kv > 0u) ? (pc.n_kv - 1u) : 0u;
+
+    for (uint kv0 = k_start; kv0 < k_end; kv0 += PF4_BC) {
+        // Phase 1: Streaming S^T = K * Q^T (2 Km + 1 Qm -> minimal peak GPR32!)
+        {
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> SfMat0 =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+#if PF4_Q_TILES >= 2
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> SfMat1 =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+#endif
+#if PF4_Q_TILES >= 3
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> SfMat2 =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+#endif
+
+            const uint kv_loc = sg * 8u + cm_r;
+            const uint k_row  = min(kv0 + kv_loc, kv_last);
+            const uint64_t k_rva = pc.k_or_pt_va
+                + uint64_t(h_kv) * uint64_t(pc.ext_k_nb2)
+                + uint64_t(k_row) * uint64_t(pc.ext_k_nb1);
+            const uint cm_c2 = cm_c >> 1u;
+#if PF4_BR == 16
+            const uint q_sw = (cm_r & 4u);
+#else
+            const uint q_sw = 0u;
+#endif
+            const uint q_c0 = (0u + cm_c2) ^ q_sw;
+#if PF4_Q_TILES >= 2
+            const uint q_c1 = (4u + cm_c2) ^ q_sw;
+#endif
+#if PF4_Q_TILES >= 3
+            const uint q_c2 = 8u + cm_c2;
+#endif
+
+            [[dont_unroll]] for (uint d16 = 0u; d16 < HEAD_DIM; d16 += 16u) {
+                f16vec2 k0, k1;
+                pf4_load_k_2tiles(k_rva, d16, cm_c, k0, k1);
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Km0, Km1;
+                Km0[0] = k0.x; Km0[1] = k0.y;
+                Km1[0] = k1.x; Km1[1] = k1.y;
+
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Qm;
+                const uint qr0 = (d16 + 0u + cm_r) * PF4_Q_STR;
+                f16vec2 qv = unpackFloat2x16(sh4_q[qr0 + q_c0]);
+                Qm[0] = qv.x; Qm[1] = qv.y;
+                SfMat0 = coopMatMulAdd(Km0, Qm, SfMat0);
+#if PF4_Q_TILES >= 2
+                qv = unpackFloat2x16(sh4_q[qr0 + q_c1]);
+                Qm[0] = qv.x; Qm[1] = qv.y;
+                SfMat1 = coopMatMulAdd(Km0, Qm, SfMat1);
+#endif
+#if PF4_Q_TILES >= 3
+                qv = unpackFloat2x16(sh4_q[qr0 + q_c2]);
+                Qm[0] = qv.x; Qm[1] = qv.y;
+                SfMat2 = coopMatMulAdd(Km0, Qm, SfMat2);
+#endif
+
+                const uint qr1 = (d16 + 8u + cm_r) * PF4_Q_STR;
+                qv = unpackFloat2x16(sh4_q[qr1 + q_c0]);
+                Qm[0] = qv.x; Qm[1] = qv.y;
+                SfMat0 = coopMatMulAdd(Km1, Qm, SfMat0);
+#if PF4_Q_TILES >= 2
+                qv = unpackFloat2x16(sh4_q[qr1 + q_c1]);
+                Qm[0] = qv.x; Qm[1] = qv.y;
+                SfMat1 = coopMatMulAdd(Km1, Qm, SfMat1);
+#endif
+#if PF4_Q_TILES >= 3
+                qv = unpackFloat2x16(sh4_q[qr1 + q_c2]);
+                Qm[0] = qv.x; Qm[1] = qv.y;
+                SfMat2 = coopMatMulAdd(Km1, Qm, SfMat2);
+#endif
+            }
+
+            const uint sf_col_sw = kv_loc ^ ((cm_c & 6u) << 2u);
+            sh4_sp[(0u + cm_c + 0u) * 64u + sf_col_sw] = floatBitsToUint(SfMat0[0]);
+            sh4_sp[(0u + cm_c + 1u) * 64u + sf_col_sw] = floatBitsToUint(SfMat0[1]);
+#if PF4_Q_TILES >= 2
+            sh4_sp[(8u + cm_c + 0u) * 64u + sf_col_sw] = floatBitsToUint(SfMat1[0]);
+            sh4_sp[(8u + cm_c + 1u) * 64u + sf_col_sw] = floatBitsToUint(SfMat1[1]);
+#endif
+#if PF4_Q_TILES >= 3
+            sh4_sp[(16u + cm_c + 0u) * 64u + sf_col_sw] = floatBitsToUint(SfMat2[0]);
+            sh4_sp[(16u + cm_c + 1u) * 64u + sf_col_sw] = floatBitsToUint(SfMat2[1]);
+#endif
+        }
+
+        barrier(); // Barrier #1: sh4_sp Sf logits ready!
+
+        // Phase 2: Compact [[dont_unroll]] in-place Softmax (0 hoisted pointers, 0 dynamic arrays!)
+        {
+#if PF4_SPEC != 1
+            bool tile_has_rel = false;
+            int kp0 = -1073741824;
+            int kp1 = -1073741824;
+            if (has_banded) {
+                const uint b64 = kv0 >> 6u;
+                const int tmin = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b64 * 2u + 0u];
+                const int tmax = BufI32(pc.rel_pos_pack_va).d[pc.rel_tm_off + b64 * 2u + 1u];
+                tile_has_rel = (q_pmax >= tmin) && (q_pmin < tmax + int(pc.n_rel_extent));
+                if (tile_has_rel) {
+                    if (kv0 + lane < pc.n_kv)       kp0 = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv0 + lane];
+                    if (kv0 + lane + 32u < pc.n_kv) kp1 = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv0 + lane + 32u];
+                }
+            }
+#endif
+            const uint c0  = kv0 + lane;
+            const uint c1  = kv0 + lane + 32u;
+            const bool ok0 = c0 < k_end;
+            const bool ok1 = c1 < k_end;
+            bool sg_any_ok = false;
+
+#if PF4_SPEC == 2 && PF4_BR == 24 && PF4_GQA == 3
+            // All 3 rows in SG share exact same q_tok = wg_t0 + sg -> load shared mask 1x (3.0x win!)
+            const bool has_mask_f16 = (pc.flags & FLAG_HAS_MASK_F16) != 0u && (pc.kq_mask_va != 0ul);
+            const bool has_mask_f32 = (pc.flags & FLAG_HAS_MASK_F32) != 0u && (pc.kq_mask_va != 0ul);
+            const bool has_mask     = has_mask_f16 || has_mask_f32;
+            const uint sg_tok       = wg_t0 + sg;
+            float sh_mv0 = 0.0f;
+            float sh_mv1 = 0.0f;
+            if (has_mask && sg < m_act) {
+                const uint64_t mva = pc.kq_mask_va + uint64_t(sg_tok) * uint64_t(pc.ext_mask_nb1);
+                if (ok0) sh_mv0 = has_mask_f16 ? float(BufF16(mva).d[c0]) : BufF32(mva).d[c0];
+                if (ok1) sh_mv1 = has_mask_f16 ? float(BufF16(mva).d[c1]) : BufF32(mva).d[c1];
+            }
+            const int sg_qp = (tile_has_rel && sg < m_act)
+                ? BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + sg_tok] : -1073741824;
+#endif
+
+            [[dont_unroll]] for (uint r = 0u; r < uint(PF4_SM_ROWS); ++r) {
+                const uint rl    = sg * uint(PF4_SM_ROWS) + r;
+                const uint sw_sf = (rl & 6u) << 2u;
+                const uint rbase = rl * 64u;
+                float s0 = ok0 ? uintBitsToFloat(sh4_sp[rbase + (lane ^ sw_sf)])         : -3.402823466e+38f;
+                float s1 = ok1 ? uintBitsToFloat(sh4_sp[rbase + ((lane + 32u) ^ sw_sf)]) : -3.402823466e+38f;
+
+#if PF4_SPEC == 0
+                if ((pc.flags & FLAG_SOFTCAP) != 0u && pc.logit_softcap != 0.0f) {
+                    if (ok0) s0 = pc.logit_softcap * tanh(s0);
+                    if (ok1) s1 = pc.logit_softcap * tanh(s1);
+                }
+#endif
+
+                if (rl < n_q_wg) {
+#if PF4_BR == 24 && PF4_GQA == 3
+                    const uint q_tok = wg_t0 + sg;
+                    const uint h_q   = h_kv * 3u + r;
+#else
+                    const uint q_tok = wg_t0 + (rl / gqa);
+                    const uint h_q   = h_kv * gqa + (rl % gqa);
+#endif
+#if PF4_SPEC == 1
+                    const uint64_t mva = pc.kq_mask_va
+                        + uint64_t(h_q)   * uint64_t(pc.ext_mask_nb2)
+                        + uint64_t(q_tok) * uint64_t(pc.ext_mask_nb1);
+#if PF4_LOG2 == 1
+                    if (ok0) s0 = fma(float(BufF16(mva).d[c0]), PF4_LOG2E, s0);
+                    if (ok1) s1 = fma(float(BufF16(mva).d[c1]), PF4_LOG2E, s1);
+#else
+                    if (ok0) s0 += float(BufF16(mva).d[c0]);
+                    if (ok1) s1 += float(BufF16(mva).d[c1]);
+#endif
+#elif PF4_SPEC == 2
+#if PF4_BR == 24 && PF4_GQA == 3
+                    if (has_mask) {
+#if PF4_LOG2 == 1
+                        if (ok0) s0 = fma(sh_mv0, PF4_LOG2E, s0);
+                        if (ok1) s1 = fma(sh_mv1, PF4_LOG2E, s1);
+#else
+                        if (ok0) s0 += sh_mv0;
+                        if (ok1) s1 += sh_mv1;
+#endif
+                    }
+                    if (tile_has_rel) {
+                        const uint64_t rt_base = pc.rel_table_va
+                            + uint64_t(q_tok * pc.n_head_q + h_q) * uint64_t(pc.rel_table_len) * 4ul;
+                        const int d0 = sg_qp - kp0;
+                        const int d1 = sg_qp - kp1;
+                        if (ok0 && d0 >= 0 && uint(d0) < pc.n_rel_extent && uint(d0) < pc.rel_table_len) {
+#if PF4_LOG2 == 1
+                            s0 = fma(BufF32(rt_base).d[uint(d0)], PF4_LOG2E, s0);
+#else
+                            s0 += BufF32(rt_base).d[uint(d0)];
+#endif
+                        }
+                        if (ok1 && d1 >= 0 && uint(d1) < pc.n_rel_extent && uint(d1) < pc.rel_table_len) {
+#if PF4_LOG2 == 1
+                            s1 = fma(BufF32(rt_base).d[uint(d1)], PF4_LOG2E, s1);
+#else
+                            s1 += BufF32(rt_base).d[uint(d1)];
+#endif
+                        }
+                    }
+#else
+                    const bool has_mask_f16 = (pc.flags & FLAG_HAS_MASK_F16) != 0u && (pc.kq_mask_va != 0ul);
+                    const bool has_mask_f32 = (pc.flags & FLAG_HAS_MASK_F32) != 0u && (pc.kq_mask_va != 0ul);
+                    if (has_mask_f16 || has_mask_f32) {
+                        const uint64_t mva = pc.kq_mask_va + uint64_t(q_tok) * uint64_t(pc.ext_mask_nb1);
+                        if (ok0) {
+                            float mv = has_mask_f16 ? float(BufF16(mva).d[c0]) : BufF32(mva).d[c0];
+#if PF4_LOG2 == 1
+                            s0 = fma(mv, PF4_LOG2E, s0);
+#else
+                            s0 += mv;
+#endif
+                        }
+                        if (ok1) {
+                            float mv = has_mask_f16 ? float(BufF16(mva).d[c1]) : BufF32(mva).d[c1];
+#if PF4_LOG2 == 1
+                            s1 = fma(mv, PF4_LOG2E, s1);
+#else
+                            s1 += mv;
+#endif
+                        }
+                    }
+                    if (tile_has_rel) {
+                        const int qp = BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q_tok];
+                        const uint64_t rt_base = pc.rel_table_va
+                            + uint64_t(q_tok * pc.n_head_q + h_q) * uint64_t(pc.rel_table_len) * 4ul;
+                        const int d0 = qp - kp0;
+                        const int d1 = qp - kp1;
+                        if (ok0 && d0 >= 0 && uint(d0) < pc.n_rel_extent && uint(d0) < pc.rel_table_len) {
+#if PF4_LOG2 == 1
+                            s0 = fma(BufF32(rt_base).d[uint(d0)], PF4_LOG2E, s0);
+#else
+                            s0 += BufF32(rt_base).d[uint(d0)];
+#endif
+                        }
+                        if (ok1 && d1 >= 0 && uint(d1) < pc.n_rel_extent && uint(d1) < pc.rel_table_len) {
+#if PF4_LOG2 == 1
+                            s1 = fma(BufF32(rt_base).d[uint(d1)], PF4_LOG2E, s1);
+#else
+                            s1 += BufF32(rt_base).d[uint(d1)];
+#endif
+                        }
+                    }
+#endif
+#else // PF4_SPEC == 0
+                    const bool has_mask_f16 = (pc.flags & FLAG_HAS_MASK_F16) != 0u && (pc.kq_mask_va != 0ul);
+                    const bool has_mask_f32 = (pc.flags & FLAG_HAS_MASK_F32) != 0u && (pc.kq_mask_va != 0ul);
+                    if (has_mask_f16 || has_mask_f32) {
+                        const float slope_v = compute_alibi_slope(h_q);
+                        const uint  mask_h  = (pc.ext_mask_ne2 > 1u) ? (h_q % pc.ext_mask_ne2) : 0u;
+                        const uint64_t mva  = pc.kq_mask_va
+                            + uint64_t(mask_h) * uint64_t(pc.ext_mask_nb2)
+                            + uint64_t(q_tok)  * uint64_t(pc.ext_mask_nb1);
+                        if (ok0) s0 = fma(slope_v, has_mask_f16 ? float(BufF16(mva).d[c0]) : BufF32(mva).d[c0], s0);
+                        if (ok1) s1 = fma(slope_v, has_mask_f16 ? float(BufF16(mva).d[c1]) : BufF32(mva).d[c1], s1);
+                    }
+                    if (tile_has_rel) {
+                        const int qp = BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q_tok];
+                        const uint64_t rt_base = pc.rel_table_va
+                            + uint64_t(q_tok * pc.n_head_q + h_q) * uint64_t(pc.rel_table_len) * 4ul;
+                        const int d0 = qp - kp0;
+                        const int d1 = qp - kp1;
+                        if (ok0 && d0 >= 0 && uint(d0) < pc.n_rel_extent && uint(d0) < pc.rel_table_len) {
+                            s0 += BufF32(rt_base).d[uint(d0)];
+                        }
+                        if (ok1 && d1 >= 0 && uint(d1) < pc.n_rel_extent && uint(d1) < pc.rel_table_len) {
+                            s1 += BufF32(rt_base).d[uint(d1)];
+                        }
+                    }
+#endif
+                } else {
+                    s0 = -3.402823466e+38f;
+                    s1 = -3.402823466e+38f;
+                }
+
+                const float rmax = subgroupMax(max(s0, s1));
+                if (rmax > -1.0e30f) {
+                    sg_any_ok = true;
+                }
+#if PF4_SM_ROWS == 1
+                const float m_old = m0;
+                const float l_old = l0;
+#elif PF4_SM_ROWS == 2
+                const float m_old = (r == 0u) ? m0 : m1;
+                const float l_old = (r == 0u) ? l0 : l1;
+#else
+                const float m_old = (r == 0u) ? m0 : ((r == 1u) ? m1 : m2);
+                const float l_old = (r == 0u) ? l0 : ((r == 1u) ? l1 : l2);
+#endif
+                const float m_new = max(m_old, rmax);
+                const float eM    = (m_old > -1.0e30f) ? PF4_EXP(m_old - m_new) : 0.0f;
+                const float p0    = (ok0 && s0 > -1.0e30f) ? PF4_EXP(s0 - m_new) : 0.0f;
+                const float p1    = (ok1 && s1 > -1.0e30f) ? PF4_EXP(s1 - m_new) : 0.0f;
+                const float l_new = l_old * eM + subgroupAdd(p0 + p1);
+#if PF4_SM_ROWS == 1
+                m0 = m_new; l0 = l_new;
+#elif PF4_SM_ROWS == 2
+                if (r == 0u) { m0 = m_new; l0 = l_new; }
+                else         { m1 = m_new; l1 = l_new; }
+#else
+                if (r == 0u)      { m0 = m_new; l0 = l_new; }
+                else if (r == 1u) { m1 = m_new; l1 = l_new; }
+                else              { m2 = m_new; l2 = l_new; }
+#endif
+                const float p0_nb = subgroupShuffleXor(p0, 1u);
+                const float p1_nb = subgroupShuffleXor(p1, 1u);
+                const uint  sw_pf = (rl & 7u) << 2u;
+                if ((lane & 1u) == 0u) {
+                    sh4_sp[rbase + ((lane >> 1u) ^ sw_pf)]         = packFloat2x16(f16vec2(float16_t(p0), float16_t(p0_nb)));
+                    sh4_sp[rbase + ((16u + (lane >> 1u)) ^ sw_pf)] = packFloat2x16(f16vec2(float16_t(p1), float16_t(p1_nb)));
+                }
+                if (lane == 0u) {
+                    sh4_sp[rbase + 32u] = floatBitsToUint(eM);
+                }
+            }
+            if (lane == 0u) {
+                sh4_sp[(sg * uint(PF4_SM_ROWS)) * 64u + 33u] = sg_any_ok ? 1u : 0u;
+            }
+        }
+
+        barrier(); // Barrier #2: sh4_sp Pf, eM, tile_ok ready!
+
+        const uint tile_ok =
+            sh4_sp[(0u * uint(PF4_SM_ROWS)) * 64u + 33u] | sh4_sp[(1u * uint(PF4_SM_ROWS)) * 64u + 33u] |
+            sh4_sp[(2u * uint(PF4_SM_ROWS)) * 64u + 33u] | sh4_sp[(3u * uint(PF4_SM_ROWS)) * 64u + 33u] |
+            sh4_sp[(4u * uint(PF4_SM_ROWS)) * 64u + 33u] | sh4_sp[(5u * uint(PF4_SM_ROWS)) * 64u + 33u] |
+            sh4_sp[(6u * uint(PF4_SM_ROWS)) * 64u + 33u] | sh4_sp[(7u * uint(PF4_SM_ROWS)) * 64u + 33u];
+        if (tile_ok == 0u) {
+            continue;
+        }
+
+        // Phase 3: Streaming Rescale + P * V (k8: 1 v_rva + 2 Vm + 1 Pm -> minimal peak GPR32!)
+        {
+            [[unroll]] for (uint m = 0u; m < uint(PF4_Q_TILES); ++m) {
+                const float eM = uintBitsToFloat(sh4_sp[(m * 8u + cm_r) * 64u + 32u]);
+                OfMat[m][0][0] *= eM; OfMat[m][0][1] *= eM;
+                OfMat[m][1][0] *= eM; OfMat[m][1][1] *= eM;
+            }
+
+            const uint     d_sg_base = sg * 16u;
+            const uint64_t v_head_va = pc.v_va + uint64_t(h_kv) * uint64_t(pc.ext_v_nb2);
+            const uint     pf_sw_r   = (cm_r & 7u) << 2u;
+
+            [[dont_unroll]] for (uint k8 = 0u; k8 < PF4_BC; k8 += 8u) {
+                const uint vr_raw = kv0 + k8 + cm_r;
+                const uint64_t v_rva = v_head_va + uint64_t(min(vr_raw, kv_last)) * uint64_t(pc.ext_v_nb1);
+                f16vec2 va0, va1;
+                pf4_load_v_1x2tiles(v_rva, d_sg_base, cm_c, va0, va1);
+                if (vr_raw >= k_end) { va0 = f16vec2(float16_t(0.0)); va1 = f16vec2(float16_t(0.0)); }
+
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Vm0, Vm1;
+                Vm0[0] = va0.x; Vm0[1] = va0.y;
+                Vm1[0] = va1.x; Vm1[1] = va1.y;
+
+                const uint pc_a = ((k8 + cm_c) >> 1u) ^ pf_sw_r;
+                [[unroll]] for (uint m = 0u; m < uint(PF4_Q_TILES); ++m) {
+                    f16vec2 p0 = unpackFloat2x16(sh4_sp[(m * 8u + cm_r) * 64u + pc_a]);
+                    coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Pm;
+                    Pm[0] = p0.x; Pm[1] = p0.y;
+                    OfMat[m][0] = coopMatMulAdd(Pm, Vm0, OfMat[m][0]);
+                    OfMat[m][1] = coopMatMulAdd(Pm, Vm1, OfMat[m][1]);
+                }
+            }
+        }
+        if (kv0 + PF4_BC < k_end) {
+            barrier(); // WG-uniform WAR sync before next iter's Phase 1 overwrites sh4_sp!
+        }
+    }
+
+    // Direct zero-barrier 64-bit partial store feeding PASS_MODE=1 Phase 2 reduce!
+    BufUvec2W pb2 = BufUvec2W(pc.partial_va);
+    const uint d0 = sg * 16u + cm_c;
+    [[unroll]] for (uint m = 0u; m < uint(PF4_Q_TILES); ++m) {
+        const uint rl = m * 8u + cm_r;
+        if (rl < n_q_wg) {
+            const uint q_tok = wg_t0 + (rl / gqa);
+            const uint h_q   = h_kv * gqa + (rl % gqa);
+            const uint base  = ((q_tok * pc.n_head_q + h_q) * pc.n_splits + split) * PARTIAL_STRIDE;
+            pb2.d[(base + d0 + 0u) >> 1u] = uvec2(floatBitsToUint(OfMat[m][0][0]), floatBitsToUint(OfMat[m][0][1]));
+            pb2.d[(base + d0 + 8u) >> 1u] = uvec2(floatBitsToUint(OfMat[m][1][0]), floatBitsToUint(OfMat[m][1][1]));
+        }
+    }
+    if (lane == 0u) {
+        [[dont_unroll]] for (uint r = 0u; r < uint(PF4_SM_ROWS); ++r) {
+            const uint rl = sg * uint(PF4_SM_ROWS) + r;
+            if (rl < n_q_wg) {
+                const uint q_tok = wg_t0 + (rl / gqa);
+                const uint h_q   = h_kv * gqa + (rl % gqa);
+                const uint base  = ((q_tok * pc.n_head_q + h_q) * pc.n_splits + split) * PARTIAL_STRIDE;
+#if PF4_SM_ROWS == 1
+                float mv = m0, lv = l0;
+#elif PF4_SM_ROWS == 2
+                float mv = (r == 0u) ? m0 : m1;
+                float lv = (r == 0u) ? l0 : l1;
+#else
+                float mv = (r == 0u) ? m0 : ((r == 1u) ? m1 : m2);
+                float lv = (r == 0u) ? l0 : ((r == 1u) ? l1 : l2);
+#endif
+#if PF4_LOG2 == 1
+                if (mv > -1.0e30f) mv *= PF4_LN2;
+#endif
+                pb2.d[(base + 128u) >> 1u] = uvec2(floatBitsToUint(mv), floatBitsToUint(lv));
+            }
+        }
+    }
+}
+#endif // PF4_W51
 #endif // PASS_MODE == 3 vs 4
 
 #elif PASS_MODE == 1

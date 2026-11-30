@@ -275,6 +275,7 @@ struct agx_kv_hybrid_pool {
     const agx_kernel * k_full_prefill_br32_inl[5][5] = {}; // D128 Br=32 Bc=64 + BF16 inline MMA rel-bias [k_dt][v_dt] (Wave 12!)
     const agx_kernel * k_full_prefill_m8[5][5]       = {}; // D128 GQA-grouped 8-SG Zero-K/V-SRAM split-K verify BR=16 [k_dt][v_dt]
     const agx_kernel * k_full_prefill_m8_br24[5][5]  = {}; // Wave 40: D128 GQA-grouped 8-SG split-K verify BR=24 (1x KV read M=6..8!)
+    const agx_kernel * k_full_prefill_m8_w51[2][3][3][5][5] = {}; // Wave 51: [gqa3 0=gen,1=gqa3][br 0=8,1=16,2=24][spec 0..2][k_dt][v_dt]
     const agx_kernel * k_kv_append[3]            = {}; // F8_E4M3, Q8_0_PLANAR, F16
 };
 
@@ -574,6 +575,27 @@ static const agx_kernel * get_full_prefill_kernel(agx_kv_hybrid_pool * pool,
     return slot;
 }
 
+// Wave 51 M=2..8 Long-Context FlashAttention bitmask (`GGML_AGX_W51_FAM48`, default 0x0B):
+//   0x00     : exact 95d230f85 baseline (legacy PASS_MODE=4 BR=16/24 + legacy splits)
+//   bit  0   : 0x01 = Wave 51 lean specialized PASS_MODE=4 (unified aliased sh4_sp -> ActSG=32 @ BR=8/16,
+//                     packed 32-bit sh4_q, PF4_SPEC=1/2 SWA/Global, hoisted div/mod/mva, 0 dynamic arrays) [default ON]
+//   bit  1   : 0x02 = Log2-space exp2 (PF4_LOG2=1) on PF4_SPEC=1/2 [default ON]
+//   bits 2..3: High-occupancy Split-K schedule override:
+//              0x00 = legacy (5/10/15-20/30 @ 512/2k/8k/32k)
+//              0x04 = balanced (8/16/16/40/40/60/60 @ 512/1k/2k/4k/8k/16k/32k)
+//              0x08 = Wave 51 optimal (8/16/32/40/40/60/80 @ 512/1k/2k/4k/8k/16k/32k) [default]
+//              0x0C = ultra-split (8/16/32/40/40/80/120 @ 512/1k/2k/4k/8k/16k/32k)
+static uint32_t w51_fam48_mode() {
+    static const uint32_t mode = []() -> uint32_t {
+        const char * env = std::getenv("GGML_AGX_W51_FAM48");
+        if (!env || !*env) {
+            return 0x0Bu;
+        }
+        return static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+    }();
+    return mode;
+}
+
 static const agx_kernel * get_full_prefill_m8_kernel(agx_kv_hybrid_pool * pool,
                                                      agx_kv_dtype         k_dt,
                                                      agx_kv_dtype         v_dt,
@@ -606,6 +628,50 @@ static const agx_kernel * get_full_prefill_m8_kernel(agx_kv_hybrid_pool * pool,
     return slot;
 }
 
+static const agx_kernel * get_full_prefill_m8_w51_kernel(agx_kv_hybrid_pool * pool,
+                                                         agx_kv_dtype         k_dt,
+                                                         agx_kv_dtype         v_dt,
+                                                         uint32_t             pf4_br,
+                                                         uint32_t             spec,
+                                                         uint32_t             gqa_ratio = 3u) {
+    const uint32_t ik = static_cast<uint32_t>(k_dt);
+    const uint32_t iv = static_cast<uint32_t>(v_dt);
+    const uint32_t br_slot = (pf4_br == 8u) ? 0u : ((pf4_br == 24u) ? 2u : 1u);
+    const uint32_t g3_slot = (gqa_ratio == 3u) ? 1u : 0u;
+    if (ik >= 5u || iv >= 5u || spec >= 3u) {
+        return nullptr;
+    }
+    const agx_kernel *& slot = pool->k_full_prefill_m8_w51[g3_slot][br_slot][spec][ik][iv];
+    if (!slot && pool->compiler) {
+        const uint32_t w51_m   = w51_fam48_mode();
+        const uint32_t use_l2  = (((w51_m & 0x02u) != 0u) && (spec == 1u || spec == 2u)) ? 1u : 0u;
+        const uint32_t eff_br  = (br_slot == 0u) ? 8u : ((br_slot == 2u) ? 24u : 16u);
+        agx_compile_opts opts;
+        opts.defines.push_back("PASS_MODE=4");
+        opts.defines.push_back("PF4_W51=1");
+        opts.defines.push_back("PF4_BR=" + std::to_string(eff_br));
+        opts.defines.push_back("PF4_SPEC=" + std::to_string(spec));
+        opts.defines.push_back("PF4_LOG2=" + std::to_string(use_l2));
+        if (g3_slot != 0u) {
+            opts.defines.push_back("PF4_GQA=3");
+        }
+        opts.defines.push_back("HEAD_DIM=128");
+        opts.defines.push_back("KV_DTYPE_K=" + std::to_string(ik));
+        opts.defines.push_back("KV_DTYPE_V=" + std::to_string(iv));
+        opts.is_hot_kernel     = true;
+        opts.strict_zero_spill = true;
+        const std::string stag = (spec == 1u) ? "_swam" : ((spec == 2u) ? "_glbs" : "_gen");
+        const std::string gtag = g3_slot ? "_g3" : "";
+        const std::string ltag = use_l2 ? "_e2" : "";
+        const std::string name = "fused_full_flash_m8w51v2_br" + std::to_string(eff_br)
+                               + stag + gtag + ltag + "_s132_d128_k" + std::to_string(ik)
+                               + "_v" + std::to_string(iv);
+        slot = agx_compiler_compile_file(
+            pool->compiler, name.c_str(), "fused_full_flash_decode.comp", opts);
+    }
+    return slot;
+}
+
 uint32_t agx_kv_hybrid_prefill_br_for_tokens(uint32_t n_tokens) {
     return (n_tokens >= 256u) ? 32u : 16u;
 }
@@ -629,8 +695,15 @@ bool agx_kv_hybrid_precompile_ext_dtype(agx_kv_hybrid_pool * pool,
             ok &= (get_full_prefill_kernel(pool, k_dt, v_dt, 16u, false) != nullptr);
             ok &= (get_full_prefill_kernel(pool, k_dt, v_dt, 32u, false) != nullptr);
             ok &= (get_full_prefill_kernel(pool, k_dt, v_dt, 32u, true)  != nullptr);
-            ok &= (get_full_prefill_m8_kernel(pool, k_dt, v_dt, 16u) != nullptr);
-            ok &= (get_full_prefill_m8_kernel(pool, k_dt, v_dt, 24u) != nullptr);
+            if ((w51_fam48_mode() & 0x01u) != 0u) {
+                for (uint32_t br : { 8u, 16u, 24u }) {
+                    ok &= (get_full_prefill_m8_w51_kernel(pool, k_dt, v_dt, br, 1u) != nullptr);
+                    ok &= (get_full_prefill_m8_w51_kernel(pool, k_dt, v_dt, br, 2u) != nullptr);
+                }
+            } else {
+                ok &= (get_full_prefill_m8_kernel(pool, k_dt, v_dt, 16u) != nullptr);
+                ok &= (get_full_prefill_m8_kernel(pool, k_dt, v_dt, 24u) != nullptr);
+            }
         }
     }
     return ok;
@@ -1044,6 +1117,9 @@ static uint32_t choose_flash_decode_splits(uint32_t n_kv, uint32_t n_head_q, uin
 
 static uint32_t choose_pf4_br(uint32_t gqa, uint32_t n_tok_v) {
     const uint32_t n_q = gqa * n_tok_v;
+    if (((w51_fam48_mode() & 0x01u) != 0u) && n_q <= 8u && gqa <= 8u) {
+        return 8u;
+    }
     return (n_q > 16u && n_q <= 24u) ? 24u : 16u;
 }
 
@@ -1056,21 +1132,57 @@ static uint32_t compute_pf4_splits(uint32_t n_kv_v, uint32_t n_hq_v, uint32_t n_
     const uint32_t gy        = (n_tok_v + m_wg - 1u) / m_wg;
     const uint32_t base_wgs  = std::max<uint32_t>(1u, n_hkv_v * gy);
     const uint32_t max_by_kv = std::max<uint32_t>(1u, (n_kv_v + 63u) / 64u);
-    // Wave 10/40 GQA-grouped 8-SG PASS_MODE=4:
-    //   BR=16: 3 WGs/core = 120 concurrent WGs on 40 cores
-    //   BR=24: 2 WGs/core =  80 concurrent WGs on 40 cores (1x KV read for M=6..8!)
-    // Target exact multiples of 40 cores -> ZERO tail wave!
+    const uint32_t w51_sp    = (w51_fam48_mode() >> 2u) & 3u;
     uint32_t target_wgs = 40u;
-    if (n_kv_v <= 512u) {
-        target_wgs = 40u;
-    } else if (n_kv_v <= 2048u) {
-        target_wgs = 80u;
-    } else if (n_kv_v <= 8192u) {
-        target_wgs = (pf4_br == 24u) ? 160u : 120u;
-    } else if (n_kv_v <= 32768u) {
-        target_wgs = 240u; // 2.0 (BR=16) / 3.0 (BR=24) full waves (30 splits @ Hkv=8)
+    if (w51_sp == 1u) {
+        // Wave 51 moderate wave-exact: 40 splits @ 32k (320 WGs = 4 full waves @ BR=24, 2 @ BR=16)
+        if      (n_kv_v <= 512u)   target_wgs =  64u; //  8 splits @ Hkv=8
+        else if (n_kv_v <= 1088u)  target_wgs = 128u; // 16 splits @ Hkv=8 (exact 1 tile/split)
+        else if (n_kv_v <= 2048u)  target_wgs = 128u; // 16 splits @ Hkv=8 (exact 2 tiles/split)
+        else if (n_kv_v <= 8192u)  target_wgs = 160u; // 20 splits @ Hkv=8 (4 WGs/core exact)
+        else if (n_kv_v <= 16384u) target_wgs = 240u; // 30 splits @ Hkv=8 (6 WGs/core exact)
+        else                       target_wgs = 320u; // 40 splits @ Hkv=8 (8 WGs/core exact)
+    } else if (w51_sp == 2u) {
+        // Wave 51 optimal per-BR (default): BR=8/16 (32 ActSG) high-occ, BR=24 (16 ActSG) lean-P2!
+        if (pf4_br == 24u) {
+            if      (n_kv_v <= 512u)   target_wgs =  64u; //  8 splits @ Hkv=8
+            else if (n_kv_v <= 1088u)  target_wgs = 128u; // 16 splits @ Hkv=8
+            else if (n_kv_v <= 2048u)  target_wgs = 128u; // 16 splits @ Hkv=8
+            else if (n_kv_v <= 8192u)  target_wgs = 160u; // 20 splits @ Hkv=8 (2 full waves)
+            else if (n_kv_v <= 16384u) target_wgs = 240u; // 30 splits @ Hkv=8 (3 full waves)
+            else                       target_wgs = 320u; // 40 splits @ Hkv=8 (4 full waves)
+        } else {
+            if      (n_kv_v <= 512u)   target_wgs =  64u; //  8 splits @ Hkv=8
+            else if (n_kv_v <= 1088u)  target_wgs = 128u; // 16 splits @ Hkv=8
+            else if (n_kv_v <= 2048u)  target_wgs = 256u; // 32 splits @ Hkv=8
+            else if (n_kv_v <= 8192u)  target_wgs = 320u; // 40 splits @ Hkv=8 (2 full waves)
+            else if (n_kv_v <= 16384u) target_wgs = 480u; // 60 splits @ Hkv=8 (3 full waves)
+            else                       target_wgs = 640u; // 80 splits @ Hkv=8 (4 full waves)
+        }
+    } else if (w51_sp == 3u) {
+        // Wave 51 high-split for all BR (80 splits @ 32k)
+        if      (n_kv_v <= 512u)   target_wgs =  64u; //  8 splits @ Hkv=8
+        else if (n_kv_v <= 1088u)  target_wgs = 128u; // 16 splits @ Hkv=8
+        else if (n_kv_v <= 2048u)  target_wgs = 256u; // 32 splits @ Hkv=8
+        else if (n_kv_v <= 8192u)  target_wgs = 320u; // 40 splits @ Hkv=8
+        else if (n_kv_v <= 16384u) target_wgs = 480u; // 60 splits @ Hkv=8
+        else                       target_wgs = 640u; // 80 splits @ Hkv=8
     } else {
-        target_wgs = (pf4_br == 24u) ? 320u : 360u;
+        // Legacy Wave 10/40 GQA-grouped 8-SG PASS_MODE=4:
+        //   BR=16: 3 WGs/core = 120 concurrent WGs on 40 cores
+        //   BR=24: 2 WGs/core =  80 concurrent WGs on 40 cores (1x KV read for M=6..8!)
+        // Target exact multiples of 40 cores -> ZERO tail wave!
+        if (n_kv_v <= 512u) {
+            target_wgs = 40u;
+        } else if (n_kv_v <= 2048u) {
+            target_wgs = 80u;
+        } else if (n_kv_v <= 8192u) {
+            target_wgs = (pf4_br == 24u) ? 160u : 120u;
+        } else if (n_kv_v <= 32768u) {
+            target_wgs = 240u; // 2.0 (BR=16) / 3.0 (BR=24) full waves (30 splits @ Hkv=8)
+        } else {
+            target_wgs = (pf4_br == 24u) ? 320u : 360u;
+        }
     }
     uint32_t sp = (base_wgs >= target_wgs) ? 1u : ((target_wgs + base_wgs - 1u) / base_wgs);
     sp = std::min<uint32_t>(sp, max_by_kv);
@@ -1362,11 +1474,31 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
         k_dt != AGX_KV_F32 && v_dt != AGX_KV_F32 &&
         k_dt != AGX_KV_Q8_0_PLANAR && v_dt != AGX_KV_Q8_0_PLANAR &&
         (args.flags & (AGX_ATTN_FLAG_CAUSAL | AGX_ATTN_FLAG_HAS_REL_TABLE)) == 0u) {
-        const uint32_t pf4_br = choose_pf4_br(gqa_ratio, args.n_tokens);
-        if (const agx_kernel * k_pf4 = get_full_prefill_m8_kernel(pool, k_dt, v_dt, pf4_br)) {
-            const uint32_t m_wg       = std::max<uint32_t>(1u, pf4_br / gqa_ratio);
-            const uint32_t grid_y     = (args.n_tokens + m_wg - 1u) / m_wg;
-            const uint32_t pf4_splits = compute_pf4_splits(args.n_kv, args.n_head_q, args.n_head_kv, args.n_tokens, pf4_br);
+        const uint32_t pf4_br     = choose_pf4_br(gqa_ratio, args.n_tokens);
+        const uint32_t pf4_splits = compute_pf4_splits(args.n_kv, args.n_head_q, args.n_head_kv, args.n_tokens, pf4_br);
+        const agx_kernel * k_pf4  = nullptr;
+        if (((w51_fam48_mode() & 0x01u) != 0u) && pf4_splits > 1u) {
+            uint32_t pf4_spec = 0u;
+            if ((pc.flags & (AGX_ATTN_FLAG_SOFTCAP | AGX_ATTN_FLAG_ALIBI)) == 0u) {
+                if (pc.ext_mask_ne2 == args.n_head_q &&
+                    pc.kq_mask_va != 0ull &&
+                    (pc.flags & AGX_ATTN_FLAG_HAS_MASK_F16) != 0u &&
+                    (pc.flags & AGX_ATTN_FLAG_BANDED_REL_BIAS) == 0u) {
+                    pf4_spec = 1u; // SWA per-head F16 mask
+                } else if (pc.ext_mask_ne2 <= 1u) {
+                    pf4_spec = 2u; // Global shared mask + banded
+                }
+            }
+            k_pf4 = get_full_prefill_m8_w51_kernel(pool, k_dt, v_dt, pf4_br, pf4_spec, gqa_ratio);
+        } else {
+            const uint32_t leg_br = (pf4_br == 24u) ? 24u : 16u;
+            k_pf4 = get_full_prefill_m8_kernel(pool, k_dt, v_dt, leg_br);
+        }
+        if (k_pf4) {
+            const uint32_t eff_br = (((w51_fam48_mode() & 0x01u) != 0u) && pf4_splits > 1u)
+                ? pf4_br : ((pf4_br == 24u) ? 24u : 16u);
+            const uint32_t m_wg   = std::max<uint32_t>(1u, eff_br / gqa_ratio);
+            const uint32_t grid_y = (args.n_tokens + m_wg - 1u) / m_wg;
             return dispatch_splitk_p1_p2(pool, stream, k_pf4, args.n_head_kv, grid_y,
                                          args.n_tokens, pf4_splits, args.n_head_q, args.head_dim,
                                          pc, post_barrier);
