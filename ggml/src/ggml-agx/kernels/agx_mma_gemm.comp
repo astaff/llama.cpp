@@ -244,6 +244,10 @@ void decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f1
       sh_x[d + 3u * SH_X_STRIDE] = xv.w;
   }
 
+  #if WEIGHT_MODE == 8
+  layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer AgxBufVec2W8R { vec2 v[]; };
+  #endif
+
   #if WEIGHT_MODE != 0 && WEIGHT_MODE != 2
   MAT_VEC2 load_w_pair(uint64_t w_base, uint row, uint k0) {
       if (row >= pc.N || k0 >= pc.K) {
@@ -309,7 +313,14 @@ void decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f1
       return MAT_VEC2(MAT_T(v0), MAT_T(v1));
 
     #elif WEIGHT_MODE == 6
-      AgxBufU16R w_buf = AgxBufU16R(w_base + uint64_t(row) * uint64_t(pc.K) * 2ul);
+      const uint64_t row_va = w_base + uint64_t(row) * uint64_t(pc.K) * 2ul;
+      if ((k0 + 1u < pc.K) && ((k0 & 1u) == 0u) && ((row_va & 3ul) == 0ul)) {
+          const uint p = AgxBufU32R(row_va).v[k0 >> 1u];
+          const float v0 = uintBitsToFloat((p & 0xFFFFu) << 16u);
+          const float v1 = uintBitsToFloat(p & 0xFFFF0000u);
+          return MAT_VEC2(MAT_T(v0), MAT_T(v1));
+      }
+      AgxBufU16R w_buf = AgxBufU16R(row_va);
       const float v0 = agx_bf16_to_f32(w_buf.v[k0]);
       const float v1 = (k0 + 1u < pc.K) ? agx_bf16_to_f32(w_buf.v[k0 + 1u]) : 0.0;
       return MAT_VEC2(MAT_T(v0), MAT_T(v1));
@@ -321,7 +332,11 @@ void decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f1
       return MAT_VEC2(MAT_T(v0), MAT_T(v1));
 
     #else
-      AgxBufF32R w_buf = AgxBufF32R(w_base + uint64_t(row) * uint64_t(pc.K) * 4ul);
+      const uint64_t row_va = w_base + uint64_t(row) * uint64_t(pc.K) * 4ul;
+      if ((k0 + 1u < pc.K) && ((k0 & 1u) == 0u) && ((row_va & 7ul) == 0ul)) {
+          return MAT_VEC2(AgxBufVec2W8R(row_va).v[k0 >> 1u]);
+      }
+      AgxBufF32R w_buf = AgxBufF32R(row_va);
       const float v0 = w_buf.v[k0];
       const float v1 = (k0 + 1u < pc.K) ? w_buf.v[k0 + 1u] : 0.0;
       return MAT_VEC2(MAT_T(v0), MAT_T(v1));
@@ -680,22 +695,12 @@ void main() {
                     sh_x[x_p0 + pi * PF_P_STEP][x_ksw] = tmp_p[pi];
                 }
             }
-            barrier();
-
-            // 2. Hoisted flat-32 incremental weight decode + zero-bank-conflict zero-mov1 64-MMA compute
-            f16vec4 wa0, wa1, wa2, wa3;
-            f16vec4 wb0, wb1, wb2, wb3;
+            // Wave 43: Issue flat-32 W loads BEFORE barrier() so W DRAM latency overlaps with WG sync!
 #if WEIGHT_MODE == 0
             const uvec2 q0  = w_q2.v[st_q_idx];
             const uint  d0b = uint(w_d8.v[st_d_idx]);
             const uvec2 q1  = w_q2.v[st_q_idx + 32u];
             const uint  d1b = uint(w_d8.v[st_d_idx + 32u]);
-            const float16_t sc0 = agx_ue4m3_to_f16(d0b);
-            const float16_t sc1 = agx_ue4m3_to_f16(d1b);
-            decode_e2m1_u32_f16x2_scaled(q0.x, sc0, wa0, wa1);
-            decode_e2m1_u32_f16x2_scaled(q0.y, sc0, wa2, wa3);
-            decode_e2m1_u32_f16x2_scaled(q1.x, sc1, wb0, wb1);
-            decode_e2m1_u32_f16x2_scaled(q1.y, sc1, wb2, wb3);
             st_q_idx += 144u;
             st_d_idx += 1152u;
 #else
@@ -712,6 +717,20 @@ void main() {
             sb0_u4_inc += chk_inc;
             sb1_u4_inc += chk_inc;
             k_64_inc    = (k_64 + 1u) & 3u;
+#endif
+            barrier();
+
+            // 2. Weight decode + zero-bank-conflict zero-mov1 64-MMA compute
+            f16vec4 wa0, wa1, wa2, wa3;
+            f16vec4 wb0, wb1, wb2, wb3;
+#if WEIGHT_MODE == 0
+            const float16_t sc0 = agx_ue4m3_to_f16(d0b);
+            const float16_t sc1 = agx_ue4m3_to_f16(d1b);
+            decode_e2m1_u32_f16x2_scaled(q0.x, sc0, wa0, wa1);
+            decode_e2m1_u32_f16x2_scaled(q0.y, sc0, wa2, wa3);
+            decode_e2m1_u32_f16x2_scaled(q1.x, sc1, wb0, wb1);
+            decode_e2m1_u32_f16x2_scaled(q1.y, sc1, wb2, wb3);
+#else
             const f16vec2 d0p  = unpackFloat2x16(d0w);
             const f16vec2 d1p  = unpackFloat2x16(d1w);
             const float16_t d0 = (fn_hi != 0u) ? d0p.y : d0p.x;

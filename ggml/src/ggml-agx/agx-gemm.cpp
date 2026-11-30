@@ -427,12 +427,14 @@ bool agx_gemm_dispatch(agx_backend_context * ctx,
 
     if (use_mma) {
         // Select tile geometry to saturate all 40 M4 Max cores:
-        //   - TILE_MODE=2 (16x16, 2x2): narrow N <= 128 (e.g. 4608x64 ctrl_down -> 128 WGs)
+        //   - TILE_MODE=2 (16x16, 2x2): narrow N < 128, or N <= 128 with M < 512 (e.g. 4608x64 ctrl_down)
         //   - TILE_MODE=1 (32x16, 4x1): medium M <= 48 (72-216 WGs on N=2304)
-        //   - TILE_MODE=0 (64x32, 128T = 4 SGs, K_PAIRS=1, pair-swizzled 4,096 B SRAM -> 5 WGs/core = 20 ActSGs)
-        const uint32_t tile_mode = (desc.N <= 128u && batch_z <= 2u) ? 2u
-                                 : (desc.M <= 48u)                   ? 1u
-                                                                     : 0u;
+        //   - TILE_MODE=0 (64x32, 128T = 4 SGs, K_PAIRS=1, pair-swizzled 4,096 B SRAM -> 5 WGs/core = 20 ActSGs;
+        //                  also used for N=128 @ M>=512 Router -> 128 WGs, 4x less X traffic & 4x MMA reuse!)
+        const bool narrow_n_t2   = (desc.N < 128u || (desc.N <= 128u && desc.M < 512u)) && (batch_z <= 2u);
+        const uint32_t tile_mode = narrow_n_t2     ? 2u
+                                 : (desc.M <= 48u) ? 1u
+                                                   : 0u;
         const bool is_repack_f16 = !desc.prec_f32 &&
                                    (desc.layout == AGX_WEIGHT_NVFP4_REPACKED ||
                                     desc.layout == AGX_WEIGHT_Q8_0_REPACKED);

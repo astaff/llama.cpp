@@ -1517,7 +1517,15 @@ static const char * k_glsl_ctrl_mix = R"GLSL(
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
+#ifndef CTRL_MIX_MODE
+#define CTRL_MIX_MODE 0
+#endif
+
+#if CTRL_MIX_MODE == 0
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
@@ -1541,6 +1549,82 @@ layout(push_constant) uniform PushArgs {
     uint     msg_nb1; // floats
 } pc;
 
+#if CTRL_MIX_MODE == 0
+shared float s_red[16];
+
+float wg_sum(float val, uint sg, uint ln) {
+    float s = subgroupAdd(val);
+    if (ln == 0u) s_red[sg] = s;
+    barrier();
+    if (sg == 0u) {
+        float v = (ln < 16u) ? s_red[ln] : 0.0;
+        float t = subgroupAdd(v);
+        if (ln == 0u) s_red[0] = t;
+    }
+    barrier();
+    return s_red[0];
+}
+
+void main() {
+    const uint tok = gl_WorkGroupID.x;
+    if (tok >= pc.n_tokens) return;
+
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint sg     = tid >> 5u;
+    const uint ln     = tid & 31u;
+    const uint D      = pc.n_embd;
+    const uint D4     = D >> 2u;
+    const uint b4     = (tok * D) >> 2u;
+    const uint c_nb1  = (pc.cur_nb1 > 0u) ? pc.cur_nb1 : D;
+    const uint m_nb1  = (pc.msg_nb1 > 0u) ? pc.msg_nb1 : D;
+    const uint c4     = (tok * c_nb1) >> 2u;
+    const uint m4     = (tok * m_nb1) >> 2u;
+
+    ConstBufVec4 cb  = ConstBufVec4(pc.cur_va);
+    ConstBufVec4 mb  = ConstBufVec4(pc.msg_va);
+    ConstBufVec4 gb  = ConstBufVec4(pc.gain_va);
+    ConstBufVec4 fb  = ConstBufVec4(pc.forget_va);
+    ConstBufVec4 nwb = ConstBufVec4(pc.norm_w_va);
+    BufVec4      ob  = BufVec4(pc.out_va);
+
+    if (D4 <= 1024u) {
+        vec4 ry[2];
+        float ss = 0.0;
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            uint i = tid + k * 512u;
+            vec4 y = vec4(0.0);
+            if (i < D4) {
+                vec4 c = cb.v[c4 + i];
+                vec4 m = mb.v[m4 + i];
+                vec4 g = tanh(gb.v[b4 + i]);
+                y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fb.v[b4 + i]) * c) + g * m);
+            }
+            ry[k] = y;
+            ss += dot(y, y);
+        }
+        float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            uint i = tid + k * 512u;
+            if (i < D4) ob.v[b4 + i] = (ry[k] * sc) * nwb.v[i];
+        }
+        return;
+    }
+
+    float ss = 0.0;
+    for (uint i = tid; i < D4; i += 512u) {
+        vec4 c = cb.v[c4 + i];
+        vec4 m = mb.v[m4 + i];
+        vec4 g = tanh(gb.v[b4 + i]);
+        vec4 y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fb.v[b4 + i]) * c) + g * m);
+        ob.v[b4 + i] = y;
+        ss += dot(y, y);
+    }
+    float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
+    for (uint i = tid; i < D4; i += 512u) {
+        ob.v[b4 + i] = (ob.v[b4 + i] * sc) * nwb.v[i];
+    }
+}
+#else
 shared float s_red[8];
 
 float wg_sum(float val, uint sg, uint ln) {
@@ -1553,9 +1637,7 @@ float wg_sum(float val, uint sg, uint ln) {
         if (ln == 0u) s_red[0] = t;
     }
     barrier();
-    float res = s_red[0];
-    barrier();
-    return res;
+    return s_red[0];
 }
 
 void main() {
@@ -1634,83 +1716,12 @@ void main() {
         return;
     }
 
-    if (v4_base && v4_c && v4_m) {
-        const uint D4 = D >> 2u;
-        const uint b4 = base >> 2u;
-        const uint c4 = c_base >> 2u;
-        const uint m4 = m_base >> 2u;
-        ConstBufVec4 cb  = ConstBufVec4(pc.cur_va);
-        ConstBufVec4 mb  = ConstBufVec4(pc.msg_va);
-        ConstBufVec4 gb  = ConstBufVec4(pc.gain_va);
-        ConstBufVec4 fb  = ConstBufVec4(pc.forget_va);
-        ConstBufVec4 nwb = ConstBufVec4(pc.norm_w_va);
-        BufVec4      ob  = BufVec4(pc.out_va);
-        if (D4 <= 1024u) {
-            vec4 ry[4];
-            float ss = 0.0;
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint i = tid + k * 256u;
-                vec4 y = vec4(0.0);
-                if (i < D4) {
-                    vec4 c = cb.v[c4 + i];
-                    vec4 m = mb.v[m4 + i];
-                    vec4 g = tanh(gb.v[b4 + i]);
-                    y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fb.v[b4 + i]) * c) + g * m);
-                }
-                ry[k] = y;
-                ss += dot(y, y);
-            }
-            float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint i = tid + k * 256u;
-                if (i < D4) ob.v[b4 + i] = (ry[k] * sc) * nwb.v[i];
-            }
-            return;
-        }
-        float ss = 0.0;
-        for (uint i = tid; i < D4; i += 256u) {
-            vec4 c = cb.v[c4 + i];
-            vec4 m = mb.v[m4 + i];
-            vec4 g = tanh(gb.v[b4 + i]);
-            vec4 y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fb.v[b4 + i]) * c) + g * m);
-            ob.v[b4 + i] = y;
-            ss += dot(y, y);
-        }
-        float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
-        for (uint i = tid; i < D4; i += 256u) {
-            ob.v[b4 + i] = (ob.v[b4 + i] * sc) * nwb.v[i];
-        }
-        return;
-    }
-
     ConstBufF32 cbf  = ConstBufF32(pc.cur_va);
     ConstBufF32 mbf  = ConstBufF32(pc.msg_va);
     ConstBufF32 gbf  = ConstBufF32(pc.gain_va);
     ConstBufF32 fbf  = ConstBufF32(pc.forget_va);
     ConstBufF32 nwbf = ConstBufF32(pc.norm_w_va);
     BufF32      obf  = BufF32(pc.out_va);
-    if (D <= 2560u) {
-        float ry[10];
-        float ss = 0.0;
-        [[unroll]] for (uint k = 0u; k < 10u; ++k) {
-            uint i = tid + k * 256u;
-            float y = 0.0;
-            if (i < D) {
-                float c = cbf.v[c_base + i * c_nb0];
-                float m = mbf.v[m_base + i * m_nb0];
-                float g = tanh(gbf.v[base + i]);
-                y = (pc.mode == 2u) ? (c + g * m) : ((c - tanh(fbf.v[base + i]) * c) + g * m);
-            }
-            ry[k] = y;
-            ss += y * y;
-        }
-        float sc = inversesqrt(wg_sum(ss, sg, ln) / float(D) + pc.eps_norm);
-        [[unroll]] for (uint k = 0u; k < 10u; ++k) {
-            uint i = tid + k * 256u;
-            if (i < D) obf.v[base + i] = (ry[k] * sc) * nwbf.v[i];
-        }
-        return;
-    }
     float ss = 0.0;
     for (uint i = tid; i < D; i += 256u) {
         float c = cbf.v[c_base + i * c_nb0];
@@ -1725,6 +1736,7 @@ void main() {
         obf.v[base + i] = (obf.v[base + i] * sc) * nwbf.v[i];
     }
 }
+#endif
 )GLSL";
 
 struct ctrl_mix_push {
@@ -1876,11 +1888,10 @@ struct ctrl_norm_cat_push {
 };
 static_assert(sizeof(ctrl_norm_cat_push) <= AGX_MAX_PUSH_BYTES, "ctrl_norm_cat_push > 256B");
 
-// Wave 14 Fused 2-Wave Native-FP32 8x8 Coopmat `control()` Kernels:
-//   Wave 1 (`k_glsl_ctrl_norm_down`): per-token RMSNorm(cur) + RMSNorm(msg) + W_down -> SLC-pinned gate[rank, M]
-//   Wave 2 (`k_glsl_ctrl_up_mix`):    W_forget & W_gain (from sh_gate) + inline mix + optional trailing weighted RMSNorm
-// Eliminates 96 STRONG_USC barriers, 288 dispatches, and ~25.3 GB streaming DRAM on pp2048!
-// Grid: (ceil(n_tokens / 16), 1, 1), Local: (128, 1, 1).
+// Wave 43 Fused 2-Wave Native-FP32 8x8 Coopmat `control()` Kernels (256T, WG_M=32):
+//   Wave 1 (`k_glsl_ctrl_norm_down`): 256T (8 SGs = 64R), WG_M=32, double-buffered sh_x (HALF barriers, HALF W traffic, 2x occupancy!)
+//   Wave 2 (`k_glsl_ctrl_up_mix`):    256T (8 SGs = 64D), WG_M=32, ZERO sh_f/sh_g, 1-4 barriers total (vs 145!), HALF W traffic!
+// Grid: (ceil(n_tokens / 32), 1, 1), Local: (256, 1, 1).
 static const char * k_glsl_ctrl_norm_down = R"GLSL(
 #version 450
 #extension GL_EXT_buffer_reference : require
@@ -1892,7 +1903,7 @@ static const char * k_glsl_ctrl_norm_down = R"GLSL(
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer ConstBufF32  { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly  buffer ConstBufVec2 { vec2  v[]; };
@@ -1914,14 +1925,14 @@ layout(push_constant, scalar) uniform PushArgs {
     uint     msg_nb1;
 } pc;
 
-shared float sh_inv[32];
-shared float sh_x[64 * 17];
+shared float sh_inv[64];
+shared float sh_x[2][32 * 33];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint sg  = tid >> 5u;
     const uint ln  = tid & 31u;
-    const uint t0  = gl_WorkGroupID.x * 16u;
+    const uint t0  = gl_WorkGroupID.x * 32u;
     if (t0 >= pc.n_tokens) return;
 
     const uint D     = pc.n_embd;
@@ -1972,103 +1983,98 @@ void main() {
         ss_m = subgroupAdd(ss_m);
         if (ln == 0u) {
             sh_inv[mt]       = (tok < pc.n_tokens) ? inversesqrt(ss_c / float(D) + pc.eps) : 0.0;
-            sh_inv[16u + mt] = (tok < pc.n_tokens) ? inversesqrt(ss_m / float(D) + pc.eps) : 0.0;
+            sh_inv[32u + mt] = (tok < pc.n_tokens) ? inversesqrt(ss_m / float(D) + pc.eps) : 0.0;
         }
     }
     barrier();
 
     const uint lr        = ((ln >> 1u) & 3u) | ((ln >> 2u) & 4u);
     const uint lc0       = ((ln & 1u) << 1u) | ((ln >> 1u) & 4u);
-    const uint mt_ld     = tid >> 3u;
-    const uint dk4       = tid & 7u;
+    const uint mt_ld     = tid >> 3u; // 0..31 (1 token per 8 threads)
+    const uint dk4       = tid & 7u;  // 0..7  (vec4 along K=32)
     const uint tok_ld    = t0 + mt_ld;
     const bool tok_ld_ok = (tok_ld < pc.n_tokens);
 
-    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C00 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C01 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C10 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C11 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C2 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C3 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
 
     const uint r0       = sg * 8u + lr;
-    const uint r1       = (4u + sg) * 8u + lr;
     const bool r0_ok    = (r0 < R);
-    const bool r1_ok    = (r1 < R);
     const uint w_row_v2 = D;
     ConstBufVec2 wb     = ConstBufVec2(pc.w_down_va);
 
+    uint buf = 0u;
     [[dont_unroll]] for (uint half_i = 0u; half_i < 2u; ++half_i) {
         const uint64_t src_va = (half_i == 0u) ? pc.cur_va : pc.msg_va;
         const uint     s_nb0  = (half_i == 0u) ? c_nb0 : m_nb0;
         const uint     s_nb1  = (half_i == 0u) ? c_nb1 : m_nb1;
         const bool     is_v4  = (half_i == 0u) ? cur_v4 : msg_v4;
-        const float    inv_s  = sh_inv[half_i * 16u + mt_ld];
+        const float    inv_s  = sh_inv[half_i * 32u + mt_ld];
         const uint     w_half = half_i * (D >> 1u);
+        const uint64_t row_va = src_va + uint64_t(tok_ld * s_nb1) * 4ul;
 
-        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 64u) {
-            if (d0 != 0u || half_i != 0u) {
-                barrier();
-            }
-            [[unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
-                const uint dc = d0 + hi * 32u + (dk4 << 2u);
-                vec4 xv = vec4(0.0);
-                if (tok_ld_ok && dc < D) {
-                    if (is_v4) {
-                        xv = ConstBufVec4(src_va + uint64_t(tok_ld * s_nb1) * 4ul).v[dc >> 2u] * inv_s;
-                    } else {
-                        ConstBufF32 sf = ConstBufF32(src_va + uint64_t(tok_ld * s_nb1) * 4ul);
-                        xv = vec4(sf.v[(dc + 0u) * s_nb0], sf.v[(dc + 1u) * s_nb0],
-                                  sf.v[(dc + 2u) * s_nb0], sf.v[(dc + 3u) * s_nb0]) * inv_s;
-                    }
+        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
+            const uint dc = d0 + (dk4 << 2u);
+            vec4 xv = vec4(0.0);
+            if (tok_ld_ok && dc < D) {
+                if (is_v4) {
+                    xv = ConstBufVec4(row_va).v[dc >> 2u] * inv_s;
+                } else {
+                    ConstBufF32 sf = ConstBufF32(row_va);
+                    xv = vec4(sf.v[(dc + 0u) * s_nb0], sf.v[(dc + 1u) * s_nb0],
+                              sf.v[(dc + 2u) * s_nb0], sf.v[(dc + 3u) * s_nb0]) * inv_s;
                 }
-                const uint sh_k = hi * 32u + (dk4 << 2u);
-                sh_x[(sh_k + 0u) * 17u + mt_ld] = xv.x;
-                sh_x[(sh_k + 1u) * 17u + mt_ld] = xv.y;
-                sh_x[(sh_k + 2u) * 17u + mt_ld] = xv.z;
-                sh_x[(sh_k + 3u) * 17u + mt_ld] = xv.w;
             }
+            const uint sh_k = dk4 << 2u;
+            sh_x[buf][(sh_k + 0u) * 33u + mt_ld] = xv.x;
+            sh_x[buf][(sh_k + 1u) * 33u + mt_ld] = xv.y;
+            sh_x[buf][(sh_k + 2u) * 33u + mt_ld] = xv.z;
+            sh_x[buf][(sh_k + 3u) * 33u + mt_ld] = xv.w;
             barrier();
 
-            const uint k_lim = min(64u, D - d0);
+            const uint k_lim = min(32u, D - d0);
             [[dont_unroll]] for (uint kk = 0u; kk < k_lim; kk += 8u) {
-                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1;
-                coopMatLoad(B0, sh_x, kk * 17u + 0u, 17u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(B1, sh_x, kk * 17u + 8u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1, B2, B3;
+                coopMatLoad(B0, sh_x[buf], kk * 33u +  0u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B1, sh_x[buf], kk * 33u +  8u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B2, sh_x[buf], kk * 33u + 16u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B3, sh_x[buf], kk * 33u + 24u, 33u, gl_CooperativeMatrixLayoutRowMajor);
 
-                const uint col_v2 = w_half + ((d0 + kk + lc0) >> 1u);
                 if (r0_ok) {
+                    const uint col_v2 = w_half + ((d0 + kk + lc0) >> 1u);
                     vec2 wp = wb.v[r0 * w_row_v2 + col_v2];
                     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> A0;
                     A0[0] = wp.x; A0[1] = wp.y;
-                    C00 = coopMatMulAdd(A0, B0, C00);
-                    C01 = coopMatMulAdd(A0, B1, C01);
-                }
-                if (r1_ok) {
-                    vec2 wp = wb.v[r1 * w_row_v2 + col_v2];
-                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> A1;
-                    A1[0] = wp.x; A1[1] = wp.y;
-                    C10 = coopMatMulAdd(A1, B0, C10);
-                    C11 = coopMatMulAdd(A1, B1, C11);
+                    C0 = coopMatMulAdd(A0, B0, C0);
+                    C1 = coopMatMulAdd(A0, B1, C1);
+                    C2 = coopMatMulAdd(A0, B2, C2);
+                    C3 = coopMatMulAdd(A0, B3, C3);
                 }
             }
+            buf ^= 1u;
         }
     }
 
-    BufF32W gb = BufF32W(pc.gate_va);
-    const uint m0 = t0 + lc0;
-    const uint m1 = m0 + 1u;
-    const uint m2 = t0 + 8u + lc0;
-    const uint m3 = m2 + 1u;
     if (r0_ok) {
-        if (m0 < pc.n_tokens) gb.v[m0 * R + r0] = C00[0];
-        if (m1 < pc.n_tokens) gb.v[m1 * R + r0] = C00[1];
-        if (m2 < pc.n_tokens) gb.v[m2 * R + r0] = C01[0];
-        if (m3 < pc.n_tokens) gb.v[m3 * R + r0] = C01[1];
-    }
-    if (r1_ok) {
-        if (m0 < pc.n_tokens) gb.v[m0 * R + r1] = C10[0];
-        if (m1 < pc.n_tokens) gb.v[m1 * R + r1] = C10[1];
-        if (m2 < pc.n_tokens) gb.v[m2 * R + r1] = C11[0];
-        if (m3 < pc.n_tokens) gb.v[m3 * R + r1] = C11[1];
+        BufF32W gb = BufF32W(pc.gate_va);
+        const uint m0 = t0 + lc0;
+        const uint m1 = m0 + 1u;
+        const uint m2 = t0 + 8u + lc0;
+        const uint m3 = m2 + 1u;
+        const uint m4 = t0 + 16u + lc0;
+        const uint m5 = m4 + 1u;
+        const uint m6 = t0 + 24u + lc0;
+        const uint m7 = m6 + 1u;
+        if (m0 < pc.n_tokens) gb.v[m0 * R + r0] = C0[0];
+        if (m1 < pc.n_tokens) gb.v[m1 * R + r0] = C0[1];
+        if (m2 < pc.n_tokens) gb.v[m2 * R + r0] = C1[0];
+        if (m3 < pc.n_tokens) gb.v[m3 * R + r0] = C1[1];
+        if (m4 < pc.n_tokens) gb.v[m4 * R + r0] = C2[0];
+        if (m5 < pc.n_tokens) gb.v[m5 * R + r0] = C2[1];
+        if (m6 < pc.n_tokens) gb.v[m6 * R + r0] = C3[0];
+        if (m7 < pc.n_tokens) gb.v[m7 * R + r0] = C3[1];
     }
 }
 )GLSL";
@@ -2092,7 +2098,7 @@ static const char * k_glsl_ctrl_up_mix = R"GLSL(
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer ConstBufF32  { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly buffer ConstBufVec2 { vec2  v[]; };
@@ -2118,15 +2124,13 @@ layout(push_constant, scalar) uniform PushArgs {
     uint     msg_nb1;
 } pc;
 
-shared float sh_gate[64 * 17];
-shared float sh_f[16 * 33];
-shared float sh_g[16 * 33];
+shared float sh_gate[64 * 33];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint sg  = tid >> 5u;
     const uint ln  = tid & 31u;
-    const uint t0  = gl_WorkGroupID.x * 16u;
+    const uint t0  = gl_WorkGroupID.x * 32u;
     if (t0 >= pc.n_tokens) return;
 
     const uint D     = pc.n_embd;
@@ -2138,31 +2142,20 @@ void main() {
     const uint m_nb0 = (pc.msg_nb0 > 0u) ? pc.msg_nb0 : 1u;
     const uint m_nb1 = (pc.msg_nb1 > 0u) ? pc.msg_nb1 : D;
 
-    const bool cur_v4 = (c_nb0 == 1u) && ((c_nb1 & 3u) == 0u) && ((pc.cur_va & 15ul) == 0ul);
-    const bool msg_v4 = (m_nb0 == 1u) && ((m_nb1 & 3u) == 0u) && ((pc.msg_va & 15ul) == 0ul);
-    const bool out_v4 = ((D & 3u) == 0u) && ((pc.out_va & 15ul) == 0ul);
-    const bool all_v4 = cur_v4 && msg_v4 && out_v4;
-
     ConstBufF32 gb = ConstBufF32(pc.gate_va);
-    [[dont_unroll]] for (uint mt = sg; mt < 16u; mt += 4u) {
+    [[dont_unroll]] for (uint mt = sg; mt < 32u; mt += 8u) {
         const uint tok    = t0 + mt;
         const bool tok_ok = (tok < pc.n_tokens);
         const uint row_b  = tok * R;
         for (uint r = ln; r < R; r += 32u) {
-            sh_gate[r * 17u + mt] = tok_ok ? gb.v[row_b + r] : 0.0;
+            sh_gate[r * 33u + mt] = tok_ok ? gb.v[row_b + r] : 0.0;
         }
     }
     barrier();
 
-    const uint lr  = ((ln >> 1u) & 3u) | ((ln >> 2u) & 4u);
-    const uint lc0 = ((ln & 1u) << 1u) | ((ln >> 1u) & 4u);
+    const uint lr    = ((ln >> 1u) & 3u) | ((ln >> 2u) & 4u);
+    const uint lc0   = ((ln & 1u) << 1u) | ((ln >> 1u) & 4u);
     const uint d_loc = sg * 8u + lr;
-
-    const uint mt_c   = tid >> 3u; // 0..15 (1 token per 8 threads)
-    const uint d4_c   = tid & 7u;  // 0..7  (vec4 along D, 32 contiguous floats = 128B!)
-    const uint tok_c  = t0 + mt_c;
-    const bool tok_ok = (tok_c < pc.n_tokens);
-    const uint fg_off = mt_c * 33u + (d4_c << 2u);
 
     ConstBufVec2 wf = ConstBufVec2(pc.w_forget_va);
     ConstBufVec2 wg = ConstBufVec2(pc.w_gain_va);
@@ -2170,28 +2163,46 @@ void main() {
     ConstBufF32  mb = ConstBufF32(pc.msg_va);
     BufF32RW     ob = BufF32RW(pc.out_va);
 
-    const uint64_t cur_row_va = pc.cur_va + uint64_t(tok_c * c_nb1) * 4ul;
-    const uint64_t msg_row_va = pc.msg_va + uint64_t(tok_c * m_nb1) * 4ul;
-    const uint64_t out_row_va = pc.out_va + uint64_t(tok_c * D) * 4ul;
-    ConstBufVec4 cb4 = ConstBufVec4(cur_row_va);
-    ConstBufVec4 mb4 = ConstBufVec4(msg_row_va);
-    BufVec4RW    ob4 = BufVec4RW(out_row_va);
+    const uint m0 = t0 + lc0;
+    const uint m1 = m0 + 1u;
+    const uint m2 = t0 + 8u + lc0;
+    const uint m3 = m2 + 1u;
+    const uint m4 = t0 + 16u + lc0;
+    const uint m5 = m4 + 1u;
+    const uint m6 = t0 + 24u + lc0;
+    const uint m7 = m6 + 1u;
 
-    float ss_c = 0.0;
+    const bool ok0 = (m0 < pc.n_tokens);
+    const bool ok1 = (m1 < pc.n_tokens);
+    const bool ok2 = (m2 < pc.n_tokens);
+    const bool ok3 = (m3 < pc.n_tokens);
+    const bool ok4 = (m4 < pc.n_tokens);
+    const bool ok5 = (m5 < pc.n_tokens);
+    const bool ok6 = (m6 < pc.n_tokens);
+    const bool ok7 = (m7 < pc.n_tokens);
 
-    [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
+    float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0, ss3 = 0.0;
+    float ss4 = 0.0, ss5 = 0.0, ss6 = 0.0, ss7 = 0.0;
+
+    [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 64u) {
         const uint d    = d0 + d_loc;
         const bool d_ok = (d < D);
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> F0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> F1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> F2 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> F3 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> G0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> G1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> G2 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> G3 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
 
         const uint w_row = d * R2;
         [[dont_unroll]] for (uint r8 = 0u; r8 < R; r8 += 8u) {
-            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1;
-            coopMatLoad(B0, sh_gate, r8 * 17u + 0u, 17u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(B1, sh_gate, r8 * 17u + 8u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1, B2, B3;
+            coopMatLoad(B0, sh_gate, r8 * 33u +  0u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(B1, sh_gate, r8 * 33u +  8u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(B2, sh_gate, r8 * 33u + 16u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(B3, sh_gate, r8 * 33u + 24u, 33u, gl_CooperativeMatrixLayoutRowMajor);
 
             const uint w_idx = w_row + ((r8 + lc0) >> 1u);
             vec2 fp = d_ok ? wf.v[w_idx] : vec2(0.0);
@@ -2202,67 +2213,107 @@ void main() {
 
             F0 = coopMatMulAdd(Af, B0, F0);
             F1 = coopMatMulAdd(Af, B1, F1);
+            F2 = coopMatMulAdd(Af, B2, F2);
+            F3 = coopMatMulAdd(Af, B3, F3);
             G0 = coopMatMulAdd(Ag, B0, G0);
             G1 = coopMatMulAdd(Ag, B1, G1);
+            G2 = coopMatMulAdd(Ag, B2, G2);
+            G3 = coopMatMulAdd(Ag, B3, G3);
         }
 
-        if (d0 > 0u) {
-            barrier();
-        }
-        sh_f[lc0 * 33u + d_loc]        = F0[0];
-        sh_f[(lc0 + 1u) * 33u + d_loc] = F0[1];
-        sh_f[(8u + lc0) * 33u + d_loc] = F1[0];
-        sh_f[(9u + lc0) * 33u + d_loc] = F1[1];
-        sh_g[lc0 * 33u + d_loc]        = G0[0];
-        sh_g[(lc0 + 1u) * 33u + d_loc] = G0[1];
-        sh_g[(8u + lc0) * 33u + d_loc] = G1[0];
-        sh_g[(9u + lc0) * 33u + d_loc] = G1[1];
-        barrier();
-
-        if (tok_ok) {
-            const uint d_base = d0 + (d4_c << 2u);
-            if (all_v4 && (d_base + 3u < D)) {
-                const uint idx4 = d_base >> 2u;
-                const vec4 c = cb4.v[idx4];
-                const vec4 m = mb4.v[idx4];
-                const vec4 f = vec4(sh_f[fg_off + 0u], sh_f[fg_off + 1u], sh_f[fg_off + 2u], sh_f[fg_off + 3u]);
-                const vec4 g = vec4(sh_g[fg_off + 0u], sh_g[fg_off + 1u], sh_g[fg_off + 2u], sh_g[fg_off + 3u]);
-                const vec4 y = (c - tanh(f) * c) + tanh(g) * m;
-                ob4.v[idx4] = y;
-                ss_c += dot(y, y);
-            } else {
-                const uint c_b = tok_c * c_nb1;
-                const uint m_b = tok_c * m_nb1;
-                const uint o_b = tok_c * D;
-                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    const uint dj = d_base + j;
-                    if (dj < D) {
-                        const float c = cb.v[c_b + dj * c_nb0];
-                        const float m = mb.v[m_b + dj * m_nb0];
-                        const float y = (c - tanh(sh_f[fg_off + j]) * c) + tanh(sh_g[fg_off + j]) * m;
-                        ob.v[o_b + dj] = y;
-                        ss_c += y * y;
-                    }
-                }
+        if (d_ok) {
+            const uint dc = d * c_nb0;
+            const uint dm = d * m_nb0;
+            if (ok0) {
+                float c = cb.v[m0 * c_nb1 + dc]; float m = mb.v[m0 * m_nb1 + dm];
+                float y = (c - tanh(F0[0]) * c) + tanh(G0[0]) * m;
+                ob.v[m0 * D + d] = y; ss0 += y * y;
+            }
+            if (ok1) {
+                float c = cb.v[m1 * c_nb1 + dc]; float m = mb.v[m1 * m_nb1 + dm];
+                float y = (c - tanh(F0[1]) * c) + tanh(G0[1]) * m;
+                ob.v[m1 * D + d] = y; ss1 += y * y;
+            }
+            if (ok2) {
+                float c = cb.v[m2 * c_nb1 + dc]; float m = mb.v[m2 * m_nb1 + dm];
+                float y = (c - tanh(F1[0]) * c) + tanh(G1[0]) * m;
+                ob.v[m2 * D + d] = y; ss2 += y * y;
+            }
+            if (ok3) {
+                float c = cb.v[m3 * c_nb1 + dc]; float m = mb.v[m3 * m_nb1 + dm];
+                float y = (c - tanh(F1[1]) * c) + tanh(G1[1]) * m;
+                ob.v[m3 * D + d] = y; ss3 += y * y;
+            }
+            if (ok4) {
+                float c = cb.v[m4 * c_nb1 + dc]; float m = mb.v[m4 * m_nb1 + dm];
+                float y = (c - tanh(F2[0]) * c) + tanh(G2[0]) * m;
+                ob.v[m4 * D + d] = y; ss4 += y * y;
+            }
+            if (ok5) {
+                float c = cb.v[m5 * c_nb1 + dc]; float m = mb.v[m5 * m_nb1 + dm];
+                float y = (c - tanh(F2[1]) * c) + tanh(G2[1]) * m;
+                ob.v[m5 * D + d] = y; ss5 += y * y;
+            }
+            if (ok6) {
+                float c = cb.v[m6 * c_nb1 + dc]; float m = mb.v[m6 * m_nb1 + dm];
+                float y = (c - tanh(F3[0]) * c) + tanh(G3[0]) * m;
+                ob.v[m6 * D + d] = y; ss6 += y * y;
+            }
+            if (ok7) {
+                float c = cb.v[m7 * c_nb1 + dc]; float m = mb.v[m7 * m_nb1 + dm];
+                float y = (c - tanh(F3[1]) * c) + tanh(G3[1]) * m;
+                ob.v[m7 * D + d] = y; ss7 += y * y;
             }
         }
     }
 
     if (pc.norm_w_va != 0ul) {
-        ss_c += subgroupShuffleXor(ss_c, 1u);
-        ss_c += subgroupShuffleXor(ss_c, 2u);
-        ss_c += subgroupShuffleXor(ss_c, 4u);
-        if (tok_ok) {
-            const float sc = inversesqrt(ss_c / float(D) + pc.eps_norm);
-            const bool nw_v4 = out_v4 && ((pc.norm_w_va & 15ul) == 0ul);
+        ss0 += subgroupShuffleXor(ss0, 2u); ss0 += subgroupShuffleXor(ss0, 4u); ss0 += subgroupShuffleXor(ss0, 16u);
+        ss1 += subgroupShuffleXor(ss1, 2u); ss1 += subgroupShuffleXor(ss1, 4u); ss1 += subgroupShuffleXor(ss1, 16u);
+        ss2 += subgroupShuffleXor(ss2, 2u); ss2 += subgroupShuffleXor(ss2, 4u); ss2 += subgroupShuffleXor(ss2, 16u);
+        ss3 += subgroupShuffleXor(ss3, 2u); ss3 += subgroupShuffleXor(ss3, 4u); ss3 += subgroupShuffleXor(ss3, 16u);
+        ss4 += subgroupShuffleXor(ss4, 2u); ss4 += subgroupShuffleXor(ss4, 4u); ss4 += subgroupShuffleXor(ss4, 16u);
+        ss5 += subgroupShuffleXor(ss5, 2u); ss5 += subgroupShuffleXor(ss5, 4u); ss5 += subgroupShuffleXor(ss5, 16u);
+        ss6 += subgroupShuffleXor(ss6, 2u); ss6 += subgroupShuffleXor(ss6, 4u); ss6 += subgroupShuffleXor(ss6, 16u);
+        ss7 += subgroupShuffleXor(ss7, 2u); ss7 += subgroupShuffleXor(ss7, 4u); ss7 += subgroupShuffleXor(ss7, 16u);
+        barrier();
+        if (lr == 0u) {
+            const uint sb = sg * 32u;
+            sh_gate[sb + lc0]        = ss0;
+            sh_gate[sb + lc0 + 1u]   = ss1;
+            sh_gate[sb + 8u + lc0]   = ss2;
+            sh_gate[sb + 9u + lc0]   = ss3;
+            sh_gate[sb + 16u + lc0]  = ss4;
+            sh_gate[sb + 17u + lc0]  = ss5;
+            sh_gate[sb + 24u + lc0]  = ss6;
+            sh_gate[sb + 25u + lc0]  = ss7;
+        }
+        barrier();
+        if (tid < 32u) {
+            float tot = 0.0;
+            [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                tot += sh_gate[s * 32u + tid];
+            }
+            sh_gate[256u + tid] = inversesqrt(tot / float(D) + pc.eps_norm);
+        }
+        barrier();
+
+        const uint mt_c  = tid >> 3u; // 0..31
+        const uint d4_c  = tid & 7u;  // 0..7
+        const uint tok_c = t0 + mt_c;
+        if (tok_c < pc.n_tokens) {
+            const float sc    = sh_gate[256u + mt_c];
+            const bool out_v4 = ((D & 3u) == 0u) && ((pc.out_va & 15ul) == 0ul);
+            const bool nw_v4  = out_v4 && ((pc.norm_w_va & 15ul) == 0ul);
             if (nw_v4) {
+                BufVec4RW    ob4  = BufVec4RW(pc.out_va + uint64_t(tok_c * D) * 4ul);
                 ConstBufVec4 nwb4 = ConstBufVec4(pc.norm_w_va);
                 for (uint d4 = d4_c; d4 < D4; d4 += 8u) {
                     ob4.v[d4] = (ob4.v[d4] * sc) * nwb4.v[d4];
                 }
             } else {
                 ConstBufF32 nwb = ConstBufF32(pc.norm_w_va);
-                const uint o_b = tok_c * D;
+                const uint o_b  = tok_c * D;
                 for (uint d = d4_c; d < D; d += 8u) {
                     ob.v[o_b + d] = (ob.v[o_b + d] * sc) * nwb.v[d];
                 }
@@ -2290,10 +2341,29 @@ static const char * k_glsl_mix_attn = R"GLSL(
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
+// MIX_MODE:
+//   0 = fused_q4, Q==1, trailing RMS_NORM (256T, ro[4])
+//   1 = fused_q4, Q==2, trailing RMS_NORM (256T, ro0[3], ro1[3])
+//   2 = fused_q4, Q==3, trailing RMS_NORM (512T, ro0[2], ro1[2], ro2[2] -> 24 regs, ActSG=32!)
+//   3 = fused_q4, plain (no trailing RMS_NORM; handles separate or interleaved outs)
+//   4 = scalar fallback (!fused_q4)
+#ifndef MIX_MODE
+#define MIX_MODE 0
+#endif
+
+#if MIX_MODE == 2
+#define MIX_WG_SIZE 512u
+#define MIX_N_SGS   16u
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+#else
+#define MIX_WG_SIZE 256u
+#define MIX_N_SGS   8u
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer BufF32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ConstBufF32 { float v[]; };
@@ -2323,7 +2393,7 @@ layout(push_constant) uniform PushArgs {
 } pc;
 
 shared float s_w[4][32];
-shared float s_red[8];
+shared float s_red[MIX_N_SGS];
 shared float s_extra_inv_rms;
 
 void main() {
@@ -2338,315 +2408,441 @@ void main() {
     const uint Q   = pc.n_queries;
     const bool has_extra = (pc.extra_va != 0ul);
     const uint S_base = has_extra ? (S - 1u) : S;
-    const bool fused_q4 = (Q <= 4u) && ((D & 3u) == 0u) &&
-                          (((pc.states_va | pc.extra_va | pc.queries_va) & 15ul) == 0ul);
 
     const uint q_tok  = tok % pc.q_ne2;
     const uint s_tok  = tok * S_base * D;
     const uint e_tok  = tok * D;
 
-    if (fused_q4) {
-        // Fast Wave 6/8 multi-query vec4 path: 1 WG computes ALL Q <= 4 queries, reading states ONCE!
-        const uint D4 = D >> 2u;
-        if (has_extra) {
-            if (pc.extra_do_rms != 0u) {
-                ConstBufVec4 eb = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul);
-                float ss = 0.0;
-                for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                    vec4 x = eb.v[i4];
-                    ss += dot(x, x);
-                }
-                float sg_s = subgroupAdd(ss);
-                if (ln == 0u) s_red[sg] = sg_s;
-                barrier();
-                if (sg == 0u) {
-                    float tot = subgroupAdd((ln < 8u) ? s_red[ln] : 0.0);
-                    if (ln == 0u) s_extra_inv_rms = inversesqrt(tot / float(D) + pc.extra_eps);
-                }
-                barrier();
-            } else if (tid == 0u) {
-                s_extra_inv_rms = 1.0;
+#if MIX_MODE != 4
+    const uint D4 = D >> 2u;
+    if (has_extra) {
+        if (pc.extra_do_rms != 0u) {
+            ConstBufVec4 eb = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul);
+            float ss = 0.0;
+            for (uint i4 = tid; i4 < D4; i4 += MIX_WG_SIZE) {
+                vec4 x = eb.v[i4];
+                ss += dot(x, x);
+            }
+            float sg_s = subgroupAdd(ss);
+            if (ln == 0u) s_red[sg] = sg_s;
+            barrier();
+            if (sg == 0u) {
+                float tot = subgroupAdd((ln < MIX_N_SGS) ? s_red[ln] : 0.0);
+                if (ln == 0u) s_extra_inv_rms = inversesqrt(tot / float(D) + pc.extra_eps);
             }
             barrier();
+        } else {
+            if (tid == 0u) s_extra_inv_rms = 1.0;
+            barrier();
         }
+    }
 
-        const uint64_t q_tok_va = pc.queries_va + uint64_t(q_tok * Q * D) * 4ul;
-        ConstBufVec4 qb = ConstBufVec4(q_tok_va);
-        for (uint s = sg; s < S; s += 8u) {
-            const bool is_ex = has_extra && (s == S_base);
-            ConstBufVec4 xb = is_ex
-                ? ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul)
-                : ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul);
-            vec4 acc = vec4(0.0);
-            for (uint i4 = ln; i4 < D4; i4 += 32u) {
-                vec4 xv = xb.v[i4];
-                acc.x += dot(xv, qb.v[i4]);
-                if (Q >= 2u) acc.y += dot(xv, qb.v[D4 + i4]);
-                if (Q >= 3u) acc.z += dot(xv, qb.v[2u * D4 + i4]);
-                if (Q >= 4u) acc.w += dot(xv, qb.v[3u * D4 + i4]);
-            }
-            float sc = pc.scale * (is_ex ? s_extra_inv_rms : 1.0);
-            float d0 = subgroupAdd(acc.x);
-            float d1 = (Q >= 2u) ? subgroupAdd(acc.y) : 0.0;
-            float d2 = (Q >= 3u) ? subgroupAdd(acc.z) : 0.0;
-            float d3 = (Q >= 4u) ? subgroupAdd(acc.w) : 0.0;
-            if (ln == 0u) {
-                s_w[0][s] = d0 * sc;
-                if (Q >= 2u) s_w[1][s] = d1 * sc;
-                if (Q >= 3u) s_w[2][s] = d2 * sc;
-                if (Q >= 4u) s_w[3][s] = d3 * sc;
-            }
+    const uint64_t q_tok_va = pc.queries_va + uint64_t(q_tok * Q * D) * 4ul;
+    ConstBufVec4 qb = ConstBufVec4(q_tok_va);
+    for (uint s = sg; s < S; s += MIX_N_SGS) {
+        const bool is_ex = has_extra && (s == S_base);
+        ConstBufVec4 xb = is_ex
+            ? ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul)
+            : ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul);
+        vec4 acc = vec4(0.0);
+        for (uint i4 = ln; i4 < D4; i4 += 32u) {
+            vec4 xv = xb.v[i4];
+            acc.x += dot(xv, qb.v[i4]);
+  #if MIX_MODE == 1 || MIX_MODE == 2
+            acc.y += dot(xv, qb.v[D4 + i4]);
+  #elif MIX_MODE == 3
+            if (Q >= 2u) acc.y += dot(xv, qb.v[D4 + i4]);
+  #endif
+  #if MIX_MODE == 2
+            acc.z += dot(xv, qb.v[2u * D4 + i4]);
+  #elif MIX_MODE == 3
+            if (Q >= 3u) acc.z += dot(xv, qb.v[2u * D4 + i4]);
+            if (Q >= 4u) acc.w += dot(xv, qb.v[3u * D4 + i4]);
+  #endif
         }
-        barrier();
-
-        if (sg < Q) {
-            float v  = (ln < S) ? s_w[sg][ln] : uintBitsToFloat(0xFF800000u);
-            float mx = subgroupMax(v);
-            float e  = (ln < S) ? exp(v - mx) : 0.0;
-            float sm = subgroupAdd(e);
-            if (ln < S) {
-                float p = (sm > 0.0) ? (e / sm) : 0.0;
-                if (has_extra && ln == S_base) p *= s_extra_inv_rms;
-                s_w[sg][ln] = p;
-            }
+        float sc = pc.scale * (is_ex ? s_extra_inv_rms : 1.0);
+        float d0 = subgroupAdd(acc.x);
+  #if MIX_MODE == 1 || MIX_MODE == 2
+        float d1 = subgroupAdd(acc.y);
+  #elif MIX_MODE == 3
+        float d1 = (Q >= 2u) ? subgroupAdd(acc.y) : 0.0;
+  #endif
+  #if MIX_MODE == 2
+        float d2 = subgroupAdd(acc.z);
+  #elif MIX_MODE == 3
+        float d2 = (Q >= 3u) ? subgroupAdd(acc.z) : 0.0;
+        float d3 = (Q >= 4u) ? subgroupAdd(acc.w) : 0.0;
+  #endif
+        if (ln == 0u) {
+            s_w[0][s] = d0 * sc;
+  #if MIX_MODE == 1 || MIX_MODE == 2
+            s_w[1][s] = d1 * sc;
+  #elif MIX_MODE == 3
+            if (Q >= 2u) s_w[1][s] = d1 * sc;
+  #endif
+  #if MIX_MODE == 2
+            s_w[2][s] = d2 * sc;
+  #elif MIX_MODE == 3
+            if (Q >= 3u) s_w[2][s] = d2 * sc;
+            if (Q >= 4u) s_w[3][s] = d3 * sc;
+  #endif
         }
-        barrier();
+    }
+    barrier();
 
-        // Wave 8 Fused Trailing `[CONT(VIEW_3D)] -> RMS_NORM -> MUL(norm_w)` Epilogue!
-        if (Q == 1u && (pc.norm_flags & 2u) != 0u) {
-            ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
-            BufVec4      ob0 = BufVec4(pc.out_va + uint64_t(e_tok) * 4ul);
-            if (D4 <= 1024u) {
-                vec4 ro[4];
-                float ss = 0.0;
-                for (uint k = 0u; k < 4u; ++k) {
-                    const uint i4 = tid + k * 256u;
-                    vec4 o0 = vec4(0.0);
-                    if (i4 < D4) {
-                        for (uint s = 0u; s < S_base; ++s) {
-                            o0 += s_w[0][s] * ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
-                        }
-                        if (has_extra) {
-                            o0 += s_w[0][S_base] * ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
-                        }
-                    }
-                    ro[k] = o0;
-                    ss += dot(o0, o0);
-                }
-                float sg_s = subgroupAdd(ss);
-                if (ln == 0u) s_red[sg] = sg_s;
-                barrier();
-                if (sg == 0u) {
-                    float tot = subgroupAdd((ln < 8u) ? s_red[ln] : 0.0);
-                    if (ln == 0u) s_red[0] = inversesqrt(tot / float(D) + pc.norm_eps);
-                }
-                barrier();
-                float inv_rms = s_red[0];
-                for (uint k = 0u; k < 4u; ++k) {
-                    const uint i4 = tid + k * 256u;
-                    if (i4 < D4) {
-                        ob0.v[i4] = (ro[k] * inv_rms) * nw0.v[i4];
-                    }
-                }
-                return;
-            }
-            float ss = 0.0;
-            for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                vec4 o0 = vec4(0.0);
+    if (sg < Q) {
+        float v  = (ln < S) ? s_w[sg][ln] : uintBitsToFloat(0xFF800000u);
+        float mx = subgroupMax(v);
+        float e  = (ln < S) ? exp(v - mx) : 0.0;
+        float sm = subgroupAdd(e);
+        if (ln < S) {
+            float p = (sm > 0.0) ? (e / sm) : 0.0;
+            if (has_extra && ln == S_base) p *= s_extra_inv_rms;
+            s_w[sg][ln] = p;
+        }
+    }
+    barrier();
+
+  #if MIX_MODE == 0
+    ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
+    BufVec4      ob0 = BufVec4(pc.out_va + uint64_t(e_tok) * 4ul);
+    if (D4 <= 1024u) {
+        vec4 ro[4];
+        float ss = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint i4 = tid + k * 256u;
+            vec4 o0 = vec4(0.0);
+            if (i4 < D4) {
                 for (uint s = 0u; s < S_base; ++s) {
                     o0 += s_w[0][s] * ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
                 }
                 if (has_extra) {
                     o0 += s_w[0][S_base] * ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
                 }
-                ob0.v[i4] = o0;
-                ss += dot(o0, o0);
             }
-            float sg_s = subgroupAdd(ss);
-            if (ln == 0u) s_red[sg] = sg_s;
-            barrier();
-            if (sg == 0u) {
-                float tot = subgroupAdd((ln < 8u) ? s_red[ln] : 0.0);
-                if (ln == 0u) s_red[0] = inversesqrt(tot / float(D) + pc.norm_eps);
-            }
-            barrier();
-            float inv_rms = s_red[0];
-            for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                ob0.v[i4] = (ob0.v[i4] * inv_rms) * nw0.v[i4];
-            }
-            return;
+            ro[k] = o0;
+            ss += dot(o0, o0);
         }
-
-        if (Q >= 2u && Q <= 3u && (pc.norm_flags & 3u) != 0u) {
-            BufVec4 ob0 = BufVec4(pc.out_va  + uint64_t(e_tok) * 4ul);
-            BufVec4 ob1 = BufVec4(pc.out1_va + uint64_t(e_tok) * 4ul);
-            BufVec4 ob2 = BufVec4(((Q >= 3u) ? pc.out2_va : pc.out_va) + uint64_t(e_tok) * 4ul);
-            if ((pc.norm_flags & 2u) != 0u && D4 <= 768u) {
-                // Wave 12 Single-Pass Register-Cached Q=2..3 Mix+RMS (eliminates 2nd global R+W pass on Full layers!)
-                vec4 ro0[3], ro1[3], ro2[3];
-                float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0;
-                for (uint k = 0u; k < 3u; ++k) {
-                    const uint i4 = tid + k * 256u;
-                    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
-                    if (i4 < D4) {
-                        for (uint s = 0u; s < S_base; ++s) {
-                            vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
-                            o0 += s_w[0][s] * xv;
-                            o1 += s_w[1][s] * xv;
-                            if (Q >= 3u) o2 += s_w[2][s] * xv;
-                        }
-                        if (has_extra) {
-                            vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
-                            o0 += s_w[0][S_base] * xv;
-                            o1 += s_w[1][S_base] * xv;
-                            if (Q >= 3u) o2 += s_w[2][S_base] * xv;
-                        }
-                    }
-                    ro0[k] = o0; ro1[k] = o1; ro2[k] = o2;
-                    ss0 += dot(o0, o0);
-                    ss1 += dot(o1, o1);
-                    if (Q >= 3u) ss2 += dot(o2, o2);
-                }
-                float r0 = subgroupAdd(ss0);
-                float r1 = subgroupAdd(ss1);
-                float r2 = subgroupAdd(ss2);
-                barrier();
-                if (ln == 0u) {
-                    s_w[0][sg] = r0;
-                    s_w[1][sg] = r1;
-                    if (Q >= 3u) s_w[2][sg] = r2;
-                }
-                barrier();
-                if (sg < Q) {
-                    float tot = subgroupAdd((ln < 8u) ? s_w[sg][ln] : 0.0);
-                    if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
-                }
-                barrier();
-                float inv0 = s_red[0];
-                float inv1 = s_red[1];
-                float inv2 = (Q >= 3u) ? s_red[2] : 0.0;
-                ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
-                ConstBufVec4 nw1 = ConstBufVec4(pc.norm_w1_va);
-                ConstBufVec4 nw2 = ConstBufVec4((Q >= 3u) ? pc.norm_w2_va : pc.norm_w0_va);
-                for (uint k = 0u; k < 3u; ++k) {
-                    const uint i4 = tid + k * 256u;
-                    if (i4 < D4) {
-                        ob0.v[i4] = (ro0[k] * inv0) * nw0.v[i4];
-                        ob1.v[i4] = (ro1[k] * inv1) * nw1.v[i4];
-                        if (Q >= 3u) ob2.v[i4] = (ro2[k] * inv2) * nw2.v[i4];
-                    }
-                }
-                return;
+        float sg_s = subgroupAdd(ss);
+        if (ln == 0u) s_red[sg] = sg_s;
+        barrier();
+        if (sg == 0u) {
+            float tot = subgroupAdd((ln < 8u) ? s_red[ln] : 0.0);
+            if (ln == 0u) s_red[0] = inversesqrt(tot / float(D) + pc.norm_eps);
+        }
+        barrier();
+        float inv_rms = s_red[0];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint i4 = tid + k * 256u;
+            if (i4 < D4) {
+                ob0.v[i4] = (ro[k] * inv_rms) * nw0.v[i4];
             }
-            float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0;
-            for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+        }
+        return;
+    }
+    float ss = 0.0;
+    for (uint i4 = tid; i4 < D4; i4 += 256u) {
+        vec4 o0 = vec4(0.0);
+        for (uint s = 0u; s < S_base; ++s) {
+            o0 += s_w[0][s] * ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
+        }
+        if (has_extra) {
+            o0 += s_w[0][S_base] * ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
+        }
+        ob0.v[i4] = o0;
+        ss += dot(o0, o0);
+    }
+    float sg_s = subgroupAdd(ss);
+    if (ln == 0u) s_red[sg] = sg_s;
+    barrier();
+    if (sg == 0u) {
+        float tot = subgroupAdd((ln < 8u) ? s_red[ln] : 0.0);
+        if (ln == 0u) s_red[0] = inversesqrt(tot / float(D) + pc.norm_eps);
+    }
+    barrier();
+    float inv_rms = s_red[0];
+    for (uint i4 = tid; i4 < D4; i4 += 256u) {
+        ob0.v[i4] = (ob0.v[i4] * inv_rms) * nw0.v[i4];
+    }
+
+  #elif MIX_MODE == 1
+    BufVec4 ob0 = BufVec4(pc.out_va  + uint64_t(e_tok) * 4ul);
+    BufVec4 ob1 = BufVec4(pc.out1_va + uint64_t(e_tok) * 4ul);
+    ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
+    ConstBufVec4 nw1 = ConstBufVec4(pc.norm_w1_va);
+    if (D4 <= 768u) {
+        vec4 ro0[3], ro1[3];
+        float ss0 = 0.0, ss1 = 0.0;
+        [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+            const uint i4 = tid + k * 256u;
+            vec4 o0 = vec4(0.0), o1 = vec4(0.0);
+            if (i4 < D4) {
                 for (uint s = 0u; s < S_base; ++s) {
                     vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
                     o0 += s_w[0][s] * xv;
                     o1 += s_w[1][s] * xv;
-                    if (Q >= 3u) o2 += s_w[2][s] * xv;
                 }
                 if (has_extra) {
                     vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
                     o0 += s_w[0][S_base] * xv;
                     o1 += s_w[1][S_base] * xv;
-                    if (Q >= 3u) o2 += s_w[2][S_base] * xv;
-                }
-                ob0.v[i4] = o0;
-                ob1.v[i4] = o1;
-                if (Q >= 3u) ob2.v[i4] = o2;
-                ss0 += dot(o0, o0);
-                ss1 += dot(o1, o1);
-                if (Q >= 3u) ss2 += dot(o2, o2);
-            }
-            if ((pc.norm_flags & 2u) != 0u) {
-                float r0 = subgroupAdd(ss0);
-                float r1 = subgroupAdd(ss1);
-                float r2 = subgroupAdd(ss2);
-                barrier(); // s_w reads complete -> reuse s_w[0..2][0..7] for 3-way RMS reduction!
-                if (ln == 0u) {
-                    s_w[0][sg] = r0;
-                    s_w[1][sg] = r1;
-                    if (Q >= 3u) s_w[2][sg] = r2;
-                }
-                barrier();
-                if (sg < Q) {
-                    float tot = subgroupAdd((ln < 8u) ? s_w[sg][ln] : 0.0);
-                    if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
-                }
-                barrier();
-                float inv0 = s_red[0];
-                float inv1 = s_red[1];
-                float inv2 = (Q >= 3u) ? s_red[2] : 0.0;
-                ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
-                ConstBufVec4 nw1 = ConstBufVec4(pc.norm_w1_va);
-                ConstBufVec4 nw2 = ConstBufVec4((Q >= 3u) ? pc.norm_w2_va : pc.norm_w0_va);
-                for (uint i4 = tid; i4 < D4; i4 += 256u) {
-                    ob0.v[i4] = (ob0.v[i4] * inv0) * nw0.v[i4];
-                    ob1.v[i4] = (ob1.v[i4] * inv1) * nw1.v[i4];
-                    if (Q >= 3u) ob2.v[i4] = (ob2.v[i4] * inv2) * nw2.v[i4];
                 }
             }
-            return;
+            ro0[k] = o0; ro1[k] = o1;
+            ss0 += dot(o0, o0);
+            ss1 += dot(o1, o1);
         }
-
-        const uint out_tok = tok * D * Q;
-        BufF32 ob = BufF32(pc.out_va);
-        for (uint i4 = tid; i4 < D4; i4 += 256u) {
-            vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
-            for (uint s = 0u; s < S_base; ++s) {
-                vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
-                o0 += s_w[0][s] * xv;
-                if (Q >= 2u) o1 += s_w[1][s] * xv;
-                if (Q >= 3u) o2 += s_w[2][s] * xv;
-                if (Q >= 4u) o3 += s_w[3][s] * xv;
-            }
-            if (has_extra) {
-                vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
-                o0 += s_w[0][S_base] * xv;
-                if (Q >= 2u) o1 += s_w[1][S_base] * xv;
-                if (Q >= 3u) o2 += s_w[2][S_base] * xv;
-                if (Q >= 4u) o3 += s_w[3][S_base] * xv;
-            }
-            if (Q == 1u && ((pc.out_va & 15ul) == 0ul)) {
-                BufVec4(pc.out_va + uint64_t(out_tok) * 4ul).v[i4] = o0;
-            } else if (Q == 4u && ((pc.out_va & 15ul) == 0ul)) {
-                BufVec4 ob4 = BufVec4(pc.out_va + uint64_t(out_tok) * 4ul);
-                const uint d0 = i4 << 2u;
-                ob4.v[d0 + 0u] = vec4(o0.x, o1.x, o2.x, o3.x);
-                ob4.v[d0 + 1u] = vec4(o0.y, o1.y, o2.y, o3.y);
-                ob4.v[d0 + 2u] = vec4(o0.z, o1.z, o2.z, o3.z);
-                ob4.v[d0 + 3u] = vec4(o0.w, o1.w, o2.w, o3.w);
-            } else {
-                const uint d0 = i4 << 2u;
-                ob.v[out_tok + (d0 + 0u) * Q + 0u] = o0.x;
-                ob.v[out_tok + (d0 + 1u) * Q + 0u] = o0.y;
-                ob.v[out_tok + (d0 + 2u) * Q + 0u] = o0.z;
-                ob.v[out_tok + (d0 + 3u) * Q + 0u] = o0.w;
-                if (Q >= 2u) {
-                    ob.v[out_tok + (d0 + 0u) * Q + 1u] = o1.x;
-                    ob.v[out_tok + (d0 + 1u) * Q + 1u] = o1.y;
-                    ob.v[out_tok + (d0 + 2u) * Q + 1u] = o1.z;
-                    ob.v[out_tok + (d0 + 3u) * Q + 1u] = o1.w;
-                }
-                if (Q >= 3u) {
-                    ob.v[out_tok + (d0 + 0u) * Q + 2u] = o2.x;
-                    ob.v[out_tok + (d0 + 1u) * Q + 2u] = o2.y;
-                    ob.v[out_tok + (d0 + 2u) * Q + 2u] = o2.z;
-                    ob.v[out_tok + (d0 + 3u) * Q + 2u] = o2.w;
-                }
-                if (Q >= 4u) {
-                    ob.v[out_tok + (d0 + 0u) * Q + 3u] = o3.x;
-                    ob.v[out_tok + (d0 + 1u) * Q + 3u] = o3.y;
-                    ob.v[out_tok + (d0 + 2u) * Q + 3u] = o3.z;
-                    ob.v[out_tok + (d0 + 3u) * Q + 3u] = o3.w;
-                }
+        float r0 = subgroupAdd(ss0);
+        float r1 = subgroupAdd(ss1);
+        barrier();
+        if (ln == 0u) {
+            s_w[0][sg] = r0;
+            s_w[1][sg] = r1;
+        }
+        barrier();
+        if (sg < 2u) {
+            float tot = subgroupAdd((ln < 8u) ? s_w[sg][ln] : 0.0);
+            if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
+        }
+        barrier();
+        float inv0 = s_red[0];
+        float inv1 = s_red[1];
+        [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+            const uint i4 = tid + k * 256u;
+            if (i4 < D4) {
+                ob0.v[i4] = (ro0[k] * inv0) * nw0.v[i4];
+                ob1.v[i4] = (ro1[k] * inv1) * nw1.v[i4];
             }
         }
         return;
     }
+    float ss0 = 0.0, ss1 = 0.0;
+    for (uint i4 = tid; i4 < D4; i4 += 256u) {
+        vec4 o0 = vec4(0.0), o1 = vec4(0.0);
+        for (uint s = 0u; s < S_base; ++s) {
+            vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
+            o0 += s_w[0][s] * xv;
+            o1 += s_w[1][s] * xv;
+        }
+        if (has_extra) {
+            vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
+            o0 += s_w[0][S_base] * xv;
+            o1 += s_w[1][S_base] * xv;
+        }
+        ob0.v[i4] = o0;
+        ob1.v[i4] = o1;
+        ss0 += dot(o0, o0);
+        ss1 += dot(o1, o1);
+    }
+    float r0 = subgroupAdd(ss0);
+    float r1 = subgroupAdd(ss1);
+    barrier();
+    if (ln == 0u) {
+        s_w[0][sg] = r0;
+        s_w[1][sg] = r1;
+    }
+    barrier();
+    if (sg < 2u) {
+        float tot = subgroupAdd((ln < 8u) ? s_w[sg][ln] : 0.0);
+        if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
+    }
+    barrier();
+    float inv0 = s_red[0];
+    float inv1 = s_red[1];
+    for (uint i4 = tid; i4 < D4; i4 += 256u) {
+        ob0.v[i4] = (ob0.v[i4] * inv0) * nw0.v[i4];
+        ob1.v[i4] = (ob1.v[i4] * inv1) * nw1.v[i4];
+    }
 
+  #elif MIX_MODE == 2
+    BufVec4 ob0 = BufVec4(pc.out_va  + uint64_t(e_tok) * 4ul);
+    BufVec4 ob1 = BufVec4(pc.out1_va + uint64_t(e_tok) * 4ul);
+    BufVec4 ob2 = BufVec4(pc.out2_va + uint64_t(e_tok) * 4ul);
+    ConstBufVec4 nw0 = ConstBufVec4(pc.norm_w0_va);
+    ConstBufVec4 nw1 = ConstBufVec4(pc.norm_w1_va);
+    ConstBufVec4 nw2 = ConstBufVec4(pc.norm_w2_va);
+    if (D4 <= 1024u) {
+        // Wave 43 512T Q=3: only k=0..1 -> ro0[2], ro1[2], ro2[2] = 24 regs (vs 36 @ 256T) -> ActSG=32!
+        vec4 ro0[2], ro1[2], ro2[2];
+        float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0;
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            const uint i4 = tid + k * 512u;
+            vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+            if (i4 < D4) {
+                for (uint s = 0u; s < S_base; ++s) {
+                    vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
+                    o0 += s_w[0][s] * xv;
+                    o1 += s_w[1][s] * xv;
+                    o2 += s_w[2][s] * xv;
+                }
+                if (has_extra) {
+                    vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
+                    o0 += s_w[0][S_base] * xv;
+                    o1 += s_w[1][S_base] * xv;
+                    o2 += s_w[2][S_base] * xv;
+                }
+            }
+            ro0[k] = o0; ro1[k] = o1; ro2[k] = o2;
+            ss0 += dot(o0, o0);
+            ss1 += dot(o1, o1);
+            ss2 += dot(o2, o2);
+        }
+        float r0 = subgroupAdd(ss0);
+        float r1 = subgroupAdd(ss1);
+        float r2 = subgroupAdd(ss2);
+        barrier();
+        if (ln == 0u) {
+            s_w[0][sg] = r0;
+            s_w[1][sg] = r1;
+            s_w[2][sg] = r2;
+        }
+        barrier();
+        if (sg < 3u) {
+            float tot = subgroupAdd((ln < 16u) ? s_w[sg][ln] : 0.0);
+            if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
+        }
+        barrier();
+        float inv0 = s_red[0];
+        float inv1 = s_red[1];
+        float inv2 = s_red[2];
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            const uint i4 = tid + k * 512u;
+            if (i4 < D4) {
+                ob0.v[i4] = (ro0[k] * inv0) * nw0.v[i4];
+                ob1.v[i4] = (ro1[k] * inv1) * nw1.v[i4];
+                ob2.v[i4] = (ro2[k] * inv2) * nw2.v[i4];
+            }
+        }
+        return;
+    }
+    float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0;
+    for (uint i4 = tid; i4 < D4; i4 += 512u) {
+        vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+        for (uint s = 0u; s < S_base; ++s) {
+            vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
+            o0 += s_w[0][s] * xv;
+            o1 += s_w[1][s] * xv;
+            o2 += s_w[2][s] * xv;
+        }
+        if (has_extra) {
+            vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
+            o0 += s_w[0][S_base] * xv;
+            o1 += s_w[1][S_base] * xv;
+            o2 += s_w[2][S_base] * xv;
+        }
+        ob0.v[i4] = o0;
+        ob1.v[i4] = o1;
+        ob2.v[i4] = o2;
+        ss0 += dot(o0, o0);
+        ss1 += dot(o1, o1);
+        ss2 += dot(o2, o2);
+    }
+    float r0 = subgroupAdd(ss0);
+    float r1 = subgroupAdd(ss1);
+    float r2 = subgroupAdd(ss2);
+    barrier();
+    if (ln == 0u) {
+        s_w[0][sg] = r0;
+        s_w[1][sg] = r1;
+        s_w[2][sg] = r2;
+    }
+    barrier();
+    if (sg < 3u) {
+        float tot = subgroupAdd((ln < 16u) ? s_w[sg][ln] : 0.0);
+        if (ln == 0u) s_red[sg] = inversesqrt(tot / float(D) + pc.norm_eps);
+    }
+    barrier();
+    float inv0 = s_red[0];
+    float inv1 = s_red[1];
+    float inv2 = s_red[2];
+    for (uint i4 = tid; i4 < D4; i4 += 512u) {
+        ob0.v[i4] = (ob0.v[i4] * inv0) * nw0.v[i4];
+        ob1.v[i4] = (ob1.v[i4] * inv1) * nw1.v[i4];
+        ob2.v[i4] = (ob2.v[i4] * inv2) * nw2.v[i4];
+    }
+
+  #else // MIX_MODE == 3 (fused_q4 plain, no trailing RMS_NORM)
+    if (Q >= 2u && Q <= 3u && (pc.norm_flags & 1u) != 0u) {
+        BufVec4 ob0 = BufVec4(pc.out_va  + uint64_t(e_tok) * 4ul);
+        BufVec4 ob1 = BufVec4(pc.out1_va + uint64_t(e_tok) * 4ul);
+        BufVec4 ob2 = BufVec4(((Q >= 3u) ? pc.out2_va : pc.out_va) + uint64_t(e_tok) * 4ul);
+        for (uint i4 = tid; i4 < D4; i4 += 256u) {
+            vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+            for (uint s = 0u; s < S_base; ++s) {
+                vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
+                o0 += s_w[0][s] * xv;
+                o1 += s_w[1][s] * xv;
+                if (Q >= 3u) o2 += s_w[2][s] * xv;
+            }
+            if (has_extra) {
+                vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
+                o0 += s_w[0][S_base] * xv;
+                o1 += s_w[1][S_base] * xv;
+                if (Q >= 3u) o2 += s_w[2][S_base] * xv;
+            }
+            ob0.v[i4] = o0;
+            ob1.v[i4] = o1;
+            if (Q >= 3u) ob2.v[i4] = o2;
+        }
+        return;
+    }
+
+    const uint out_tok = tok * D * Q;
+    BufF32 ob = BufF32(pc.out_va);
+    for (uint i4 = tid; i4 < D4; i4 += 256u) {
+        vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+        for (uint s = 0u; s < S_base; ++s) {
+            vec4 xv = ConstBufVec4(pc.states_va + uint64_t(s_tok + s * D) * 4ul).v[i4];
+            o0 += s_w[0][s] * xv;
+            if (Q >= 2u) o1 += s_w[1][s] * xv;
+            if (Q >= 3u) o2 += s_w[2][s] * xv;
+            if (Q >= 4u) o3 += s_w[3][s] * xv;
+        }
+        if (has_extra) {
+            vec4 xv = ConstBufVec4(pc.extra_va + uint64_t(e_tok) * 4ul).v[i4];
+            o0 += s_w[0][S_base] * xv;
+            if (Q >= 2u) o1 += s_w[1][S_base] * xv;
+            if (Q >= 3u) o2 += s_w[2][S_base] * xv;
+            if (Q >= 4u) o3 += s_w[3][S_base] * xv;
+        }
+        if (Q == 1u && ((pc.out_va & 15ul) == 0ul)) {
+            BufVec4(pc.out_va + uint64_t(out_tok) * 4ul).v[i4] = o0;
+        } else if (Q == 4u && ((pc.out_va & 15ul) == 0ul)) {
+            BufVec4 ob4 = BufVec4(pc.out_va + uint64_t(out_tok) * 4ul);
+            const uint d0 = i4 << 2u;
+            ob4.v[d0 + 0u] = vec4(o0.x, o1.x, o2.x, o3.x);
+            ob4.v[d0 + 1u] = vec4(o0.y, o1.y, o2.y, o3.y);
+            ob4.v[d0 + 2u] = vec4(o0.z, o1.z, o2.z, o3.z);
+            ob4.v[d0 + 3u] = vec4(o0.w, o1.w, o2.w, o3.w);
+        } else {
+            const uint d0 = i4 << 2u;
+            ob.v[out_tok + (d0 + 0u) * Q + 0u] = o0.x;
+            ob.v[out_tok + (d0 + 1u) * Q + 0u] = o0.y;
+            ob.v[out_tok + (d0 + 2u) * Q + 0u] = o0.z;
+            ob.v[out_tok + (d0 + 3u) * Q + 0u] = o0.w;
+            if (Q >= 2u) {
+                ob.v[out_tok + (d0 + 0u) * Q + 1u] = o1.x;
+                ob.v[out_tok + (d0 + 1u) * Q + 1u] = o1.y;
+                ob.v[out_tok + (d0 + 2u) * Q + 1u] = o1.z;
+                ob.v[out_tok + (d0 + 3u) * Q + 1u] = o1.w;
+            }
+            if (Q >= 3u) {
+                ob.v[out_tok + (d0 + 0u) * Q + 2u] = o2.x;
+                ob.v[out_tok + (d0 + 1u) * Q + 2u] = o2.y;
+                ob.v[out_tok + (d0 + 2u) * Q + 2u] = o2.z;
+                ob.v[out_tok + (d0 + 3u) * Q + 2u] = o2.w;
+            }
+            if (Q >= 4u) {
+                ob.v[out_tok + (d0 + 0u) * Q + 3u] = o3.x;
+                ob.v[out_tok + (d0 + 1u) * Q + 3u] = o3.y;
+                ob.v[out_tok + (d0 + 2u) * Q + 3u] = o3.z;
+                ob.v[out_tok + (d0 + 3u) * Q + 3u] = o3.w;
+            }
+        }
+    }
+  #endif
+
+#else // MIX_MODE == 4 (scalar fallback)
     const uint q = gl_WorkGroupID.x;
     if (q >= Q) return;
     const uint q_base = (q_tok * Q + q) * D;
@@ -2667,10 +2863,10 @@ void main() {
                 if (ln == 0u) s_extra_inv_rms = inversesqrt(tot / float(D) + pc.extra_eps);
             }
             barrier();
-        } else if (tid == 0u) {
-            s_extra_inv_rms = 1.0;
+        } else {
+            if (tid == 0u) s_extra_inv_rms = 1.0;
+            barrier();
         }
-        barrier();
     }
 
     for (uint s = sg; s < S; s += 8u) {
@@ -2718,6 +2914,7 @@ void main() {
         }
         BufF32(pc.out_va).v[out_tok + d * Q + q] = acc;
     }
+#endif
 }
 )GLSL";
 
@@ -3693,11 +3890,22 @@ static_assert(sizeof(router_topk_norm_push) <= AGX_MAX_PUSH_BYTES, "router_topk_
 static const char * k_glsl_rel_bias_gather = R"GLSL(
 #version 450
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+
+// Wave 43 specialized rel_bias_gather:
+//   BIAS_WTYPE: 0=F32, 1=F16, 2=BF16, 3=Q8_0_RAW
+//   VEC4_F16:   1=vec4 F16 fastpath, 0=scalar generic path
+#ifndef BIAS_WTYPE
+#define BIAS_WTYPE 1
+#endif
+#ifndef VEC4_F16
+#define VEC4_F16 1
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -3712,7 +3920,6 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Con
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ConstBufUvec2 { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufUvec4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ConstBufVec4 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ConstBufI8 { int8_t v[]; };
 
 layout(push_constant) uniform PushArgs {
     uint64_t rcur_va;
@@ -3745,64 +3952,66 @@ shared float s_sink;
 float eval_rel_dot(int dist) {
     if (dist < 0 || uint(dist) >= pc.n_extent) return 0.0;
     uint64_t row_va = pc.bias_va + uint64_t(dist) * uint64_t(pc.bias_nb1);
-    const bool vec4_ok = ((pc.n_rel & 3u) == 0u) && ((row_va & 7ul) == 0ul);
     float acc = 0.0;
-    if (pc.bias_wtype == 0u) {
-        if (vec4_ok && ((row_va & 15ul) == 0ul)) {
-            const uint n4 = pc.n_rel >> 2u;
-            ConstBufVec4 rb = ConstBufVec4(row_va);
-            for (uint g = 0u; g < n4; ++g) {
-                acc += dot(rb.v[g], s_r4[g]);
-            }
-        } else {
-            for (uint k = 0u; k < pc.n_rel; ++k) {
-                acc += ConstBufF32(row_va).v[k] * s_r[k];
-            }
-        }
-    } else if (pc.bias_wtype == 1u) {
-        if (vec4_ok) {
-            const uint n4 = pc.n_rel >> 2u;
-            ConstBufUvec2 rb = ConstBufUvec2(row_va);
-            for (uint g = 0u; g < n4; ++g) {
-                uvec2 p = rb.v[g];
-                acc += dot(vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y)), s_r4[g]);
-            }
-        } else {
-            for (uint k = 0u; k < pc.n_rel; ++k) {
-                acc += unpackHalf2x16(uint(ConstBufU16(row_va).v[k])).x * s_r[k];
-            }
-        }
-    } else if (pc.bias_wtype == 2u) {
-        if (vec4_ok) {
-            const uint n4 = pc.n_rel >> 2u;
-            ConstBufUvec2 rb = ConstBufUvec2(row_va);
-            for (uint g = 0u; g < n4; ++g) {
-                uvec2 p = rb.v[g];
-                vec4 w = vec4(
-                    uintBitsToFloat((p.x & 0xFFFFu) << 16u),
-                    uintBitsToFloat(p.x & 0xFFFF0000u),
-                    uintBitsToFloat((p.y & 0xFFFFu) << 16u),
-                    uintBitsToFloat(p.y & 0xFFFF0000u));
-                acc += dot(w, s_r4[g]);
-            }
-        } else {
-            for (uint k = 0u; k < pc.n_rel; ++k) {
-                acc += uintBitsToFloat(uint(ConstBufU16(row_va).v[k]) << 16u) * s_r[k];
-            }
+#if BIAS_WTYPE == 0
+    if (((pc.n_rel & 3u) == 0u) && ((row_va & 15ul) == 0ul)) {
+        const uint n4 = pc.n_rel >> 2u;
+        ConstBufVec4 rb = ConstBufVec4(row_va);
+        for (uint g = 0u; g < n4; ++g) {
+            acc += dot(rb.v[g], s_r4[g]);
         }
     } else {
-        uint n_blks = pc.n_rel >> 5u;
-        for (uint b = 0u; b < n_blks; ++b) {
-            uint64_t bva = row_va + uint64_t(b) * 34ul;
-            float d = unpackHalf2x16(uint(ConstBufU16(bva).v[0])).x;
-            float p = 0.0;
-            uint bk = b << 5u;
-            for (uint j = 0u; j < 32u; ++j) {
-                p += float(ConstBufI8(bva + 2ul).v[j]) * s_r[bk + j];
-            }
-            acc += d * p;
+        for (uint k = 0u; k < pc.n_rel; ++k) {
+            acc += ConstBufF32(row_va).v[k] * s_r[k];
         }
     }
+#elif BIAS_WTYPE == 1
+    if (((pc.n_rel & 3u) == 0u) && ((row_va & 7ul) == 0ul)) {
+        const uint n4 = pc.n_rel >> 2u;
+        ConstBufUvec2 rb = ConstBufUvec2(row_va);
+        for (uint g = 0u; g < n4; ++g) {
+            uvec2 p = rb.v[g];
+            acc += dot(vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y)), s_r4[g]);
+        }
+    } else {
+        for (uint k = 0u; k < pc.n_rel; ++k) {
+            acc += unpackHalf2x16(uint(ConstBufU16(row_va).v[k])).x * s_r[k];
+        }
+    }
+#elif BIAS_WTYPE == 2
+    if (((pc.n_rel & 3u) == 0u) && ((row_va & 7ul) == 0ul)) {
+        const uint n4 = pc.n_rel >> 2u;
+        ConstBufUvec2 rb = ConstBufUvec2(row_va);
+        for (uint g = 0u; g < n4; ++g) {
+            uvec2 p = rb.v[g];
+            vec4 w = vec4(
+                uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.x & 0xFFFF0000u),
+                uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.y & 0xFFFF0000u));
+            acc += dot(w, s_r4[g]);
+        }
+    } else {
+        for (uint k = 0u; k < pc.n_rel; ++k) {
+            acc += uintBitsToFloat(uint(ConstBufU16(row_va).v[k]) << 16u) * s_r[k];
+        }
+    }
+#else
+    uint n_blks = pc.n_rel >> 5u;
+    for (uint b = 0u; b < n_blks; ++b) {
+        uint64_t bva = row_va + uint64_t(b) * 34ul;
+        float d = unpackHalf2x16(uint(ConstBufU16(bva).v[0])).x;
+        float p = 0.0;
+        uint bk = b << 5u;
+        ConstBufU16 qb = ConstBufU16(bva + 2ul);
+        [[dont_unroll]] for (uint j = 0u; j < 16u; ++j) {
+            int pair = int(qb.v[j]);
+            p += float(bitfieldExtract(pair, 0, 8)) * s_r[bk + (j << 1u)];
+            p += float(bitfieldExtract(pair, 8, 8)) * s_r[bk + (j << 1u) + 1u];
+        }
+        acc += d * p;
+    }
+#endif
     return acc;
 }
 
@@ -3814,15 +4023,17 @@ void main() {
     const uint n_tok = pc.n_t * pc.n_stream;
     if (h >= pc.n_head || tok >= n_tok) return;
 
-    // Uniform WG early-exit when entire 512-KV / 128-KV WG falls outside PASS_MODE=3's [kv_beg, kv_end)
-    // (eliminates 9.22 GB of dead 0xFC00FC00u DRAM writes + ~700K WG barriers across 40 SWA + 8 Full layers!)
     uint bnd_beg = 0u;
     uint bnd_end = pc.n_kv;
     if (pc.bounds_va != 0ul) {
         uvec4 bnd = ConstBufUvec4(pc.bounds_va).v[tok >> 4u];
         bnd_beg = bnd.x;
         bnd_end = bnd.y & 0x7FFFFFFFu;
-        const uint wg_span = ((pc.flags & 4u) != 0u) ? 512u : 128u;
+#if VEC4_F16 == 1
+        const uint wg_span = 512u;
+#else
+        const uint wg_span = 128u;
+#endif
         const uint wg_kv0  = gl_WorkGroupID.x * wg_span;
         if (bnd_beg >= bnd_end || wg_kv0 + wg_span <= bnd_beg || wg_kv0 >= bnd_end) {
             return;
@@ -3833,11 +4044,13 @@ void main() {
     if (tid < pc.n_rel) {
         s_r[tid] = ConstBufF32(pc.rcur_va).v[r_base + tid];
     }
+#if BIAS_WTYPE != 3
     if (tid < (pc.n_rel >> 2u)) {
         const uint rb = r_base + (tid << 2u);
         ConstBufF32 rcf = ConstBufF32(pc.rcur_va);
         s_r4[tid] = vec4(rcf.v[rb], rcf.v[rb + 1u], rcf.v[rb + 2u], rcf.v[rb + 3u]);
     }
+#endif
     if (tid == 0u) {
         s_sink = ConstBufF32(pc.sinks_va).v[tok * pc.n_head + h];
     }
@@ -3846,36 +4059,34 @@ void main() {
     const uint m = (pc.n_stream == 1u) ? tok : (tok % pc.n_t);
     const uint s = (pc.n_stream == 1u) ? 0u  : (tok / pc.n_t);
 
-    if ((pc.flags & 4u) != 0u) {
-        const uint n_kv4 = pc.n_kv >> 2u;
-        if (kv >= n_kv4 || (kv << 2u) + 4u <= bnd_beg || (kv << 2u) >= bnd_end) return;
-        const uint out4 = (((s * pc.n_head + h) * pc.n_t + m) * n_kv4) + kv;
-        const uint hm = (pc.mask_ne2 > 1u) ? h : 0u;
-        const uint sm = (pc.mask_ne3 > 1u) ? s : 0u;
-        const uint m4 = (((sm * pc.mask_ne2 + hm) * pc.n_t + m) * n_kv4) + kv;
-        vec4 mv;
-        if ((pc.flags & 1u) != 0u) {
-            uvec2 mp = ConstBufUvec2(pc.mask_va).v[m4];
-            mv = vec4(unpackHalf2x16(mp.x), unpackHalf2x16(mp.y));
-        } else {
-            mv = ConstBufVec4(pc.mask_va).v[m4];
-        }
-        if (mv.x < -1.0e30 && mv.y < -1.0e30 && mv.z < -1.0e30 && mv.w < -1.0e30) {
-            BufUvec2W(pc.dst_va).v[out4] = uvec2(0xFC00FC00u, 0xFC00FC00u);
-            return;
-        }
-        ivec4 d4 = ConstBufIvec4(pc.rel_pos_va + uint64_t(tok) * pc.rpos_nb1).v[kv];
-        vec4 ov = mv;
-        for (uint j = 0u; j < 4u; ++j) {
-            float m_j = mv[j];
-            if (m_j >= -1.0e30) {
-                ov[j] = (eval_rel_dot(d4[j]) - s_sink) + m_j;
-            }
-        }
-        BufUvec2W(pc.dst_va).v[out4] = uvec2(packHalf2x16(ov.xy), packHalf2x16(ov.zw));
+#if VEC4_F16 == 1
+    const uint n_kv4 = pc.n_kv >> 2u;
+    if (kv >= n_kv4 || (kv << 2u) + 4u <= bnd_beg || (kv << 2u) >= bnd_end) return;
+    const uint out4 = (((s * pc.n_head + h) * pc.n_t + m) * n_kv4) + kv;
+    const uint hm = (pc.mask_ne2 > 1u) ? h : 0u;
+    const uint sm = (pc.mask_ne3 > 1u) ? s : 0u;
+    const uint m4 = (((sm * pc.mask_ne2 + hm) * pc.n_t + m) * n_kv4) + kv;
+    vec4 mv;
+    if ((pc.flags & 1u) != 0u) {
+        uvec2 mp = ConstBufUvec2(pc.mask_va).v[m4];
+        mv = vec4(unpackHalf2x16(mp.x), unpackHalf2x16(mp.y));
+    } else {
+        mv = ConstBufVec4(pc.mask_va).v[m4];
+    }
+    if (mv.x < -1.0e30 && mv.y < -1.0e30 && mv.z < -1.0e30 && mv.w < -1.0e30) {
+        BufUvec2W(pc.dst_va).v[out4] = uvec2(0xFC00FC00u, 0xFC00FC00u);
         return;
     }
-
+    ivec4 d4 = ConstBufIvec4(pc.rel_pos_va + uint64_t(tok) * pc.rpos_nb1).v[kv];
+    vec4 ov = mv;
+    [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
+        float m_j = mv[j];
+        if (m_j >= -1.0e30) {
+            ov[j] = (eval_rel_dot(d4[j]) - s_sink) + m_j;
+        }
+    }
+    BufUvec2W(pc.dst_va).v[out4] = uvec2(packHalf2x16(ov.xy), packHalf2x16(ov.zw));
+#else
     if (kv >= pc.n_kv || kv < bnd_beg || kv >= bnd_end) return;
 
     const uint out_idx = ((s * pc.n_head + h) * pc.n_t + m) * pc.n_kv + kv;
@@ -3889,7 +4100,6 @@ void main() {
         mask_v = ((pc.flags & 1u) != 0u)
             ? float(ConstBufF16(pc.mask_va).v[m_idx])
             : ConstBufF32(pc.mask_va).v[m_idx];
-        // Exact -inf early exit: finite + (-inf) == -inf (skips 50%-62.5% of causal/SWA matrix!)
         if (mask_v < -1.0e30) {
             if (dst_f16) BufF16(pc.dst_va).v[out_idx] = float16_t(mask_v);
             else         BufF32(pc.dst_va).v[out_idx] = mask_v;
@@ -3905,6 +4115,7 @@ void main() {
     float out_v = (acc - s_sink) + mask_v;
     if (dst_f16) BufF16(pc.dst_va).v[out_idx] = float16_t(out_v);
     else         BufF32(pc.dst_va).v[out_idx] = out_v;
+#endif
 }
 )GLSL";
 

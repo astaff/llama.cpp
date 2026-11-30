@@ -313,17 +313,17 @@ struct agx_graph_exec_state {
     const agx_kernel * k_topk_argsort        = nullptr;
     const agx_kernel * k_glu                 = nullptr;
     const agx_kernel * k_add_id              = nullptr;
-    const agx_kernel * k_ctrl_mix            = nullptr;
+    const agx_kernel * k_ctrl_mix[2]         = { nullptr, nullptr };
     const agx_kernel * k_ctrl_norm_cat       = nullptr;
     const agx_kernel * k_ctrl_norm_down      = nullptr;
     const agx_kernel * k_ctrl_up_mix         = nullptr;
-    const agx_kernel * k_mix_attn            = nullptr;
+    const agx_kernel * k_mix_attn[5]         = { nullptr, nullptr, nullptr, nullptr, nullptr };
     const agx_kernel * k_moe_wsum            = nullptr;
     const agx_kernel * k_prep_norm_fwht_store = nullptr;
     const agx_kernel * k_full_shortconv      = nullptr;
     const agx_kernel * k_sconv_prep_store    = nullptr;
     const agx_kernel * k_router_topk_norm    = nullptr;
-    const agx_kernel * k_rel_bias_gather     = nullptr;
+    const agx_kernel * k_rel_bias_gather[4][2] = {};
     const agx_kernel * k_fa_mask_bounds      = nullptr;
 
     agx_ptr_count_map           use_map;
@@ -386,28 +386,74 @@ static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
         st->k_topk_argsort         = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_topk_argsort",         k_glsl_topk_argsort,         opts);
         st->k_glu                  = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_glu",                  k_glsl_glu,                  opts);
         st->k_add_id               = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_add_id",               k_glsl_add_id,               opts);
-        st->k_ctrl_mix             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_mix",             k_glsl_ctrl_mix,             opts);
         st->k_ctrl_norm_cat        = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_cat",        k_glsl_ctrl_norm_cat,        opts);
-        st->k_ctrl_norm_down       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_down_w14",   k_glsl_ctrl_norm_down,       opts);
-        st->k_ctrl_up_mix          = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_up_mix_w14",      k_glsl_ctrl_up_mix,          opts);
-        st->k_mix_attn             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_mix_attn_w12",          k_glsl_mix_attn,             opts);
+        st->k_ctrl_norm_down       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_down_w43",   k_glsl_ctrl_norm_down,       opts);
+        st->k_ctrl_up_mix          = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_up_mix_w43",      k_glsl_ctrl_up_mix,          opts);
         st->k_moe_wsum             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_moe_wsum",             k_glsl_moe_wsum,             opts);
         st->k_prep_norm_fwht_store = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_prep_norm_fwht_store", k_glsl_prep_norm_fwht_store, opts);
         st->k_full_shortconv       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_full_shortconv_w12",   k_glsl_full_shortconv,       opts);
         st->k_sconv_prep_store     = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_sconv_prep_store_w12", k_glsl_sconv_prep_store,     opts);
         st->k_router_topk_norm     = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_router_topk_norm",     k_glsl_router_topk_norm,     opts);
-        st->k_rel_bias_gather      = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_rel_bias_gather_w12",  k_glsl_rel_bias_gather,      opts);
         st->k_fa_mask_bounds       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_fa_mask_bounds_w13",   k_glsl_fa_mask_bounds,       opts);
         st->initialized            = (st->k_bin_op && st->k_unary_op && st->k_cpy_cast && st->k_row_reduce &&
                                       st->k_softmax && st->k_get_rows && st->k_set_rows && st->k_concat_pad &&
                                       st->k_ssm_conv && st->k_rope && st->k_topk_argsort && st->k_glu &&
-                                      st->k_add_id && st->k_ctrl_mix && st->k_ctrl_norm_cat &&
+                                      st->k_add_id && st->k_ctrl_norm_cat &&
                                       st->k_ctrl_norm_down && st->k_ctrl_up_mix &&
-                                      st->k_mix_attn && st->k_moe_wsum && st->k_prep_norm_fwht_store &&
+                                      st->k_moe_wsum && st->k_prep_norm_fwht_store &&
                                       st->k_full_shortconv && st->k_sconv_prep_store &&
-                                      st->k_router_topk_norm && st->k_rel_bias_gather && st->k_fa_mask_bounds);
+                                      st->k_router_topk_norm && st->k_fa_mask_bounds);
     }
     return st;
+}
+
+static const agx_kernel * get_k_ctrl_mix(agx_backend_context * ctx, agx_graph_exec_state * st, uint32_t mode) {
+    mode = (mode == 0u) ? 0u : 1u;
+    if (!st->k_ctrl_mix[mode]) {
+        agx_compile_opts opts;
+        opts.is_hot_kernel     = true;
+        opts.strict_zero_spill = true;
+        opts.defines.push_back(std::string("CTRL_MIX_MODE=") + std::to_string(mode));
+        static const char * k_names[2] = { "agx_ge_ctrl_mix_w43_v4n", "agx_ge_ctrl_mix_w43_gen" };
+        st->k_ctrl_mix[mode] = agx_compiler_compile_glsl(ctx->compiler, k_names[mode], k_glsl_ctrl_mix, opts);
+    }
+    return st->k_ctrl_mix[mode];
+}
+
+static const agx_kernel * get_k_mix_attn(agx_backend_context * ctx, agx_graph_exec_state * st, uint32_t mode) {
+    if (mode > 4u) mode = 4u;
+    if (!st->k_mix_attn[mode]) {
+        agx_compile_opts opts;
+        opts.is_hot_kernel     = true;
+        opts.strict_zero_spill = true;
+        opts.defines.push_back(std::string("MIX_MODE=") + std::to_string(mode));
+        static const char * k_names[5] = {
+            "agx_ge_mix_attn_w43_q1_rms",
+            "agx_ge_mix_attn_w43_q2_rms",
+            "agx_ge_mix_attn_w43_q3_rms",
+            "agx_ge_mix_attn_w43_plain",
+            "agx_ge_mix_attn_w43_scalar",
+        };
+        st->k_mix_attn[mode] = agx_compiler_compile_glsl(ctx->compiler, k_names[mode], k_glsl_mix_attn, opts);
+    }
+    return st->k_mix_attn[mode];
+}
+
+static const agx_kernel * get_k_rel_bias_gather(agx_backend_context * ctx, agx_graph_exec_state * st,
+                                                uint32_t wtype, uint32_t v4) {
+    wtype = std::min(wtype, 3u);
+    v4    = v4 ? 1u : 0u;
+    if (!st->k_rel_bias_gather[wtype][v4]) {
+        agx_compile_opts opts;
+        opts.is_hot_kernel     = true;
+        opts.strict_zero_spill = true;
+        opts.defines.push_back(std::string("BIAS_WTYPE=") + std::to_string(wtype));
+        opts.defines.push_back(std::string("VEC4_F16=") + std::to_string(v4));
+        char name[64];
+        std::snprintf(name, sizeof(name), "agx_ge_rel_bias_gather_w43_wt%u_v%u", wtype, v4);
+        st->k_rel_bias_gather[wtype][v4] = agx_compiler_compile_glsl(ctx->compiler, name, k_glsl_rel_bias_gather, opts);
+    }
+    return st->k_rel_bias_gather[wtype][v4];
 }
 
 agx_inkling2_engine * agx_graph_exec_get_inkling2(agx_backend_context * ctx) {
@@ -2529,7 +2575,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                     const size_t bank = ctrl_pipe_rr++ % k_ctrl_pipe_banks;
                                     const uint64_t va_n2 = st->ctrl_gate_bo->gpu_va + bank * ctrl_gate_bank_B;
                                     const agx_va_range r_n2 = { va_n2, va_n2 + n2_bytes };
-                                    const uint32_t wg_m16 = ((uint32_t) n_tokens + 15u) / 16u;
+                                    const uint32_t wg_m32 = ((uint32_t) n_tokens + 31u) / 32u;
                                     g_ctrl_pipe++;
                                     g_ctrl_ovlp++;
                                     g_ctrl_f2++;
@@ -2550,7 +2596,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         ndpc.msg_nb1   = msg_nb1;
                                         agx_exec_item it{};
                                         it.kind          = ITEM_CTRL_NORM_DOWN;
-                                        it.gx            = wg_m16;
+                                        it.gx            = wg_m32;
                                         it.gy            = 1u;
                                         it.gz            = 1u;
                                         it.nodes_covered = 3u + extra_cov;
@@ -2580,7 +2626,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         umpc.msg_nb1     = msg_nb1;
                                         agx_exec_item it{};
                                         it.kind          = ITEM_CTRL_UP_MIX;
-                                        it.gx            = wg_m16;
+                                        it.gx            = wg_m32;
                                         it.gy            = 1u;
                                         it.gz            = 1u;
                                         it.nodes_covered = (uint32_t) (advance + 1u - 3u);
@@ -4136,7 +4182,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 int32_t              rb_aux[3] = { -1, -1, -1 };
                 int                  n_rb_aux  = 0;
                 struct ggml_tensor * ssm_n     = nullptr;
-                const size_t w_end = std::min(n_exec, e + 48u);
+                const size_t w_end = std::min(n_exec, e + 256u);
                 for (size_t j = e + 1u; j < w_end; ++j) {
                     if (consumed[j]) continue;
                     struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
@@ -6373,10 +6419,22 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                       it.push, it.push_bytes, AGX_BARRIER_NONE);
                 break;
 
-            case ITEM_CTRL_MIX:
-                ok = agx_cdm_dispatch(stream, st->k_ctrl_mix, it.gx, it.gy, it.gz,
-                                      it.push, it.push_bytes, AGX_BARRIER_NONE);
-                break;
+            case ITEM_CTRL_MIX: {
+                ctrl_mix_push cpc{};
+                std::memcpy(&cpc, it.push, sizeof(cpc));
+                const uint32_t c_nb0 = cpc.cur_nb0 ? cpc.cur_nb0 : 1u;
+                const uint32_t c_nb1 = cpc.cur_nb1 ? cpc.cur_nb1 : cpc.n_embd;
+                const uint32_t m_nb0 = cpc.msg_nb0 ? cpc.msg_nb0 : 1u;
+                const uint32_t m_nb1 = cpc.msg_nb1 ? cpc.msg_nb1 : cpc.n_embd;
+                const bool v4_norm = (cpc.mode != 1u) && (cpc.norm_w_va != 0ull) &&
+                                     ((cpc.n_embd & 3u) == 0u) &&
+                                     (c_nb0 == 1u) && ((c_nb1 & 3u) == 0u) &&
+                                     (m_nb0 == 1u) && ((m_nb1 & 3u) == 0u) &&
+                                     (((cpc.cur_va | cpc.msg_va | cpc.out_va | cpc.forget_va | cpc.gain_va | cpc.norm_w_va) & 15ull) == 0ull);
+                const agx_kernel * k = get_k_ctrl_mix(ctx, st, v4_norm ? 0u : 1u);
+                ok = k && agx_cdm_dispatch(stream, k, it.gx, it.gy, it.gz,
+                                           it.push, it.push_bytes, AGX_BARRIER_NONE);
+            } break;
 
             case ITEM_CTRL_NORM_DOWN:
                 ok = agx_cdm_dispatch(stream, st->k_ctrl_norm_down, it.gx, it.gy, it.gz,
@@ -6398,14 +6456,26 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                       it.push, it.push_bytes, AGX_BARRIER_NONE);
                 break;
 
-            case ITEM_MIX_ATTN:
-                if (it.alias_flags != 0u) {
-                    mix_attn_push mpc{};
-                    std::memcpy(&mpc, it.push, sizeof(mpc));
+            case ITEM_MIX_ATTN: {
+                mix_attn_push mpc{};
+                std::memcpy(&mpc, it.push, sizeof(mpc));
+                const bool fused_q4 = (mpc.n_queries <= 4u) && ((mpc.n_embd & 3u) == 0u) &&
+                                      (((mpc.states_va | mpc.extra_va | mpc.queries_va) & 15ull) == 0ull);
+                uint32_t mix_mode = 4u;
+                if (fused_q4) {
+                    if      (mpc.n_queries == 1u && (mpc.norm_flags & 2u) != 0u) mix_mode = 0u;
+                    else if (mpc.n_queries == 2u && (mpc.norm_flags & 2u) != 0u) mix_mode = 1u;
+                    else if (mpc.n_queries == 3u && (mpc.norm_flags & 2u) != 0u) mix_mode = 2u;
+                    else                                                         mix_mode = 3u;
+                }
+                const agx_kernel * k_mix = get_k_mix_attn(ctx, st, mix_mode);
+                if (!k_mix) {
+                    ok = false;
+                } else if (it.alias_flags != 0u) {
                     if ((it.alias_flags & 1u) != 0u) {
                         const uint64_t final_out_va = mpc.out_va;
                         mpc.out_va = st->alias_tmp_bo->gpu_va;
-                        ok = agx_cdm_dispatch(stream, st->k_mix_attn, it.gx, it.gy, it.gz,
+                        ok = agx_cdm_dispatch(stream, k_mix, it.gx, it.gy, it.gz,
                                               &mpc, sizeof(mpc), AGX_BARRIER_STRONG_USC);
                         if (ok) {
                             ok = emit_f32_copy(st->alias_tmp_bo->gpu_va, final_out_va, it.alias_floats0, AGX_BARRIER_NONE);
@@ -6423,7 +6493,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 else               mpc.out2_va = tmp_vas[qj];
                             }
                         }
-                        ok = agx_cdm_dispatch(stream, st->k_mix_attn, it.gx, it.gy, it.gz,
+                        ok = agx_cdm_dispatch(stream, k_mix, it.gx, it.gy, it.gz,
                                               &mpc, sizeof(mpc), AGX_BARRIER_STRONG_USC);
                         for (uint32_t qj = 0u; ok && qj < 3u; ++qj) {
                             if ((it.alias_flags & (2u << qj)) != 0u) {
@@ -6432,10 +6502,10 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         }
                     }
                 } else {
-                    ok = agx_cdm_dispatch(stream, st->k_mix_attn, it.gx, it.gy, it.gz,
+                    ok = agx_cdm_dispatch(stream, k_mix, it.gx, it.gy, it.gz,
                                           it.push, it.push_bytes, AGX_BARRIER_NONE);
                 }
-                break;
+            } break;
 
             case ITEM_MOE_WSUM:
                 ok = agx_cdm_dispatch(stream, st->k_moe_wsum, it.gx, it.gy, it.gz,
@@ -6507,10 +6577,13 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                    it.alias_floats0, AGX_BARRIER_NONE);
                 break;
 
-            case ITEM_REL_BIAS:
-                if (it.alias_flags != 0u) {
-                    rel_bias_gather_push pc{};
-                    std::memcpy(&pc, it.push, sizeof(pc));
+            case ITEM_REL_BIAS: {
+                rel_bias_gather_push pc{};
+                std::memcpy(&pc, it.push, sizeof(pc));
+                const agx_kernel * k_rb = get_k_rel_bias_gather(ctx, st, pc.bias_wtype, (pc.flags & 4u) ? 1u : 0u);
+                if (!k_rb) {
+                    ok = false;
+                } else if (it.alias_flags != 0u) {
                     const uint64_t tmp_base = st->alias_tmp_bo->gpu_va;
                     ok = true;
                     bool did_copy = false;
@@ -6532,14 +6605,14 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         agx_cdm_barrier_usc(stream);
                     }
                     if (ok) {
-                        ok = agx_cdm_dispatch(stream, st->k_rel_bias_gather, it.gx, it.gy, it.gz,
+                        ok = agx_cdm_dispatch(stream, k_rb, it.gx, it.gy, it.gz,
                                               &pc, sizeof(pc), AGX_BARRIER_NONE);
                     }
                 } else {
-                    ok = agx_cdm_dispatch(stream, st->k_rel_bias_gather, it.gx, it.gy, it.gz,
+                    ok = agx_cdm_dispatch(stream, k_rb, it.gx, it.gy, it.gz,
                                           it.push, it.push_bytes, AGX_BARRIER_NONE);
                 }
-                break;
+            } break;
 
             case ITEM_DSPARK_MARKOV_W4: {
                 auto * eng = agx_graph_exec_get_inkling2(ctx);
