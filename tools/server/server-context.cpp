@@ -2038,17 +2038,75 @@ private:
 
         // initialize samplers
         if (task.need_sampling()) {
+            const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+
+            // Wave 47 (GGML_AGX_W47_M1 bit 0, default ON): auto-enable backend greedy sampling
+            // (k_w15_greedy_argmax) for pure greedy non-speculative slots, eliminating the 804 KB
+            // logits readback + 201k-vocab CPU argmax scan even when --backend-sampling isn't passed.
+            static const uint32_t w47_m1_srv_mask = []() -> uint32_t {
+                const char * e = std::getenv("GGML_AGX_W47_M1");
+                if (!e || !*e) return 0x05u;
+                return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+            }();
+
+            bool auto_backend_greedy = false;
+            if (((w47_m1_srv_mask & 0x01u) != 0u) &&
+                !spec &&
+                task.type != SERVER_TASK_TYPE_TTS &&
+                !need_pre_sample_logits) {
+                const auto & sp = task.params.sampling;
+                const bool no_rbudget = sp.reasoning_budget_start.empty() || sp.reasoning_budget_end.empty() ||
+                                        (!sp.grammar_lazy && sp.reasoning_budget_tokens < 0 && !sp.reasoning_control);
+                const bool no_penalty = (sp.penalty_last_n == 0) ||
+                                        (sp.penalty_repeat == 1.0f && sp.penalty_freq == 0.0f && sp.penalty_present == 0.0f);
+                const bool no_dry     = (sp.dry_multiplier == 0.0f);
+                const bool no_xtc     = (sp.xtc_probability == 0.0f);
+                const bool is_greedy_end = !sp.samplers.empty() &&
+                    ((sp.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && sp.temp <= 0.0f && sp.dynatemp_range == 0.0f) ||
+                     (sp.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && sp.top_k == 1));
+                bool has_special = false;
+                for (const auto & cnstr : sp.samplers) {
+                    if (cnstr == COMMON_SAMPLER_TYPE_INFILL || cnstr == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+                        has_special = true;
+                        break;
+                    }
+                }
+                int32_t n_suppress = 0;
+                if (const llama_vocab * v = llama_model_get_vocab(model_tgt)) {
+                    llama_vocab_get_suppress_tokens(v, &n_suppress);
+                }
+                const bool small_bias = (sp.logit_bias.size() + static_cast<size_t>(std::max(0, n_suppress))) <= 64u;
+                auto_backend_greedy =
+                    sp.mirostat == 0 &&
+                    sp.n_probs == 0 &&
+                    sp.grammar.empty() &&
+                    no_rbudget &&
+                    no_penalty &&
+                    no_dry &&
+                    no_xtc &&
+                    is_greedy_end &&
+                    !has_special &&
+                    small_bias;
+            }
+
             try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                if (auto_backend_greedy) {
+                    common_params_sampling sparams = task.params.sampling;
+                    sparams.samplers         = { COMMON_SAMPLER_TYPE_TEMPERATURE };
+                    sparams.temp             = 0.0f;
+                    sparams.dynatemp_range   = 0.0f;
+                    sparams.backend_sampling = true;
+                    slot.smpl.reset(common_sampler_init(model_tgt, sparams));
+                } else {
+                    slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                }
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
                 return false;
             }
 
-            const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
-
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
+            bool use_backend_sampling = task.params.sampling.backend_sampling || auto_backend_greedy;
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -2129,29 +2187,38 @@ private:
         }
         slot.has_next_token = true;
 
-        // check if there is incomplete UTF-8 character at the end
-        bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
+        // check if there is incomplete UTF-8 character at the end (avoid O(N^2) full-text rescan on common ASCII/complete tokens)
+        const size_t utf8_start = std::min(slot.n_sent_text, slot.generated.text.size());
+        const bool   tail_only  = (utf8_start + token_str.size() == slot.generated.text.size());
+        bool incomplete = tail_only
+            ? (validate_utf8(token_str) < token_str.size())
+            : (validate_utf8(slot.generated.text) < slot.generated.text.size());
 
         // search stop word and delete it
         if (!incomplete) {
-            size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
-
-            const std::string str_test = slot.generated.text.substr(pos);
+            size_t pos = utf8_start;
             bool send_text = true;
 
-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
-            if (stop_pos != std::string::npos) {
-                slot.generated.truncate(pos + stop_pos);
-                pos = std::min(slot.n_sent_text, slot.generated.text.size());
-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
-                stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
-                send_text = stop_pos == std::string::npos;
+            if (!slot.task->params.antiprompt.empty()) {
+                const std::string str_test = slot.generated.text.substr(pos);
+                size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
+                if (stop_pos != std::string::npos) {
+                    slot.generated.truncate(pos + stop_pos);
+                    pos = std::min(slot.n_sent_text, slot.generated.text.size());
+                } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok)) {
+                    stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
+                    send_text = stop_pos == std::string::npos;
+                }
             }
 
             // check if there is any token to predict
             if (send_text) {
                 // no send the stop word in the response
-                result.text_to_send = slot.generated.text.substr(pos, std::string::npos);
+                if (pos == slot.generated.text.size() - token_str.size()) {
+                    result.text_to_send = token_str;
+                } else {
+                    result.text_to_send = slot.generated.text.substr(pos, std::string::npos);
+                }
                 slot.n_sent_text += result.text_to_send.size();
                 // add the token to slot queue and cache
             } else {

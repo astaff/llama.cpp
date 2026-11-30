@@ -93,6 +93,20 @@
 #define M1_W45_LEAN 0
 #endif
 
+#ifndef M1_W47_EXP2
+#define M1_W47_EXP2 0
+#endif
+
+#if M1_W47_EXP2 == 1 && (M1_SPEC == 1 || M1_SPEC == 2) && INLINE_SWA_RB == 0 && M1_TK == 6
+#define M1_USE_LOG2 1
+#define M1_LOG2E    1.4426950408889634f
+#define M1_LN2      0.6931471805599453f
+#define M1_EXP(x)   exp2(x)
+#else
+#define M1_USE_LOG2 0
+#define M1_EXP(x)   exp(x)
+#endif
+
 #ifndef INLINE_SWA_RB
 #define INLINE_SWA_RB 0
 #endif
@@ -628,8 +642,13 @@ void m1_load_mask_pair(uint buf, uint kv_a, uint kv_b, uint g, uint lane,
     // Wave 45: 3-lane parallel per-head F16 mask load (1 ptr + 2 floats vs 3 ptrs + 6 floats -> -7 GPR32!)
     const uint hi = min(lane, 2u);
     BufF16 mb = BufF16(mask_h0_va + uint64_t(hi) * uint64_t(mask_nb2));
+#if M1_USE_LOG2
+    const float ma  = float(mb.d[kv_a]) * M1_LOG2E;
+    const float mbv = float(mb.d[kv_b]) * M1_LOG2E;
+#else
     const float ma  = float(mb.d[kv_a]);
     const float mbv = float(mb.d[kv_b]);
+#endif
     if (lane < 3u) {
         sh_m1_mv[buf][lane][g]      = ma;
         sh_m1_mv[buf][lane][g + 3u] = mbv;
@@ -662,6 +681,10 @@ void m1_load_mask_pair(uint buf, uint kv_a, uint kv_b, uint g, uint lane,
         mva = mb.d[kv_a];
         mvb = mb.d[kv_b];
     }
+#if M1_USE_LOG2
+    mva *= M1_LOG2E;
+    mvb *= M1_LOG2E;
+#endif
     if (lane == 0u) {
         sh_m1_mv[buf][0][g]      = mva;
         sh_m1_mv[buf][0][g + 3u] = mvb;
@@ -733,7 +756,11 @@ bool m1_load_mask_single(uint buf, uint slot, uint kv_idx, uint lane,
 #if M1_SPEC == 1
 #if M1_W45_LEAN == 1
     const uint hi = min(lane, 2u);
+#if M1_USE_LOG2
+    const float mv = float(BufF16(mask_h0_va + uint64_t(hi) * uint64_t(mask_nb2)).d[kv_idx]) * M1_LOG2E;
+#else
     const float mv = float(BufF16(mask_h0_va + uint64_t(hi) * uint64_t(mask_nb2)).d[kv_idx]);
+#endif
     if (lane < 3u) {
         sh_m1_mv[buf][lane][slot] = mv;
     }
@@ -753,6 +780,9 @@ bool m1_load_mask_single(uint buf, uint slot, uint kv_idx, uint lane,
     float mv = 0.0f;
     if (has_mask_f16)      mv = float(BufF16(mask_h0_va).d[kv_idx]);
     else if (has_mask_f32) mv = BufF32(mask_h0_va).d[kv_idx];
+#if M1_USE_LOG2
+    mv *= M1_LOG2E;
+#endif
     if (lane == 0u) sh_m1_mv[buf][0][slot] = mv;
     return (mv > -1.0e29f);
 #else
@@ -960,9 +990,9 @@ void m1_compute_tile6_phase_a(uint buf, uint mv_g, uint lane, vec4 q,
             float s0 = subgroupAdd(d0) + mv0;
             float s1 = subgroupAdd(d1) + mv1;
             float m_new = max(m, max(s0, s1));
-            float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
+            float alpha = (m > -1.0e29f) ? M1_EXP(m - m_new) : 0.0f;
             o *= alpha;
-            float p0 = exp(s0 - m_new);
+            float p0 = M1_EXP(s0 - m_new);
 #if KV_DTYPE_V == 3
             o = fma(sh_m1_v[buf][half_i + 0u][lane], vec4(p0), o);
 #else
@@ -972,7 +1002,7 @@ void m1_compute_tile6_phase_a(uint buf, uint mv_g, uint lane, vec4 q,
                 o.zw = fma(unpackHalf2x16(pv.y), vec2(p0), o.zw);
             }
 #endif
-            float p1 = exp(s1 - m_new);
+            float p1 = M1_EXP(s1 - m_new);
 #if KV_DTYPE_V == 3
             o = fma(sh_m1_v[buf][half_i + 1u][lane], vec4(p1), o);
 #else
@@ -994,8 +1024,8 @@ void m1_compute_tile6_phase_a(uint buf, uint mv_g, uint lane, vec4 q,
                     }
                     sj += mvj;
                     float m_new = max(m, sj);
-                    float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-                    float pj    = exp(sj - m_new);
+                    float alpha = (m > -1.0e29f) ? M1_EXP(m - m_new) : 0.0f;
+                    float pj    = M1_EXP(sj - m_new);
                     o = o * alpha + m1_unpack_v(sh_m1_v[buf][half_i + j][lane]) * pj;
                     l = l * alpha + pj;
                     m = m_new;
@@ -1183,7 +1213,11 @@ vec4 m1_load_q(uint64_t q_va, uint lane) {
     }
     BufF32 qb = BufF32(q_va);
     uint o = lane * 4u;
+#if M1_USE_LOG2
+    return vec4(qb.d[o + 0u], qb.d[o + 1u], qb.d[o + 2u], qb.d[o + 3u]) * (pc.kq_scale * M1_LOG2E);
+#else
     return vec4(qb.d[o + 0u], qb.d[o + 1u], qb.d[o + 2u], qb.d[o + 3u]) * pc.kq_scale;
+#endif
 }
 
 void main() {
@@ -1455,11 +1489,15 @@ void main() {
                     sj = pc.logit_softcap * tanh(sj);
                 }
                 uint bd = uint(b_pos_q - sh_m1_cp[M1_BUF_IDX][j]);
+#if M1_USE_LOG2
+                float rbj = (bd < b_rel_lim) ? (rt_buf.d[bd] * M1_LOG2E) : 0.0f;
+#else
                 float rbj = (bd < b_rel_lim) ? rt_buf.d[bd] : 0.0f;
+#endif
                 sj += mvj + rbj;
                 float m_new = max(m, sj);
-                float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-                float pj    = exp(sj - m_new);
+                float alpha = (m > -1.0e29f) ? M1_EXP(m - m_new) : 0.0f;
+                float pj    = M1_EXP(sj - m_new);
                 o = o * alpha + m1_unpack_v(sh_m1_v[M1_BUF_IDX][j][lane]) * pj;
                 l = l * alpha + pj;
                 m = m_new;
@@ -1588,11 +1626,15 @@ void main() {
                     sj = pc.logit_softcap * tanh(sj);
                 }
                 uint bd = uint(b_pos_q - sh_m1_cp[M1_BUF_IDX][j]);
+#if M1_USE_LOG2
+                float rbj = (bd < b_rel_lim) ? (rt_buf.d[bd] * M1_LOG2E) : 0.0f;
+#else
                 float rbj = (bd < b_rel_lim) ? rt_buf.d[bd] : 0.0f;
+#endif
                 sj += mvj + rbj;
                 float m_new = max(m, sj);
-                float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-                float pj    = exp(sj - m_new);
+                float alpha = (m > -1.0e29f) ? M1_EXP(m - m_new) : 0.0f;
+                float pj    = M1_EXP(sj - m_new);
                 o = o * alpha + m1_unpack_v(sh_m1_v[M1_BUF_IDX][j][lane]) * pj;
                 l = l * alpha + pj;
                 m = m_new;
@@ -1643,7 +1685,11 @@ void main() {
             if (has_banded) {
                 uint bd = uint(b_pos_q - sh_m1_cp[M1_BUF_IDX][j]);
                 if (bd < b_rel_lim) {
+#if M1_USE_LOG2
+                    rbj = BufF32(b_rt_va).d[bd] * M1_LOG2E;
+#else
                     rbj = BufF32(b_rt_va).d[bd];
+#endif
                 }
             }
 #endif
@@ -1651,8 +1697,8 @@ void main() {
 
             vec4 v_reg = m1_unpack_v(sh_m1_v[M1_BUF_IDX][j][lane]);
             float m_new = max(m, sj);
-            float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-            float p_w   = exp(sj - m_new);
+            float alpha = (m > -1.0e29f) ? M1_EXP(m - m_new) : 0.0f;
+            float p_w   = M1_EXP(sj - m_new);
             o = o * alpha + v_reg * p_w;
             l = l * alpha + p_w;
             m = m_new;
@@ -1660,6 +1706,12 @@ void main() {
     }
 #endif // M1_TK == 3
 #endif // INLINE_SWA_RB == 1
+
+#if M1_USE_LOG2
+    if (m > -1.0e29f) {
+        m *= M1_LN2;
+    }
+#endif
 
 #if M1_W45_LEAN == 1
     const uint h_q = gl_WorkGroupID.x * 3u + g;
@@ -1898,7 +1950,11 @@ vec4 gqa3_load_q(uint64_t q_va, uint lane) {
     }
     BufF32 qb = BufF32(q_va);
     uint o = lane * 4u;
+#if M1_USE_LOG2
+    return vec4(qb.d[o + 0u], qb.d[o + 1u], qb.d[o + 2u], qb.d[o + 3u]) * (pc.kq_scale * M1_LOG2E);
+#else
     return vec4(qb.d[o + 0u], qb.d[o + 1u], qb.d[o + 2u], qb.d[o + 3u]) * pc.kq_scale;
+#endif
 }
 
 void main() {

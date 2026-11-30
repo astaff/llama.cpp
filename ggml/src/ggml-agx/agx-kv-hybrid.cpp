@@ -391,6 +391,20 @@ static uint32_t w45_fa_mode() {
     return mode;
 }
 
+// Wave 47 M=1 Crush bitmask (`GGML_AGX_W47_M1`, default 0x05):
+//   bit 0 (0x01): server-context.cpp auto backend greedy sampling + tail-only UTF-8 / fast antiprompt
+//   bit 2 (0x04): M=1 FA zero-overhead log2-space exp2 (M1_W47_EXP2=1, -9 fmuls/6 keys, 0 extra GPRs)
+static uint32_t w47_m1_mode() {
+    static const uint32_t mode = []() -> uint32_t {
+        const char * env = std::getenv("GGML_AGX_W47_M1");
+        if (!env || !*env) {
+            return 0x05u;
+        }
+        return static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+    }();
+    return mode;
+}
+
 static const agx_kernel * get_full_phase1_m1_tk4_kernel(agx_kv_hybrid_pool * pool,
                                                         agx_kv_dtype         k_dt,
                                                         agx_kv_dtype         v_dt,
@@ -408,6 +422,7 @@ static const agx_kernel * get_full_phase1_m1_tk4_kernel(agx_kv_hybrid_pool * poo
         const uint32_t mode     = w44_fa_mode();
         const uint32_t w45_mode = w45_fa_mode();
         const uint32_t w45_lean = ((w45_mode & 1u) != 0u) ? 1u : 0u;
+        const uint32_t w47_exp2 = (((w47_m1_mode() & 0x04u) != 0u) && (spec == 1u || spec == 2u)) ? 1u : 0u;
         const uint32_t m1_sb    = (((!fused_p2) || (w45_lean != 0u)) && ((mode & 2u) != 0u)) ? 1u : 0u;
 
         agx_compile_opts opts;
@@ -418,6 +433,7 @@ static const agx_kernel * get_full_phase1_m1_tk4_kernel(agx_kv_hybrid_pool * poo
         opts.defines.push_back("M1_SB=" + std::to_string(m1_sb));
         opts.defines.push_back("M1_SPEC=" + std::to_string(spec));
         opts.defines.push_back("M1_W45_LEAN=" + std::to_string(w45_lean));
+        opts.defines.push_back("M1_W47_EXP2=" + std::to_string(w47_exp2));
         opts.defines.push_back("M1_FUSED_P2=" + std::to_string(fused_p2 ? 1u : 0u));
         opts.defines.push_back("HEAD_DIM=128");
         opts.defines.push_back("KV_DTYPE_K=" + std::to_string(ik));
@@ -425,7 +441,7 @@ static const agx_kernel * get_full_phase1_m1_tk4_kernel(agx_kv_hybrid_pool * poo
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
         const std::string stag = (spec == 1u) ? "_swam" : ((spec == 2u) ? "_glbs" : "");
-        const std::string ltag = w45_lean ? "_w45v2" : "";
+        const std::string ltag = std::string(w45_lean ? "_w45v2" : "") + (w47_exp2 ? "_e2" : "");
         const std::string name = std::string("fused_full_flash_decode_m1tk6")
                                + (m1_sb ? "sb" : "db") + stag + ltag + (fused_p2 ? "_fp2" : "_s132")
                                + "_d128_k" + std::to_string(ik) + "_v" + std::to_string(iv);
