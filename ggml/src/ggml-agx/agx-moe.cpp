@@ -1034,6 +1034,15 @@ static uint32_t agx_w47_pp_moe_mask() {
     return mask;
 }
 
+static uint32_t agx_w48_pp_moe_mask() {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * v = std::getenv("GGML_AGX_W48_PP");
+        if (!v || !*v) return 0x01u;
+        return static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+    }();
+    return mask;
+}
+
 static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
                                               uint32_t          stage,
                                               agx_weight_layout layout,
@@ -1141,8 +1150,12 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
         const uint32_t w47_pp   = agx_w47_pp_moe_mask();
         const bool     is_pp32  = (stage == 2u || stage == 3u) && (eff_tile_m == AGX_MOE_GEMM_TILE_M) && !use_rmmid;
         const bool     w47_tk64 = is_pp32 && is_repacked && ((w47_pp & 0x01u) != 0u);
+        const bool     w48_pp   = w47_tk64 && ((agx_w48_pp_moe_mask() & 0x01u) != 0u);
         if (w47_tk64) {
             opts.defines.push_back("MOE_W47_TK64=1");
+        }
+        if (w48_pp) {
+            opts.defines.push_back("MOE_W48_PP=1");
         }
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
@@ -1168,7 +1181,7 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
                                 + (use_rmmid ? "_rmmid" : "")
                                 + (use_ka ? "_ka" : "")
                                 + (use_bf16 ? "_bf16" : "")
-                                + (w47_tk64 ? "_tk64v4" : "");
+                                + (w48_pp ? "_tk64v5" : (w47_tk64 ? "_tk64v4" : ""));
         *slot = agx_compiler_compile_file(
             r->compiler, kname.c_str(), "fused_moe_gate_up_situ_down.comp", opts);
     }
@@ -1219,6 +1232,7 @@ static const agx_kernel * get_moe_s3_atomic_kernel(agx_moe_runner *  r,
     const agx_kernel ** slot = &r->k_down_gemm_atomic[wm][if16][ka];
     if (!*slot) {
         const bool w47_tk64 = ((agx_w47_pp_moe_mask() & 0x01u) != 0u);
+        const bool w48_pp   = w47_tk64 && ((agx_w48_pp_moe_mask() & 0x01u) != 0u);
         agx_compile_opts opts;
         opts.defines.push_back("WEIGHT_MODE=" + std::to_string(wm));
         opts.defines.push_back("INTER_F16=" + std::to_string(if16));
@@ -1226,12 +1240,15 @@ static const agx_kernel * get_moe_s3_atomic_kernel(agx_moe_runner *  r,
         if (w47_tk64) {
             opts.defines.push_back("MOE_W47_TK64=1");
         }
+        if (w48_pp) {
+            opts.defines.push_back("MOE_W48_PP=1");
+        }
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
         const std::string kname = "fused_moe_s3_atomic_w39i_w" + std::to_string(wm)
                                 + (if16 ? "_if16" : "")
                                 + (ka   ? "_ka"   : "")
-                                + (w47_tk64 ? "_tk64v4" : "");
+                                + (w48_pp ? "_tk64v5" : (w47_tk64 ? "_tk64v4" : ""));
         *slot = agx_compiler_compile_file(r->compiler, kname.c_str(), "fused_moe_pp64.comp", opts);
     }
     return *slot;

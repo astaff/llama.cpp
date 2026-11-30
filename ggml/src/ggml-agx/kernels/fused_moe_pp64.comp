@@ -49,6 +49,10 @@
 #define MOE_W47_TK64 0
 #endif
 
+#ifndef MOE_W48_PP
+#define MOE_W48_PP 0
+#endif
+
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4)  buffer    BufU32RW { uint  d[]; };
@@ -181,8 +185,10 @@ void moe_decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, ou
 
 void main() {
     const uint tid      = gl_LocalInvocationIndex; // 0..127
+#if !(MOE_W47_TK64 != 0 && MOE_W48_PP != 0)
     const uint lane     = gl_SubgroupInvocationID; // 0..31
     const uint sg_id    = gl_SubgroupID;           // 0..3
+#endif
     const uint tile_idx = gl_WorkGroupID.y;
 
     if (tile_idx >= BufBucketHdrR(pc.header_va).n_gemm_tiles) {
@@ -213,6 +219,10 @@ void main() {
         const uint64_t w_eoff    = uint64_t(bkt_m.expert_id) * pc.w_slice_B;
         const uint64_t wg_va     = pc.w_gate_va + w_eoff;
 
+#if MOE_W47_TK64 != 0 && MOE_W48_PP != 0
+        const uint lane   = gl_SubgroupInvocationID;
+        const uint sg_id  = gl_SubgroupID;
+#endif
         const uint fm     = agx_cmat8_row(lane);
         const uint fn     = agx_cmat8_col0(lane);
         const uint fn2    = fn >> 1u;
@@ -222,14 +232,24 @@ void main() {
         const uint x_ksw  = x_k4 ^ (x_p0 & 3u);
 #if MOE_W47_TK64 != 0
         const uint m_len_k = min(bkt_m.count, WG_M);
-        const uint sh_st0  = (x_p0 << 4u) + x_ksw;
         const uint sh_ld0  = (fn2 << 4u) + k0_sw;
         uint rx0           = (tok_off_m + (x_p0 << 1u)) * K4 + x_k4;
+  #if MOE_W48_PP != 0
+        // Wave 48: Pack sh_st0 (bits 0..6) + ok_m (bits 8..11) + WG-uniform full-M flag (bit 12) -> -1 GPR32!
+        const uint sh_st_ok = ((x_p0 << 4u) + x_ksw)
+                            | ((((x_p0 << 1u)                     ) < m_len_k) ?  256u : 0u)
+                            | ((((x_p0 << 1u) + 1u                ) < m_len_k) ?  512u : 0u)
+                            | (((((x_p0 + MOE_P_STEP) << 1u)      ) < m_len_k) ? 1024u : 0u)
+                            | (((((x_p0 + MOE_P_STEP) << 1u) + 1u ) < m_len_k) ? 2048u : 0u)
+                            | ((m_len_k == WG_M) ? 4096u : 0u);
+  #else
+        const uint sh_st0  = (x_p0 << 4u) + x_ksw;
         const uint ok_m    = ((((x_p0 << 1u)                     ) < m_len_k) ? 1u : 0u)
                            | ((((x_p0 << 1u) + 1u                ) < m_len_k) ? 2u : 0u)
                            | (((((x_p0 + MOE_P_STEP) << 1u)      ) < m_len_k) ? 4u : 0u)
                            | (((((x_p0 + MOE_P_STEP) << 1u) + 1u ) < m_len_k) ? 8u : 0u)
                            | ((m_len_k == WG_M) ? 16u : 0u);
+  #endif
 #else
         const bool full_x_tile = (m_len == WG_M) && ((pc.K & (TILE_K - 1u)) == 0u);
         const uint k1_sw       = k0_sw ^ 1u;
@@ -249,8 +269,10 @@ void main() {
         AgxBufMoeU8FlatR    w_d8 = AgxBufMoeU8FlatR(wg_va);
 #elif WEIGHT_MODE == 2
         const uint n_chunks = (pc.K + 255u) >> 8u;
+  #if !(MOE_W47_TK64 != 0 && MOE_W48_PP != 0)
         const uint fn_hi    = fn >> 2u;
         const uint q_lane   = 1u + (fn_hi << 1u) + (fn2 & 1u);
+  #endif
         const uint sg_n0    = gl_WorkGroupID.x * MOE_WG_OUT + sg_id * 16u;
         const uint row0     = min(sg_n0 + fm,      pc.N - 1u);
         const uint row1     = min(sg_n0 + 8u + fm, pc.N - 1u);
@@ -269,57 +291,113 @@ void main() {
         for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
 #if MOE_W47_TK64 != 0
             const uint rx1 = rx0 + (K4 << 4u);
-  #if MOE_K_ALIGNED != 0
-            if ((ok_m & 16u) != 0u) {
-  #else
-            if (((ok_m & 16u) != 0u) && ((pc.K & (TILE_K - 1u)) == 0u)) {
-  #endif
+  #if MOE_W48_PP != 0
+    #if MOE_K_ALIGNED != 0
+            if ((sh_st_ok & 4096u) != 0u) {
+    #else
+            if (((sh_st_ok & 4096u) != 0u) && ((pc.K & (TILE_K - 1u)) == 0u)) {
+    #endif
                 uvec4 tmp0, tmp1;
-  #if INTER_F16 != 0
+    #if INTER_F16 != 0
                 tmp0 = moe_pack_x_pair_u2(x_buf4_u.v[rx0], x_buf4_u.v[rx0 + K4]);
                 tmp1 = moe_pack_x_pair_u2(x_buf4_u.v[rx1], x_buf4_u.v[rx1 + K4]);
-  #else
+    #else
                 tmp0 = moe_pack_x_pair_f16(f16vec4(x_buf4.v[rx0]), f16vec4(x_buf4.v[rx0 + K4]));
                 tmp1 = moe_pack_x_pair_f16(f16vec4(x_buf4.v[rx1]), f16vec4(x_buf4.v[rx1 + K4]));
-  #endif
+    #endif
+                if (k_base > 0u) {
+                    barrier();
+                }
+                const uint st0 = sh_st_ok & 127u;
+                sh_x[st0]        = tmp0;
+                sh_x[st0 + 128u] = tmp1;
+            } else {
+    #if MOE_K_ALIGNED != 0
+                const bool k_ok = true;
+    #else
+                const bool k_ok = (((k_base >> 2u) + x_k4) < K4);
+    #endif
+                uvec4 tmp0, tmp1;
+    #if INTER_F16 != 0
+                const uvec2 v0 = (((sh_st_ok &  256u) != 0u) && k_ok) ? x_buf4_u.v[rx0]      : uvec2(0u);
+                const uvec2 v1 = (((sh_st_ok &  512u) != 0u) && k_ok) ? x_buf4_u.v[rx0 + K4] : uvec2(0u);
+                const uvec2 v2 = (((sh_st_ok & 1024u) != 0u) && k_ok) ? x_buf4_u.v[rx1]      : uvec2(0u);
+                const uvec2 v3 = (((sh_st_ok & 2048u) != 0u) && k_ok) ? x_buf4_u.v[rx1 + K4] : uvec2(0u);
+                tmp0 = moe_pack_x_pair_u2(v0, v1);
+                tmp1 = moe_pack_x_pair_u2(v2, v3);
+    #else
+                const f16vec4 v0 = (((sh_st_ok &  256u) != 0u) && k_ok) ? f16vec4(x_buf4.v[rx0])      : f16vec4(float16_t(0.0));
+                const f16vec4 v1 = (((sh_st_ok &  512u) != 0u) && k_ok) ? f16vec4(x_buf4.v[rx0 + K4]) : f16vec4(float16_t(0.0));
+                const f16vec4 v2 = (((sh_st_ok & 1024u) != 0u) && k_ok) ? f16vec4(x_buf4.v[rx1])      : f16vec4(float16_t(0.0));
+                const f16vec4 v3 = (((sh_st_ok & 2048u) != 0u) && k_ok) ? f16vec4(x_buf4.v[rx1 + K4]) : f16vec4(float16_t(0.0));
+                tmp0 = moe_pack_x_pair_f16(v0, v1);
+                tmp1 = moe_pack_x_pair_f16(v2, v3);
+    #endif
+                if (k_base > 0u) {
+                    barrier();
+                }
+                const uint st0 = sh_st_ok & 127u;
+                sh_x[st0]        = tmp0;
+                sh_x[st0 + 128u] = tmp1;
+            }
+  #else
+    #if MOE_K_ALIGNED != 0
+            if ((ok_m & 16u) != 0u) {
+    #else
+            if (((ok_m & 16u) != 0u) && ((pc.K & (TILE_K - 1u)) == 0u)) {
+    #endif
+                uvec4 tmp0, tmp1;
+    #if INTER_F16 != 0
+                tmp0 = moe_pack_x_pair_u2(x_buf4_u.v[rx0], x_buf4_u.v[rx0 + K4]);
+                tmp1 = moe_pack_x_pair_u2(x_buf4_u.v[rx1], x_buf4_u.v[rx1 + K4]);
+    #else
+                tmp0 = moe_pack_x_pair_f16(f16vec4(x_buf4.v[rx0]), f16vec4(x_buf4.v[rx0 + K4]));
+                tmp1 = moe_pack_x_pair_f16(f16vec4(x_buf4.v[rx1]), f16vec4(x_buf4.v[rx1 + K4]));
+    #endif
                 if (k_base > 0u) {
                     barrier();
                 }
                 sh_x[sh_st0]        = tmp0;
                 sh_x[sh_st0 + 128u] = tmp1;
             } else {
-  #if MOE_K_ALIGNED != 0
+    #if MOE_K_ALIGNED != 0
                 const bool k_ok = true;
-  #else
+    #else
                 const bool k_ok = (((k_base >> 2u) + x_k4) < K4);
-  #endif
+    #endif
                 uvec4 tmp0, tmp1;
-  #if INTER_F16 != 0
+    #if INTER_F16 != 0
                 const uvec2 v0 = (((ok_m & 1u) != 0u) && k_ok) ? x_buf4_u.v[rx0]      : uvec2(0u);
                 const uvec2 v1 = (((ok_m & 2u) != 0u) && k_ok) ? x_buf4_u.v[rx0 + K4] : uvec2(0u);
                 const uvec2 v2 = (((ok_m & 4u) != 0u) && k_ok) ? x_buf4_u.v[rx1]      : uvec2(0u);
                 const uvec2 v3 = (((ok_m & 8u) != 0u) && k_ok) ? x_buf4_u.v[rx1 + K4] : uvec2(0u);
                 tmp0 = moe_pack_x_pair_u2(v0, v1);
                 tmp1 = moe_pack_x_pair_u2(v2, v3);
-  #else
+    #else
                 const f16vec4 v0 = (((ok_m & 1u) != 0u) && k_ok) ? f16vec4(x_buf4.v[rx0])      : f16vec4(float16_t(0.0));
                 const f16vec4 v1 = (((ok_m & 2u) != 0u) && k_ok) ? f16vec4(x_buf4.v[rx0 + K4]) : f16vec4(float16_t(0.0));
                 const f16vec4 v2 = (((ok_m & 4u) != 0u) && k_ok) ? f16vec4(x_buf4.v[rx1])      : f16vec4(float16_t(0.0));
                 const f16vec4 v3 = (((ok_m & 8u) != 0u) && k_ok) ? f16vec4(x_buf4.v[rx1 + K4]) : f16vec4(float16_t(0.0));
                 tmp0 = moe_pack_x_pair_f16(v0, v1);
                 tmp1 = moe_pack_x_pair_f16(v2, v3);
-  #endif
+    #endif
                 if (k_base > 0u) {
                     barrier();
                 }
                 sh_x[sh_st0]        = tmp0;
                 sh_x[sh_st0 + 128u] = tmp1;
             }
+  #endif
             rx0 += 16u;
 
   #if WEIGHT_MODE == 2
             const uint k_64    = (k_base >> 6u) & 3u;
+    #if MOE_W48_PP != 0
+            // Wave 48: q_lane == 1 + (sh_ld0 >> 4), fn_hi == ((sh_ld0 & 32u) != 0u) -> -2 GPR32!
+            const uint q_off   = (1u + (sh_ld0 >> 4u)) + (k_64 << 2u);
+    #else
             const uint q_off   = q_lane + (k_64 << 2u);
+    #endif
             const uvec4 qv0    = w_q4.v[sb0_u4_inc + q_off];
             const uvec4 qv1    = w_q4.v[sb1_u4_inc + q_off];
             barrier();
@@ -333,8 +411,13 @@ void main() {
             f16vec4 wb0, wb1, wb2, wb3;
             const f16vec2 d0p  = unpackFloat2x16(d0w);
             const f16vec2 d1p  = unpackFloat2x16(d1w);
+    #if MOE_W48_PP != 0
+            const float16_t d0 = ((sh_ld0 & 32u) != 0u) ? d0p.y : d0p.x;
+            const float16_t d1 = ((sh_ld0 & 32u) != 0u) ? d1p.y : d1p.x;
+    #else
             const float16_t d0 = (fn_hi != 0u) ? d0p.y : d0p.x;
             const float16_t d1 = (fn_hi != 0u) ? d1p.y : d1p.x;
+    #endif
             wa0 = agx_q8_u32_magic_to_f16vec4(qv0.x) * d0;
             wa1 = agx_q8_u32_magic_to_f16vec4(qv0.y) * d0;
             wa2 = agx_q8_u32_magic_to_f16vec4(qv0.z) * d0;
@@ -553,8 +636,16 @@ void main() {
     // Coalesced sh_x-staged Weighted F32 atomicAddF32 Epilogue (32M x 64N F32 = exact 8,192 B == sh_x!)
     // Writes directly into 18.9 MB SLC-pinned [M, N] F32 (eliminates 75.5 MB BF16 down_bo DRAM spill!).
     {
-        const uint ep_fm = agx_cmat8_row(lane);
-        const uint ep_fn = agx_cmat8_col0(lane);
+#if MOE_W47_TK64 != 0 && MOE_W48_PP != 0
+        const uint ep_lane = gl_SubgroupInvocationID;
+        const uint ep_sg   = tid >> 5u;
+        const uint ep_fm   = agx_cmat8_row(ep_lane);
+        const uint ep_fn   = agx_cmat8_col0(ep_lane);
+#else
+        const uint ep_sg   = sg_id;
+        const uint ep_fm   = agx_cmat8_row(lane);
+        const uint ep_fn   = agx_cmat8_col0(lane);
+#endif
         const AgxMoeBucket ep_tile = BufBucketArrR(pc.buckets_va).b[tile_idx];
         const float s2 = (pc.w_scale_va != 0ul)
             ? AgxBufF32R(pc.w_scale_va).v[ep_tile.expert_id]
@@ -580,7 +671,7 @@ void main() {
                     const float w0     = (gm0      < ep_m_len) ? (s2 * sw.d[ep_tile.token_offset + gm0])      : 0.0f;
                     const float w1     = (gm0 + 1u < ep_m_len) ? (s2 * sw.d[ep_tile.token_offset + gm0 + 1u]) : 0.0f;
                     [[unroll]] for (uint t = 0u; t < 2u; ++t) {
-                        const uint u4_col = sg_id * 4u + t * 2u + (ep_fm >> 2u);
+                        const uint u4_col = ep_sg * 4u + t * 2u + (ep_fm >> 2u);
                         sh_x[(local_m     ) * 16u + u4_col][comp] = floatBitsToUint(acc[t][rt][0] * w0);
                         sh_x[(local_m + 1u) * 16u + u4_col][comp] = floatBitsToUint(acc[t][rt][1] * w1);
                     }
