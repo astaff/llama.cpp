@@ -2133,8 +2133,8 @@ void main() {
     }
     barrier();
 
-    const uint64_t cnt_va  = pc.barrier_va + uint64_t(tok) * 128ul;
-    CohBufF32      part_b  = CohBufF32(pc.barrier_va + 1024ul + uint64_t(tok) * 3072ul);
+    const uint64_t cnt_va  = pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_S0_CNT_OFF)  + uint64_t(tok) * uint64_t(AGX_HMSYNC_CNT_STRIDE);
+    CohBufF32      part_b  = CohBufF32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_S0_PART_OFF) + uint64_t(tok) * uint64_t(AGX_HMSYNC_PART_STRIDE));
     if (tid < S) {
         part_b.v[(tid * 2u + 0u) * 9u + wg] = sh_ss[tid][0] + sh_ss[tid][1];
         part_b.v[(tid * 2u + 1u) * 9u + wg] = sh_dq[tid][0] + sh_dq[tid][1];
@@ -2633,8 +2633,8 @@ void main() {
     }
     barrier();
 
-    const uint64_t cnt_va     = pc.barrier_va + uint64_t(tok) * 128ul;
-    const uint64_t part_base  = pc.barrier_va + 1024ul + uint64_t(tok) * 3072ul;
+    const uint64_t cnt_va     = pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_CNT_OFF)  + uint64_t(tok) * uint64_t(AGX_HMSYNC_CNT_STRIDE);
+    const uint64_t part_base  = pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_PART_OFF) + uint64_t(tok) * uint64_t(AGX_HMSYNC_PART_STRIDE);
     CohBufF32      part_dm    = CohBufF32(part_base);
     if (run_dm && tid < S) {
         part_dm.v[(tid * 4u + 0u) * 9u + wg] = sh_dm[tid][0][0] + sh_dm[tid][0][1];
@@ -2643,7 +2643,7 @@ void main() {
         if (Q >= 3u) part_dm.v[(tid * 4u + 3u) * 9u + wg] = sh_dm[tid][3][0] + sh_dm[tid][3][1];
     }
 #if HAS_LOOP == 1
-    CohBufF32 part_mm = CohBufF32(part_base + 2560ul);
+    CohBufF32 part_mm = CohBufF32(part_base + uint64_t(AGX_HMSYNC_HM4_PART_MM_REL));
     if (tid < 2u) {
         [[unroll]] for (uint k = 0u; k < 5u; ++k) {
             part_mm.v[(tid * 5u + k) * 9u + wg] = sh_mm[tid][k][0] + sh_mm[tid][k][1];

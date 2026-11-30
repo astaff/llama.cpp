@@ -1,4 +1,5 @@
 #include "agx-inkling2.h"
+#include "agx-inkling2-scratch.h"
 #include "agx-inkling2-w17-hm3.h"
 #include "agx-inkling2-w17-hm4.h"
 #include "agx-dspark-shaders.h"
@@ -3444,7 +3445,7 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
     const size_t part_B = agx_align_up(M * 64u * sizeof(float), AGX_CACHE_LINE_BYTES);
     const size_t tok_B  = agx_align_up(M * sizeof(int32_t), AGX_CACHE_LINE_BYTES);
     const size_t cnt_B     = M * AGX_CACHE_LINE_BYTES;
-    const size_t hm_sync_B = 256u * AGX_CACHE_LINE_BYTES; // Wave 38B/41/52: 32 KB SLC sync (M<=8 per-tok counters + partials)
+    const size_t hm_sync_B = sizeof(AgxHmSyncLayout); // Wave 60: typed 64KB-budget strictly disjoint HM3/HM4 sync layout
     const size_t o_part_val   = 0u;
     const size_t o_part_idx   = o_part_val + part_B;
     const size_t o_greedy_tok = o_part_idx + part_B;
@@ -3926,156 +3927,8 @@ static uint32_t choose_w15d_batch_fa_splits(uint32_t n_kv, uint32_t n_streams) {
     return std::max<uint32_t>(1u, sp);
 }
 
-// Static SLC arena sub-layout across `slc->extra_scratch` (2.43 MiB) & `slc->sconv_state` (3.65 MiB)
-struct agx_w4_slc_layout {
-    uint64_t x_q;               // slc->ctrl_scratch + 0          (73,728 B)
-    uint64_t x_k;               // slc->ctrl_scratch + 73,728     (73,728 B) -> also wo_out
-    uint64_t x_v;               // slc->ctrl_scratch + 147,456    (73,728 B) -> dedicated next-pass x_v (NO moe_out alias!)
-    uint64_t qkv_in_0;          // slc->ctrl_scratch + 221,184    (73,728 B) -> also ffn_pre
-    uint64_t router_logits;     // slc->router_topk  + 8,192      (4,096 B)
-
-    uint64_t moe_out;           // extra + ...                    (73,728 B, strictly disjoint from x_v for M=1..8 conv!)
-
-    uint64_t q_out;             // extra + 0                      (98,304 B)
-    uint64_t qgate_compact;     // extra + 98,304                 (98,304 B)
-    uint64_t r_out;             // extra + 196,608                (24,576 B)
-    uint64_t qkv_in_1;          // extra + 221,184                (73,728 B)
-    uint64_t qkv_in_2;          // extra + 294,912                (73,728 B)
-    uint64_t k_dyn;             // extra + 368,640                (4,096 B)
-    uint64_t v_dyn;             // extra + 372,736                (4,096 B)
-    uint64_t fallback_qkv;      // extra + 376,832                (287,488 B)
-    uint64_t dspark_state;      // extra + ...                    (16,384 B)
-    uint64_t dspark_markov;     // extra + ...                    (16,384 B)
-    uint64_t dspark_prev;       // extra + ...                    (4,096 B)
-    uint64_t x_q_f16;           // Wave 10: FP16 mirror of x_q    (36,864 B, 18 KB @ M=4 < 32 KB L1!)
-    uint64_t x_k_f16;           // Wave 10: FP16 mirror of x_k    (36,864 B)
-    uint64_t x_v_f16;           // Wave 10: FP16 mirror of x_v    (36,864 B)
-    uint64_t sinks_compact;     // Wave 10: packed [M, 24] sinks  (1,024 B)
-
-    // 40-core Loop Controller & DSpark scratch inside `slc->sconv_state` (3,833,856 B, unused by MK!)
-    uint64_t ctrl_cat[3];       // 3 * (8 * 4608 * 4 = 147,456 B) = 442,368 B
-    uint64_t ctrl_gate[3];      // 3 * (8 *  256 * 4 =   8,192 B) =  24,576 B
-    uint64_t ctrl_gain[3];      // 3 * (8 * 2304 * 4 =  73,728 B) = 221,184 B
-    uint64_t ctrl_forget[3];    // 3 * (8 * 2304 * 4 =  73,728 B) = 221,184 B
-    uint64_t dspark_in;         // 4 * 6144 * 4                   =  98,304 B
-    uint64_t dspark_joint_out;  // 4 * 1536 * 4                   =  24,576 B
-    uint64_t dspark_cand_val;   // 4 * 160 * 64 * 4               = 163,840 B
-    uint64_t dspark_cand_idx;   // 4 * 160 * 64 * 4               = 163,840 B
-    uint64_t kq_mask_f16;       // remainder of sconv_state       (~2.47 MiB!)
-    size_t   kq_mask_f16_bytes;
-};
-
-static agx_w4_slc_layout agx_w4_partition_slc(const agx_slc_arena * slc) {
-    agx_w4_slc_layout L{};
-    constexpr uint64_t kEmbdB = AGX_SLC_ARENA_H_CUR_BYTES; // 73,728 B
-    L.x_q           = slc->ctrl_scratch;
-    L.x_k           = slc->ctrl_scratch + kEmbdB;
-    L.x_v           = slc->ctrl_scratch + 2u * kEmbdB;
-    L.qkv_in_0      = slc->ctrl_scratch + 3u * kEmbdB;
-    L.router_logits = slc->router_topk + 8192u;
-
-    uint64_t cur = slc->extra_scratch;
-    auto take_extra = [&](size_t sz) -> uint64_t {
-        uint64_t va = cur;
-        cur += agx_align_up(sz, AGX_CACHE_LINE_BYTES);
-        return va;
-    };
-    L.q_out           = take_extra(98304u);
-    L.qgate_compact   = take_extra(98304u);
-    L.r_out           = take_extra(24576u);
-    L.qkv_in_1        = take_extra(kEmbdB);
-    L.qkv_in_2        = take_extra(kEmbdB);
-    L.moe_out         = take_extra(kEmbdB);
-    L.k_dyn           = take_extra(4096u);
-    L.v_dyn           = take_extra(4096u);
-    L.fallback_qkv    = take_extra(AGX_SLC_ARENA_QKV_BUF_BYTES);
-    L.dspark_state    = take_extra(16384u);
-    L.dspark_markov   = take_extra(16384u);
-    L.dspark_prev     = take_extra(4096u);
-    L.x_q_f16         = take_extra(kEmbdB / 2u);
-    L.x_k_f16         = take_extra(kEmbdB / 2u);
-    L.x_v_f16         = take_extra(kEmbdB / 2u);
-    L.sinks_compact   = take_extra(1024u);
-
-    uint64_t scur = slc->sconv_state;
-    auto take_sc = [&](size_t sz) -> uint64_t {
-        uint64_t va = scur;
-        scur += agx_align_up(sz, AGX_CACHE_LINE_BYTES);
-        return va;
-    };
-    for (int j = 0; j < 3; ++j) L.ctrl_cat[j]    = take_sc(2u * kEmbdB);
-    for (int j = 0; j < 3; ++j) L.ctrl_gate[j]   = take_sc(8192u);
-    for (int j = 0; j < 3; ++j) L.ctrl_gain[j]   = take_sc(kEmbdB);
-    for (int j = 0; j < 3; ++j) L.ctrl_forget[j] = take_sc(kEmbdB);
-    L.dspark_in        = take_sc(98304u);
-    L.dspark_joint_out = take_sc(24576u);
-    L.dspark_cand_val  = take_sc(163840u);
-    L.dspark_cand_idx  = take_sc(163840u);
-    L.kq_mask_f16      = scur;
-    const uint64_t sc_end = slc->sconv_state + AGX_SLC_ARENA_SCONV_STATE_BYTES;
-    L.kq_mask_f16_bytes   = (sc_end > scur) ? (size_t) (sc_end - scur) : 0u;
-    return L;
-}
-
-// Wave 5 Theorem W5.1 & AgxPersistentW5.tla C++ static_assert mirror:
-// Proves every sub-slice inside agx_w4_slc_layout is 128B-aligned, pairwise disjoint,
-// fits strictly inside its parent arena region, and keeps `moe_out` disjoint from `x_v` (#132).
-static constexpr bool agx_w5_verify_w4_sublayout() {
-    constexpr uint64_t kEmbdB = AGX_SLC_ARENA_H_CUR_BYTES; // 73,728 B
-    constexpr auto a128 = [](uint64_t x) constexpr -> uint64_t {
-        return ((x + AGX_CACHE_LINE_BYTES - 1ULL) / AGX_CACHE_LINE_BYTES) * AGX_CACHE_LINE_BYTES;
-    };
-    // 1. ctrl_scratch sub-slices (x_q, x_k, x_v, qkv_in_0)
-    constexpr uint64_t c_base = AGX_SLC_ARENA_OFF_CTRL_SCRATCH;
-    constexpr uint64_t x_q = c_base + 0ULL * kEmbdB;
-    constexpr uint64_t x_k = c_base + 1ULL * kEmbdB;
-    constexpr uint64_t x_v = c_base + 2ULL * kEmbdB;
-    constexpr uint64_t q0  = c_base + 3ULL * kEmbdB;
-    if ((x_q % 128u) || (x_k % 128u) || (x_v % 128u) || (q0 % 128u)) return false;
-    if (q0 + kEmbdB > c_base + AGX_SLC_ARENA_CTRL_BYTES) return false;
-
-    // 2. router_topk sub-slices (ids +0, w +4096, logits +8192)
-    if ((8192u % 128u) != 0u) return false;
-    if (8192u + 4096u > AGX_SLC_ARENA_ROUTER_TOPK_BYTES) return false;
-
-    // 3. extra_scratch sub-slices (including dedicated moe_out strictly disjoint from x_v!)
-    constexpr uint64_t ex_sizes[] = {
-        98304u, 98304u, 24576u, kEmbdB, kEmbdB, kEmbdB /* moe_out */,
-        4096u, 4096u, AGX_SLC_ARENA_QKV_BUF_BYTES, 16384u, 16384u, 4096u,
-        kEmbdB / 2u, kEmbdB / 2u, kEmbdB / 2u, 1024u
-    };
-    uint64_t cur = AGX_SLC_ARENA_OFF_EXTRA_SCRATCH;
-    uint64_t moe_out_off = 0;
-    for (size_t i = 0; i < sizeof(ex_sizes) / sizeof(ex_sizes[0]); ++i) {
-        if ((cur % 128u) != 0u) return false;
-        if (i == 5u) moe_out_off = cur;
-        cur += a128(ex_sizes[i]);
-    }
-    if (cur > AGX_SLC_ARENA_TOTAL_BYTES) return false;
-    // Explicit #132 proof: moe_out [moe_out_off, +kEmbdB) is strictly disjoint from x_v [x_v, +kEmbdB)
-    if (!(moe_out_off >= x_v + kEmbdB || x_v >= moe_out_off + kEmbdB)) return false;
-
-    // 4. sconv_state sub-slices (ctrl_cat/gate/gain/forget + dspark + kq_mask_f16 >= 2 MiB)
-    constexpr uint64_t sc_sizes[] = {
-        2u * kEmbdB, 2u * kEmbdB, 2u * kEmbdB,
-        8192u, 8192u, 8192u,
-        kEmbdB, kEmbdB, kEmbdB,
-        kEmbdB, kEmbdB, kEmbdB,
-        98304u, 24576u, 163840u, 163840u
-    };
-    uint64_t scur = AGX_SLC_ARENA_OFF_SCONV_STATE;
-    for (uint64_t sz : sc_sizes) {
-        if ((scur % 128u) != 0u) return false;
-        scur += a128(sz);
-    }
-    if ((scur % 128u) != 0u) return false;
-    constexpr uint64_t sc_end = AGX_SLC_ARENA_OFF_SCONV_STATE + AGX_SLC_ARENA_SCONV_STATE_BYTES;
-    if (scur >= sc_end) return false;
-    if ((sc_end - scur) < 2ULL * 1024ULL * 1024ULL) return false; // >= 2 MiB for kq_mask_f16
-    return true;
-}
-static_assert(agx_w5_verify_w4_sublayout(),
-              "Wave 5 Theorem W5.1: agx_w4_slc_layout sub-slices must be 128B-aligned, disjoint, and moe_out != x_v");
+// Wave 60: agx_w4_slc_layout / AgxSlcScratchLayout + formal pairwise-disjointness
+// static_assert proofs now live in agx-inkling2-scratch.h.
 
 struct agx_dspark_mk_prof_ns {
     uint64_t inp_ns         = 0;
@@ -8161,14 +8014,14 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
 
     // Static zero-copy slot mapping inside slc->res_blocks[0..7]:
     //   [0]=h_0, [1]=prelude, [2]=h_12_p0/p2, [3]=h_12_p1, [4]=bank_out, [5]=cur_p2, [6]=h_alt, [7]=ffn_inp
-    const uint64_t va_h_0      = slc->res_blocks[0];
-    const uint64_t va_prelude  = slc->res_blocks[1];
-    const uint64_t va_h12_even = slc->res_blocks[2];
-    const uint64_t va_h12_odd  = slc->res_blocks[3];
-    const uint64_t va_bank_out = slc->res_blocks[4];
-    const uint64_t va_cur_p2   = slc->res_blocks[5];
-    const uint64_t va_h_alt    = slc->res_blocks[6];
-    const uint64_t va_ffn_inp  = slc->res_blocks[7];
+    const uint64_t va_h_0      = L.res_h_0;
+    const uint64_t va_prelude  = L.res_prelude;
+    const uint64_t va_h12_even = L.res_h12_even;
+    const uint64_t va_h12_odd  = L.res_h12_odd;
+    const uint64_t va_bank_out = L.res_bank_out;
+    const uint64_t va_cur_p2   = L.res_cur_p2;
+    const uint64_t va_h_alt    = L.res_h_alt;
+    const uint64_t va_ffn_inp  = L.res_ffn_inp;
 
     // Wave 49: Opt-in per-stage GPU profiler (GGML_AGX_MK_PROFILE=1). Zero overhead when unset/0!
     static const bool mk_profile = agx_env_nonzero("GGML_AGX_MK_PROFILE");

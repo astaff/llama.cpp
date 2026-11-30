@@ -2,6 +2,7 @@
 
 #include "agx-cdm.h"
 #include "agx-compiler.h"
+#include "agx-inkling2-scratch.h"
 #include "agx-m48-shaders.h"
 #include "kernels/agx_inkling2_w4.h"
 
@@ -219,12 +220,12 @@ void main() {
     barrier();
 
     if (tid == 0u) {
-        const uint prev = atomicAdd(CohBufU32(pc.barrier_va + 256ul).v[0], 1u,
+        const uint prev = atomicAdd(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_RTR_CNT_OFF)).v[0], 1u,
                                     gl_ScopeDevice, gl_StorageSemanticsBuffer,
                                     gl_SemanticsAcquireRelease);
         const uint is_last = (prev + 1u == 64u) ? 1u : 0u;
         if (is_last != 0u) {
-            atomicStore(CohBufU32(pc.barrier_va + 256ul).v[0], 0u,
+            atomicStore(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_RTR_CNT_OFF)).v[0], 0u,
                         gl_ScopeDevice, gl_StorageSemanticsBuffer,
                         gl_SemanticsRelease | gl_SemanticsMakeAvailable);
         }
@@ -496,6 +497,7 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
         agx_compile_opts opts;
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
+        agx_hmsync_add_defines(opts);
         opts.defines.emplace_back("HM3_STAGE=" + std::to_string(stage));
         opts.defines.emplace_back("HAS_LOOP="  + std::to_string(has_loop));
         if (batch_m > 0) {
@@ -514,11 +516,13 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
         agx_compile_opts o0;
         o0.is_hot_kernel     = true;
         o0.strict_zero_spill = true;
+        agx_hmsync_add_defines(o0);
         o0.defines.emplace_back("HAS_LOOP=0");
         k->k_stage0_m28_w52[0] = agx_compiler_compile_glsl(comp, "agx_w52_hm3_s0_m28_nl", k_agx_w52_hm3_s0_m28_glsl, o0);
         agx_compile_opts o1;
         o1.is_hot_kernel     = true;
         o1.strict_zero_spill = true;
+        agx_hmsync_add_defines(o1);
         o1.defines.emplace_back("HAS_LOOP=1");
         k->k_stage0_m28_w52[1] = agx_compiler_compile_glsl(comp, "agx_w52_hm3_s0_m28_lp", k_agx_w52_hm3_s0_m28_glsl, o1);
     }
@@ -560,12 +564,14 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
         agx_compile_opts o4;
         o4.is_hot_kernel     = true;
         o4.strict_zero_spill = true;
+        agx_hmsync_add_defines(o4);
         o4.defines.emplace_back("BATCH_M=4");
         k->k_w56_s3_rtr_top8_m4 = agx_compiler_compile_glsl(comp, "agx_w56_hm3_s3_rtr_top8_m4", k_agx_w56_hm3_s3_rtr_top8_m28_glsl, o4);
 
         agx_compile_opts o8;
         o8.is_hot_kernel     = true;
         o8.strict_zero_spill = true;
+        agx_hmsync_add_defines(o8);
         o8.defines.emplace_back("BATCH_M=8");
         k->k_w56_s3_rtr_top8_m8 = agx_compiler_compile_glsl(comp, "agx_w56_hm3_s3_rtr_top8_m8", k_agx_w56_hm3_s3_rtr_top8_m28_glsl, o8);
 
