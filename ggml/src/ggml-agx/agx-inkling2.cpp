@@ -41,6 +41,14 @@ static uint32_t agx_w51_dspark_mask() {
     }();
     return v;
 }
+static uint32_t agx_w58_q8_mask() {
+    static const uint32_t v = []() -> uint32_t {
+        const char * s = std::getenv("GGML_AGX_W58_Q8");
+        if (!s || !s[0]) return 0x07u;
+        return static_cast<uint32_t>(std::strtoul(s, nullptr, 0));
+    }();
+    return v;
+}
 
 // ============================================================================
 // Inline Utility Shaders (Embedding + RMSNorm, Standalone RMSNorm, Copy)
@@ -3276,6 +3284,10 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w55_nvfp4_wo_m28_mma_f16    = nullptr;
     const agx_kernel * k_w56_nvfp4_lm_softcap_m28_mma_f16 = nullptr;
     const agx_kernel * k_w56_dspark_lm_nvfp4_m58_mma_f16  = nullptr;
+    const agx_kernel * k_w58_q8_wo_m1_f16                 = nullptr;
+    const agx_kernel * k_w58_q8_wo_m28_mma_f16            = nullptr;
+    const agx_kernel * k_w58_q8_lm_softcap_m28_mma_f16    = nullptr;
+    const agx_kernel * k_w58_dspark_lm_q8_m28_mma_f16     = nullptr;
     const agx_kernel * k_w50_nvfp4_lm_softcap_m28_mma_f16 = nullptr;
     const agx_kernel * k_w15_greedy_argmax           = nullptr;
     const agx_kernel * k_w39_nvfp4_wo_m1_f16         = nullptr;
@@ -3722,6 +3734,14 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
             comp, "agx_w56_nvfp4_lm_softcap_m28_mma_f16", k_glsl_w56_nvfp4_lm_softcap_m28_mma_f16, o_w55_mma);
         eng->k_w56_dspark_lm_nvfp4_m58_mma_f16 = agx_compiler_compile_glsl(
             comp, "agx_w56_dspark_lm_nvfp4_m58_mma_f16", k_glsl_w56_dspark_lm_nvfp4_m58_mma_f16, o_w55_mma);
+        eng->k_w58_q8_wo_m1_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w58_q8_wo_m1_f16", k_agx_w58_q8_wo_m1_f16_glsl, o_w55_mma);
+        eng->k_w58_q8_wo_m28_mma_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w58_q8_wo_m28_mma_f16", k_agx_w58_q8_wo_m28_mma_f16_glsl, o_w55_mma);
+        eng->k_w58_q8_lm_softcap_m28_mma_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w58_q8_lm_softcap_m28_mma_f16", k_agx_w58_q8_lm_softcap_m28_mma_f16_glsl, o_w55_mma);
+        eng->k_w58_dspark_lm_q8_m28_mma_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w58_dspark_lm_q8_m28_mma_f16", k_glsl_w58_dspark_lm_q8_m28_mma_f16, o_w55_mma);
 
         agx_compile_opts o_lm;
         o_lm.is_hot_kernel     = true;
@@ -7877,6 +7897,10 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
                 (D % 64u) == 0u && M >= 1u && M <= 4u)
                ? eng->k_w51_dspark_lm_nvfp4_m4
                : nullptr);
+        const bool use_w58_dspark_lm_q8 = ((agx_w58_q8_mask() & 0x04u) != 0u &&
+                                           lm_layout == AGX_WEIGHT_Q8_0_REPACKED &&
+                                           (D % 256u) == 0u && M >= 2u && M <= 8u &&
+                                           eng->k_w58_dspark_lm_q8_m28_mma_f16 != nullptr);
         if (k_lm_nvfp4 != nullptr) {
             agx_w9_q8_gemv_m_push pc{};
             pc.w_va             = agx_tensor_gpu_va(G.output);
@@ -7892,6 +7916,25 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             pc.slot0_blk_drafts = route_slot0 ? G.block_drafts : 0u;
             const uint32_t lm_gx = use_w56_dspark_lm ? ((G.n_vocab + 63u) / 64u) : ((G.n_vocab + 31u) / 32u);
             if (!agx_cdm_dispatch(stream, k_lm_nvfp4, lm_gx, 1u, 1u,
+                                  &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+                return false;
+            }
+            slot0_written = route_slot0;
+            dprof.lm_w9   = true;
+        } else if (use_w58_dspark_lm_q8) {
+            agx_w9_q8_gemv_m_push pc{};
+            pc.w_va             = agx_tensor_gpu_va(G.output);
+            pc.x_va             = va_norm_f16;
+            pc.y_va             = va_lm_pad;
+            pc.M                = M;
+            pc.N                = G.n_vocab;
+            pc.K                = D;
+            pc.x_stride         = D;
+            pc.y_stride         = G.n_vocab_padded;
+            pc.slot0_y_va       = route_slot0 ? G.final_out_va : 0ull;
+            pc.slot0_y_stride   = route_slot0 ? (G.block_drafts * G.n_vocab) : 0u;
+            pc.slot0_blk_drafts = route_slot0 ? G.block_drafts : 0u;
+            if (!agx_cdm_dispatch(stream, eng->k_w58_dspark_lm_q8_m28_mma_f16, (G.n_vocab + 15u) / 16u, 1u, 1u,
                                   &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
@@ -9604,20 +9647,48 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 if (!prof_flush(P.is_swa ? prof_fa_swa_ns : prof_fa_full_ns)) return false;
             }
 
-            // Stage 1c: W_o GEMM (Wave 31 Q8_0 / Wave 39 NVFP4: direct-L1 FP16 high-occupancy GEMV!)
+            // Stage 1c: W_o GEMM (Wave 58 Q8_0 M=1 & Direct-Reg MMA M=2..8 / Wave 31 Q8_0 / Wave 55 NVFP4)
             if (use_w31_wo_f16) {
-                agx_w9_q8_gemv_m_push wpc{};
-                wpc.w_va     = agx_tensor_gpu_va(layer.wo);
-                wpc.x_va     = slc->attn_out;
-                wpc.y_va     = L.x_k;
-                wpc.M        = M;
-                wpc.N        = D;
-                wpc.K        = 3072u;
-                wpc.x_stride = 3072u;
-                wpc.y_stride = D;
-                if (!agx_cdm_dispatch(stream, k_w31_wo_f16, D / 8u, 1u, 1u,
-                                      &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
-                    return false;
+                const uint32_t w58_q8 = agx_w58_q8_mask();
+                if (M == 1u && ((w58_q8 & 0x01u) != 0u) && eng->k_w58_q8_wo_m1_f16 != nullptr) {
+                    agx_w39_nvfp4_gemv_push wpc{};
+                    wpc.w_va = agx_tensor_gpu_va(layer.wo);
+                    wpc.x_va = slc->attn_out;
+                    wpc.y_va = L.x_k;
+                    wpc.N    = D;
+                    wpc.K    = 3072u;
+                    if (!agx_cdm_dispatch(stream, eng->k_w58_q8_wo_m1_f16, (D + 15u) / 16u, 1u, 1u,
+                                          &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
+                } else if (M >= 2u && M <= 8u && ((w58_q8 & 0x02u) != 0u) && eng->k_w58_q8_wo_m28_mma_f16 != nullptr) {
+                    agx_w50_nvfp4_mma_push wpc{};
+                    wpc.w_va     = agx_tensor_gpu_va(layer.wo);
+                    wpc.x_va     = slc->attn_out;
+                    wpc.y_va     = L.x_k;
+                    wpc.M        = M;
+                    wpc.N        = D;
+                    wpc.K        = 3072u;
+                    wpc.x_stride = 3072u;
+                    wpc.y_stride = D;
+                    if (!agx_cdm_dispatch(stream, eng->k_w58_q8_wo_m28_mma_f16, (D + 15u) / 16u, 1u, 1u,
+                                          &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
+                } else {
+                    agx_w9_q8_gemv_m_push wpc{};
+                    wpc.w_va     = agx_tensor_gpu_va(layer.wo);
+                    wpc.x_va     = slc->attn_out;
+                    wpc.y_va     = L.x_k;
+                    wpc.M        = M;
+                    wpc.N        = D;
+                    wpc.K        = 3072u;
+                    wpc.x_stride = 3072u;
+                    wpc.y_stride = D;
+                    if (!agx_cdm_dispatch(stream, k_w31_wo_f16, D / 8u, 1u, 1u,
+                                          &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
                 }
             } else if (use_w39_wo_fp4) {
                 static const uint32_t w44_wo_mode = []() -> uint32_t {
@@ -9882,6 +9953,27 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             lpc.softcap     = hp.f_final_logit_softcapping;
             lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
             if (!agx_cdm_dispatch(stream, eng->k_w46_q8_lm_softcap_m1_f16, (hp.n_vocab_unpadded + 15u) / 16u, 1u, 1u,
+                                  &lpc, sizeof(lpc), lm_final_bar)) {
+                return false;
+            }
+            ran_fused_lm_softcap = true;
+        } else if (G.n_out >= 2u && G.n_out <= 8u &&
+            lm_layout == AGX_WEIGHT_Q8_0_REPACKED && lm_f16_ready &&
+            (D % 256u) == 0u && ((agx_w58_q8_mask() & 0x04u) != 0u) &&
+            eng->k_w58_q8_lm_softcap_m28_mma_f16 != nullptr && G.result_output_va != 0ull) {
+            // Wave 58 Bit 2: Direct-Reg ZERO-SRAM f32matmad8x8 Q8_0_8BLK LM Head + Softcap + Vocab Truncation
+            agx_w50_nvfp4_mma_push lpc{};
+            lpc.w_va        = agx_tensor_gpu_va(W.output);
+            lpc.x_va        = lm_in_f16_va;
+            lpc.y_va        = G.result_output_va;
+            lpc.M           = G.n_out;
+            lpc.N           = hp.n_vocab_unpadded;
+            lpc.K           = D;
+            lpc.x_stride    = D;
+            lpc.y_stride    = hp.n_vocab_unpadded;
+            lpc.softcap     = hp.f_final_logit_softcapping;
+            lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
+            if (!agx_cdm_dispatch(stream, eng->k_w58_q8_lm_softcap_m28_mma_f16, (hp.n_vocab_unpadded + 15u) / 16u, 1u, 1u,
                                   &lpc, sizeof(lpc), lm_final_bar)) {
                 return false;
             }
