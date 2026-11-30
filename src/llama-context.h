@@ -292,7 +292,14 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched_override = nullptr) const;
+
+    ggml_backend_sched_t get_active_sched() const {
+        return active_sched ? active_sched : sched.get();
+    }
+
+    void small_graph_cache_clear();
 
     llm_graph_cb graph_get_cb() const;
 
@@ -455,6 +462,17 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Wave 50 (GGML_AGX_W50_HOST bit 0): multi-slot (sched, llm_graph_result) cache for small decode/inject graphs (n_tokens <= 16)
+    struct small_graph_slot {
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+        uint64_t               last_used = 0;
+        bool                   allocated = false;
+    };
+    std::vector<small_graph_slot> small_graph_cache;
+    uint64_t                      small_graph_tick = 0;
+    ggml_backend_sched_t          active_sched     = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

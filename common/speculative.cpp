@@ -30,6 +30,19 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
+bool common_speculative_timer_enabled() {
+    static const bool enabled = []() {
+        const char * e = std::getenv("GGML_AGX_SPEC_TIMER");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return enabled;
+}
+
+common_speculative_round_timing & common_speculative_round_timing_state() {
+    static thread_local common_speculative_round_timing st;
+    return st;
+}
+
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
 static void spec_retune(
@@ -1213,6 +1226,15 @@ public:
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
+        const bool spec_timer = common_speculative_timer_enabled();
+        auto & st = common_speculative_round_timing_state();
+        if (spec_timer) {
+            st.inj_prep_us   = 0;
+            st.inj_decode_us = 0;
+            st.inj_store_us  = 0;
+            st.inj_dev_feat  = use_dev_features ? 1 : 0;
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
@@ -1230,6 +1252,7 @@ public:
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 if (use_dev_features) {
+                    const int64_t t0 = spec_timer ? ggml_time_us() : 0;
                     // the features are the target batch rows in the target's device buffer
                     batch_inject.clear();
                     for (int32_t i = 0; i < n_chunk; ++i) {
@@ -1238,6 +1261,7 @@ public:
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                     }
+                    const int64_t t1 = spec_timer ? ggml_time_us() : 0;
 
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                     if (rc != 0) {
@@ -1245,10 +1269,18 @@ public:
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
+                    const int64_t t2 = spec_timer ? ggml_time_us() : 0;
                     store_context_features(seq_id, n_chunk);
+                    if (spec_timer) {
+                        const int64_t t3 = ggml_time_us();
+                        st.inj_prep_us   += (t1 - t0);
+                        st.inj_decode_us += (t2 - t1);
+                        st.inj_store_us  += (t3 - t2);
+                    }
                     continue;
                 }
 
+                const int64_t t0 = spec_timer ? ggml_time_us() : 0;
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
@@ -1270,13 +1302,21 @@ public:
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
+                const int64_t t1 = spec_timer ? ggml_time_us() : 0;
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
                     return false;
                 }
+                const int64_t t2 = spec_timer ? ggml_time_us() : 0;
                 store_context_features(seq_id, n_chunk);
+                if (spec_timer) {
+                    const int64_t t3 = ggml_time_us();
+                    st.inj_prep_us   += (t1 - t0);
+                    st.inj_decode_us += (t2 - t1);
+                    st.inj_store_us  += (t3 - t2);
+                }
             }
         }
 
@@ -2120,6 +2160,14 @@ public:
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        const bool spec_timer = common_speculative_timer_enabled();
+        auto & st = common_speculative_round_timing_state();
+        const int64_t t_d0 = spec_timer ? ggml_time_us() : 0;
+        if (spec_timer) {
+            st.dft_prep_us   = 0;
+            st.dft_decode_us = 0;
+            st.dft_sample_us = 0;
+        }
         if (params.n_max <= 0) {
             return;
         }
@@ -2236,17 +2284,24 @@ public:
             agx_set_active_drafts(max_draft_end);
         }
 
-        const int64_t t_draft_start_us = use_planner ? ggml_time_us() : 0;
+        const int64_t t_draft_start_us = (use_planner || spec_timer) ? ggml_time_us() : 0;
+        if (spec_timer) {
+            st.dft_prep_us = t_draft_start_us - t_d0;
+        }
 
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int64_t t_draft_dec_end_us = (use_planner || spec_timer) ? ggml_time_us() : 0;
+        if (spec_timer) {
+            st.dft_decode_us = t_draft_dec_end_us - t_draft_start_us;
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
 
         if (use_planner && single_seq && t_draft_start_us > 0) {
-            const float d_ms = (float) (ggml_time_us() - t_draft_start_us) * 1e-3f;
+            const float d_ms = (float) (t_draft_dec_end_us - t_draft_start_us) * 1e-3f;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_block_beg[seq_id] >= 0) {
                     planners[seq_id].observe_draft_ms(d_ms);
@@ -2382,6 +2437,9 @@ public:
                     ? std::min<int32_t>((int32_t) result.size(), dp.n_max)
                     : (int32_t) result.size();
             }
+        }
+        if (spec_timer) {
+            st.dft_sample_us = ggml_time_us() - t_draft_dec_end_us;
         }
     }
 
@@ -4517,6 +4575,19 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
     }
+}
+
+bool common_speculative_needs_prompt(const common_speculative * spec) {
+    if (!spec || spec->impls.empty()) {
+        return true;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH &&
+            impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {

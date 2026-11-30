@@ -25,6 +25,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -1140,6 +1141,44 @@ private:
     int64_t  t_decode_start  = 0; // start of the last submitted decode
     int64_t  t_prompt_start  = 0; // start of the oldest queued prompt decode
     uint64_t n_prompt_queued = 0;
+
+    // Wave 50: opt-in per-round speculative phase timer (GGML_AGX_SPEC_TIMER=1)
+    struct spec_round_timer_t {
+        int64_t t_prev_end_us  = 0;
+        int64_t t_round_beg_us = 0;
+        int64_t inter_us       = 0;
+        int64_t draft_prep_us  = 0;
+        int64_t draft_us       = 0;
+        int64_t draft_post_us  = 0;
+        int64_t pre_decode_us  = 0;
+        int64_t tgt_prep_us    = 0;
+        int64_t tgt_proc_us    = 0;
+        int64_t tgt_sync_us    = 0;
+        int64_t spec_proc_us   = 0;
+        int64_t sample_us      = 0;
+        int64_t kv_rm_us       = 0;
+        int64_t tok_send_us    = 0;
+        int64_t post_decode_us = 0;
+        int32_t m_tokens       = 0;
+        int32_t n_dft          = 0;
+        int32_t n_acc          = 0;
+        bool    is_gen_round   = false;
+        uint32_t rnd_idx       = 0;
+        // cumulative sums
+        int64_t sum_tot_us = 0, sum_inter_us = 0;
+        int64_t sum_dprep_us = 0, sum_dft_us = 0, sum_dpost_us = 0;
+        int64_t sum_dft_prep_us = 0, sum_dft_dec_us = 0, sum_dft_smp_us = 0;
+        int64_t sum_tprep_us = 0, sum_tproc_us = 0, sum_tsync_us = 0;
+        int64_t sum_sproc_us = 0, sum_iprep_us = 0, sum_idec_us = 0, sum_istore_us = 0;
+        int64_t sum_smp_us = 0, sum_kvrm_us = 0, sum_send_us = 0, sum_other_us = 0;
+        void reset_round() {
+            inter_us = draft_prep_us = draft_us = draft_post_us = pre_decode_us = 0;
+            tgt_prep_us = tgt_proc_us = tgt_sync_us = spec_proc_us = 0;
+            sample_us = kv_rm_us = tok_send_us = post_decode_us = 0;
+            m_tokens = n_dft = n_acc = 0;
+            is_gen_round = false;
+        }
+    } spec_tmr;
 
     json json_ui_settings = json::object();
 
@@ -3599,6 +3638,15 @@ private:
     }
 
     void update_slots() {
+        const bool spec_timer = common_speculative_timer_enabled();
+        if (spec_timer) {
+            const int64_t t_now = ggml_time_us();
+            spec_tmr.reset_round();
+            spec_tmr.t_round_beg_us = t_now;
+            spec_tmr.inter_us = (spec_tmr.t_prev_end_us > 0) ? (t_now - spec_tmr.t_prev_end_us) : 0;
+            auto & st = common_speculative_round_timing_state();
+            st = {};
+        }
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -3642,7 +3690,11 @@ private:
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
+            const int64_t t_pd0 = spec_timer ? ggml_time_us() : 0;
             pre_decode();
+            if (spec_timer) {
+                spec_tmr.pre_decode_us = ggml_time_us() - t_pd0;
+            }
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -3720,12 +3772,65 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                const int64_t t_po0 = spec_timer ? ggml_time_us() : 0;
                 post_decode(n_tokens, off);
+                if (spec_timer) {
+                    spec_tmr.post_decode_us += ggml_time_us() - t_po0;
+                }
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
+        }
+
+        if (spec_timer) {
+            const int64_t t_end = ggml_time_us();
+            if (spec_tmr.is_gen_round) {
+                const int64_t tot_us = t_end - spec_tmr.t_round_beg_us;
+                const auto & st = common_speculative_round_timing_state();
+                const int64_t accounted =
+                    spec_tmr.draft_prep_us + spec_tmr.draft_us + spec_tmr.draft_post_us +
+                    spec_tmr.tgt_prep_us + spec_tmr.tgt_proc_us + spec_tmr.tgt_sync_us +
+                    spec_tmr.spec_proc_us + spec_tmr.sample_us + spec_tmr.kv_rm_us + spec_tmr.tok_send_us;
+                const int64_t other_us = tot_us - accounted;
+                spec_tmr.rnd_idx++;
+                spec_tmr.sum_tot_us      += tot_us;
+                spec_tmr.sum_inter_us    += spec_tmr.inter_us;
+                spec_tmr.sum_dprep_us    += spec_tmr.draft_prep_us;
+                spec_tmr.sum_dft_us      += spec_tmr.draft_us;
+                spec_tmr.sum_dpost_us    += spec_tmr.draft_post_us;
+                spec_tmr.sum_dft_prep_us += st.dft_prep_us;
+                spec_tmr.sum_dft_dec_us  += st.dft_decode_us;
+                spec_tmr.sum_dft_smp_us  += st.dft_sample_us;
+                spec_tmr.sum_tprep_us    += spec_tmr.tgt_prep_us;
+                spec_tmr.sum_tproc_us    += spec_tmr.tgt_proc_us;
+                spec_tmr.sum_tsync_us    += spec_tmr.tgt_sync_us;
+                spec_tmr.sum_sproc_us    += spec_tmr.spec_proc_us;
+                spec_tmr.sum_iprep_us    += st.inj_prep_us;
+                spec_tmr.sum_idec_us     += st.inj_decode_us;
+                spec_tmr.sum_istore_us   += st.inj_store_us;
+                spec_tmr.sum_smp_us      += spec_tmr.sample_us;
+                spec_tmr.sum_kvrm_us     += spec_tmr.kv_rm_us;
+                spec_tmr.sum_send_us     += spec_tmr.tok_send_us;
+                spec_tmr.sum_other_us    += other_us;
+                std::fprintf(stderr,
+                    "[SPEC_TIMER] rnd=%3u M=%d acc=%d/%d | tot=%5.2f inter=%4.2f | "
+                    "dprep=%4.2f dft=%5.2f(p=%.2f d=%.2f s=%.2f) dpost=%4.2f | "
+                    "tprep=%4.2f tproc=%5.2f tsync=%5.2f | "
+                    "sproc=%5.2f(ip=%.2f id=%.2f is=%.2f dev=%d) | "
+                    "smp=%4.2f kvrm=%4.2f send=%4.2f | oth=%4.2f\n",
+                    spec_tmr.rnd_idx, spec_tmr.m_tokens, spec_tmr.n_acc, spec_tmr.n_dft,
+                    tot_us * 1e-3, spec_tmr.inter_us * 1e-3,
+                    spec_tmr.draft_prep_us * 1e-3, spec_tmr.draft_us * 1e-3,
+                    st.dft_prep_us * 1e-3, st.dft_decode_us * 1e-3, st.dft_sample_us * 1e-3,
+                    spec_tmr.draft_post_us * 1e-3,
+                    spec_tmr.tgt_prep_us * 1e-3, spec_tmr.tgt_proc_us * 1e-3, spec_tmr.tgt_sync_us * 1e-3,
+                    spec_tmr.spec_proc_us * 1e-3, st.inj_prep_us * 1e-3, st.inj_decode_us * 1e-3, st.inj_store_us * 1e-3, st.inj_dev_feat,
+                    spec_tmr.sample_us * 1e-3, spec_tmr.kv_rm_us * 1e-3, spec_tmr.tok_send_us * 1e-3,
+                    other_us * 1e-3);
+            }
+            spec_tmr.t_prev_end_us = t_end;
         }
     }
 
@@ -3897,6 +4002,9 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        const bool spec_timer = common_speculative_timer_enabled();
+        const int64_t t_dp0 = spec_timer ? ggml_time_us() : 0;
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -3947,7 +4055,14 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        static const uint32_t w50_host_mask = []() -> uint32_t {
+                            const char * e = std::getenv("GGML_AGX_W50_HOST");
+                            if (!e || !*e) return 0x07u;
+                            return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+                        }();
+                        if (((w50_host_mask & 0x02u) == 0u) || common_speculative_needs_prompt(spec.get())) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3969,13 +4084,23 @@ private:
             }
         });
 
+        if (spec_timer) {
+            spec_tmr.draft_prep_us = ggml_time_us() - t_dp0;
+            spec_tmr.is_gen_round = !generating.empty();
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t t_dr0 = spec_timer ? ggml_time_us() : 0;
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            if (spec_timer) {
+                spec_tmr.draft_us = ggml_time_us() - t_dr0;
+            }
         }
 
+        const int64_t t_dpost0 = spec_timer ? ggml_time_us() : 0;
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
@@ -4028,6 +4153,9 @@ private:
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
+        if (spec_timer) {
+            spec_tmr.draft_post_us = ggml_time_us() - t_dpost0;
+        }
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -4706,6 +4834,8 @@ private:
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
+        const bool spec_timer = common_speculative_timer_enabled();
+        const int64_t t_dec0 = spec_timer ? ggml_time_us() : 0;
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -4739,10 +4869,21 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        if (spec_timer) {
+            spec_tmr.m_tokens = batch.view.size();
+            spec_tmr.tgt_prep_us += ggml_time_us() - t_dec0;
+        }
         queue_tasks.yield_to_queue([&]() {
+            const int64_t t_tp0 = spec_timer ? ggml_time_us() : 0;
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            const int64_t t_tp1 = spec_timer ? ggml_time_us() : 0;
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+            }
+            if (spec_timer) {
+                const int64_t t_tp2 = ggml_time_us();
+                spec_tmr.tgt_proc_us += (t_tp1 - t_tp0);
+                spec_tmr.tgt_sync_us += (t_tp2 - t_tp1);
             }
         });
 
@@ -4804,9 +4945,22 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
+            static const uint32_t w50_host_mask_sproc = []() -> uint32_t {
+                const char * e = std::getenv("GGML_AGX_W50_HOST");
+                if (!e || !*e) return 0x07u;
+                return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+            }();
+            const int64_t t_sp0 = spec_timer ? ggml_time_us() : 0;
+            if (((w50_host_mask_sproc & 0x04u) != 0u) && batch.view.size() <= 16) {
                 ok = common_speculative_process(spec.get(), batch.view);
-            });
+            } else {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
+            if (spec_timer) {
+                spec_tmr.spec_proc_us += ggml_time_us() - t_sp0;
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -4965,6 +5119,7 @@ private:
         });
 
         // speculative decoding - main model sample and accept
+        const bool spec_timer = common_speculative_timer_enabled();
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
                     slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
@@ -4981,6 +5136,7 @@ private:
 
             // verify and try to accept the draft
             {
+                const int64_t t_sm0 = spec_timer ? ggml_time_us() : 0;
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
@@ -5050,6 +5206,11 @@ private:
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
                 slot.spec_draft = std::move(accepted);
+                if (spec_timer) {
+                    spec_tmr.sample_us += ggml_time_us() - t_sm0;
+                    spec_tmr.n_dft = (int32_t) n_draft;
+                    spec_tmr.n_acc = (int32_t) (slot.spec_draft.size() - 1);
+                }
             }
 
             const auto ids = std::move(slot.spec_draft);
@@ -5081,7 +5242,12 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
+            const int64_t t_kv0 = spec_timer ? ggml_time_us() : 0;
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            const int64_t t_kv1 = spec_timer ? ggml_time_us() : 0;
+            if (spec_timer) {
+                spec_tmr.kv_rm_us += (t_kv1 - t_kv0);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -5098,12 +5264,38 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    if (spec_timer) {
+                        spec_tmr.tok_send_us += ggml_time_us() - t_kv1;
+                        if (spec_tmr.rnd_idx > 0) {
+                            const double n = (double) spec_tmr.rnd_idx;
+                            std::fprintf(stderr,
+                                "[SPEC_TIMER SUM] rnds=%u | tot=%.1f(%.2f) inter=%.1f(%.2f) | "
+                                "dprep=%.1f dft=%.1f(p=%.1f d=%.1f s=%.1f) dpost=%.1f | "
+                                "tprep=%.1f tproc=%.1f tsync=%.1f | "
+                                "sproc=%.1f(ip=%.1f id=%.1f is=%.1f) | "
+                                "smp=%.1f kvrm=%.1f send=%.1f oth=%.1fms (per-rnd in parens)\n",
+                                spec_tmr.rnd_idx,
+                                spec_tmr.sum_tot_us * 1e-3, spec_tmr.sum_tot_us * 1e-3 / n,
+                                spec_tmr.sum_inter_us * 1e-3, spec_tmr.sum_inter_us * 1e-3 / n,
+                                spec_tmr.sum_dprep_us * 1e-3, spec_tmr.sum_dft_us * 1e-3,
+                                spec_tmr.sum_dft_prep_us * 1e-3, spec_tmr.sum_dft_dec_us * 1e-3, spec_tmr.sum_dft_smp_us * 1e-3,
+                                spec_tmr.sum_dpost_us * 1e-3,
+                                spec_tmr.sum_tprep_us * 1e-3, spec_tmr.sum_tproc_us * 1e-3, spec_tmr.sum_tsync_us * 1e-3,
+                                spec_tmr.sum_sproc_us * 1e-3, spec_tmr.sum_iprep_us * 1e-3, spec_tmr.sum_idec_us * 1e-3, spec_tmr.sum_istore_us * 1e-3,
+                                spec_tmr.sum_smp_us * 1e-3, spec_tmr.sum_kvrm_us * 1e-3, spec_tmr.sum_send_us * 1e-3,
+                                spec_tmr.sum_other_us * 1e-3);
+                            spec_tmr = {};
+                        }
+                    }
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
 
                     return;
                 }
+            }
+            if (spec_timer) {
+                spec_tmr.tok_send_us += ggml_time_us() - t_kv1;
             }
 
             slot.print_timings_tg();

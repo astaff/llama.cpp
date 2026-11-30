@@ -102,6 +102,21 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
+// Wave 50: opt-in per-round speculative phase timer (GGML_AGX_SPEC_TIMER=1)
+struct common_speculative_round_timing {
+    int64_t dft_prep_us   = 0;
+    int64_t dft_decode_us = 0;
+    int64_t dft_sample_us = 0;
+    int64_t inj_prep_us   = 0;
+    int64_t inj_decode_us = 0;
+    int64_t inj_store_us  = 0;
+    int32_t inj_dev_feat  = 0;
+};
+
+bool common_speculative_timer_enabled();
+common_speculative_round_timing & common_speculative_round_timing_state();
+bool common_speculative_needs_prompt(const common_speculative * spec);
+
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }
 };
