@@ -21,6 +21,7 @@
 struct agx_w17_hm3_kernels {
     const agx_kernel * k_stage0[2]     = {};      // [has_loop]: stage_post_attn + res + depth_mix + (ffn_norm | norm_cat)
     const agx_kernel * k_stage0_m1[2]  = {};      // Wave 41 v2: M=1 single-dispatch 9-WG (+1) x 256T parallel s0
+    const agx_kernel * k_stage0_m1_w45[2] = {};   // Wave 45:    M=1 4-SG-pair parallel Phase 1 + in-reg Phase 2 s0
     const agx_kernel * k_stage1[6]     = {};      // [m_bkt]:    FFN ctrl_down[3] (64 WGs x 256T, 1-pass M<=8)
     const agx_kernel * k_stage1_m1_w43 = nullptr; // Wave 43:    M=1 64-WG x 512T uvec4 FFN ctrl_down[3]
     const agx_kernel * k_stage2        = nullptr; // Wave 30:    40-core 72-WG x 256T FFN ctrl_up_mix (M=2..8)
@@ -64,6 +65,8 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     k->k_stage0[1]     = compile_hm3("agx_w17_hm3_s0_lp",      0, 1, 0);
     k->k_stage0_m1[0]  = compile_hm3("agx_w41_hm3_s0_m1_nl",   6, 0, 1);
     k->k_stage0_m1[1]  = compile_hm3("agx_w41_hm3_s0_m1_lp",   6, 1, 1);
+    k->k_stage0_m1_w45[0] = compile_hm3("agx_w45_hm3_s0_m1_nl", 10, 0, 1);
+    k->k_stage0_m1_w45[1] = compile_hm3("agx_w45_hm3_s0_m1_lp", 10, 1, 1);
     k->k_stage1[0]     = compile_hm3("agx_w35_hm3_s1_m1",      1, 1, 1);
     k->k_stage1[1]     = compile_hm3("agx_w17_hm3_s1_m2",      1, 1, 2);
     k->k_stage1[2]     = compile_hm3("agx_w37_hm3_s1_m3",      1, 1, 3);
@@ -86,6 +89,7 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
 
     k->ok = k->k_stage0[0] && k->k_stage0[1] &&
             k->k_stage0_m1[0] && k->k_stage0_m1[1] &&
+            k->k_stage0_m1_w45[0] && k->k_stage0_m1_w45[1] &&
             k->k_stage1[0] && k->k_stage1[1] && k->k_stage1[2] && k->k_stage1[3] && k->k_stage1[4] && k->k_stage1[5] &&
             k->k_stage1_m1_w43 &&
             k->k_stage2 && k->k_stage2_m1 && k->k_stage2_m1_w43 && k->k_stage2_norm &&
@@ -116,15 +120,24 @@ static inline bool agx_w17_hm3_dispatch(
     ppc.barrier_va = fuse_m1 ? sync_va : 0ull;
     ppc.n_passes   = 1u;
 
-    // Stage 0: Wave 41 v2 M=1 single-dispatch 9-WG (+1) x 256T parallel s0 (0 extra STRONG_USC!)
+    static const uint32_t w45_m1_mask = []() -> uint32_t {
+        const char * e = std::getenv("GGML_AGX_W45_M1");
+        if (!e || !*e) return 0x12u;
+        return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+    }();
+
+    // Stage 0: Wave 41 v2 / Wave 45 M=1 single-dispatch 9-WG (+1) x 256T parallel s0 (0 extra STRONG_USC!)
     static const bool hm_par_en = []() {
         const char * e = std::getenv("GGML_AGX_W41_HM_PAR");
         return !(e && e[0] == '0' && e[1] == '\0');
     }();
     if (fuse_m1 && hm_par_en) {
         const uint32_t s0_wg = has_loop ? 10u : 9u;
+        const agx_kernel * k_s0 = ((w45_m1_mask & 2u) != 0u && kernels->k_stage0_m1_w45[has_loop ? 1u : 0u])
+                                ? kernels->k_stage0_m1_w45[has_loop ? 1u : 0u]
+                                : kernels->k_stage0_m1[has_loop ? 1u : 0u];
         ppc.n_wg = s0_wg;
-        if (!agx_cdm_dispatch(stream, kernels->k_stage0_m1[has_loop ? 1u : 0u],
+        if (!agx_cdm_dispatch(stream, k_s0,
                               s0_wg, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
