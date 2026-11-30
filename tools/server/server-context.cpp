@@ -452,6 +452,7 @@ struct server_slot {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
+            common_speculative_reset(spec, id);
         }
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -2185,6 +2186,12 @@ private:
             }
         } else {
             slot.smpl.reset();
+        }
+
+        // reset per-slot speculative state (planner EMA/survival, cached Markov features, impl_last)
+        // at the start of every new task so request N can never poison request N+1
+        if (slot.can_speculate()) {
+            common_speculative_reset(spec.get(), slot.id);
         }
 
         // the per-request limit takes priority over the global one
