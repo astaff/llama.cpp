@@ -1730,3 +1730,13 @@ bool agx_i2_execute_dspark_draft_cgraph(agx_backend_context *         ctx,
     return true;
 }
 
+
+static std::atomic<uint32_t> g_dspark_active_drafts{0u};
+
+extern "C" void agx_inkling2_set_dspark_active_drafts(uint32_t n) {
+    g_dspark_active_drafts.store(n, std::memory_order_relaxed);
+}
+
+extern "C" uint32_t agx_inkling2_consume_dspark_active_drafts(void) {
+    return g_dspark_active_drafts.exchange(0u, std::memory_order_relaxed);
+}
