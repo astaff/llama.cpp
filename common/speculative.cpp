@@ -1370,6 +1370,291 @@ public:
     }
 };
 
+// Cost-calibrated dynamic draft-width planner for DSpark (Wave 40).
+// Maintains per-sequence:
+//   1. Online confidence calibration p(slot, conf) via hierarchical binned EMA
+//      updated from observed (slot, conf, accepted) outcomes on each verified round.
+//   2. Online round wall-time table round_ms[0..K_MAX] updated via EMA from actual
+//      measured [draft -> accept] wall-clock duration, with coupled shift for unvisited
+//      widths and isotonic monotonicity enforcement.
+//   3. Exact throughput-maximizing width selection:
+//        k* = argmax_{k in 0..n_avail} (expected_tokens(k) / round_ms[k])
+//      where expected_tokens(0) = 1.0,
+//            expected_tokens(k) = 1.0 + sum_{j=0}^{k-1} prod_{i=0}^{j} p(i, c[i]).
+//   4. Smooth adaptive drafter cap (for agx_set_dspark_active_drafts) so low-acceptance
+//      regimes (e.g. Novel) don't pay wasted Markov steps beyond k*.
+struct dspark_width_planner {
+    static constexpr int32_t K_MAX          = 16;
+    static constexpr int32_t N_BINS         = 8;
+    static constexpr float   k_cal_decay    = 0.96f;
+    static constexpr float   k_bin_decay    = 0.95f;
+    static constexpr float   k_slot_decay   = 0.96f;
+    static constexpr float   k_bin_prior_w  = 2.0f;
+    static constexpr float   k_slot_prior_w = 6.0f;
+
+    // Non-uniform confidence bin upper edges (finer resolution in [0.60, 1.0])
+    static constexpr float k_bin_edges[N_BINS] = {
+        0.25f, 0.45f, 0.60f, 0.72f, 0.82f, 0.90f, 0.96f, 1.01f
+    };
+
+    // Initial round latency prior (ms) for k = 0..7 (trunk verify M = 1..8),
+    // seeded from Wave 40 Phase 0 wall-clock measurements (d1k, oQ4e-match, F16 KV).
+    // Online EMA adapts this automatically to context length (1k..32k) and hardware.
+    static constexpr float k_default_round_ms[8] = {
+        15.50f, 19.67f, 23.34f, 25.76f, 32.83f, 36.59f, 37.25f, 39.55f
+    };
+
+    // Calibration state
+    float cal_acc          = 0.0f;
+    float cal_pred         = 0.0f;
+    float bin_acc[N_BINS]  = {};
+    float bin_tot[N_BINS]  = {};
+    float slot_acc[K_MAX]  = {};
+    float slot_pred[K_MAX] = {};
+
+    // Latency model state: round_ms[k] = estimated ms for drafting k tokens & verifying M = k + 1
+    float    round_ms[K_MAX + 1]  = {};
+    uint32_t obs_count[K_MAX + 1] = {};
+
+    // Last drafted round state (for calibration + latency update in accept())
+    int64_t  last_draft_start_us = 0;
+    int32_t  last_k              = 0;
+    bool     last_single_seq     = false;
+    float    last_conf[K_MAX]    = {};
+
+    // Adaptive drafter Markov early-stop cap (agx_set_dspark_active_drafts)
+    int32_t  draft_cap        = 0;
+    int32_t  below_cap_streak = 0;
+    float    k_star_ema       = 0.0f;
+    uint32_t n_rounds         = 0;
+
+    // Diagnostic stats (for SPC_DBG / LLAMA_DSPARK_PLANNER_DEBUG)
+    uint32_t k_hist[K_MAX + 1] = {};
+
+    void reset(int32_t n_max_cfg) {
+        cal_acc  = 0.0f;
+        cal_pred = 0.0f;
+        std::memset(bin_acc,   0, sizeof(bin_acc));
+        std::memset(bin_tot,   0, sizeof(bin_tot));
+        std::memset(slot_acc,  0, sizeof(slot_acc));
+        std::memset(slot_pred, 0, sizeof(slot_pred));
+        std::memset(obs_count, 0, sizeof(obs_count));
+        std::memset(last_conf, 0, sizeof(last_conf));
+        std::memset(k_hist,    0, sizeof(k_hist));
+
+        for (int32_t k = 0; k <= K_MAX; ++k) {
+            if (k < 8) {
+                round_ms[k] = k_default_round_ms[k];
+            } else {
+                round_ms[k] = k_default_round_ms[7] + 2.0f * (float) (k - 7);
+            }
+        }
+
+        last_draft_start_us = 0;
+        last_k              = 0;
+        last_single_seq     = false;
+        draft_cap           = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
+        below_cap_streak    = 0;
+        k_star_ema          = (float) draft_cap;
+        n_rounds            = 0;
+    }
+
+    static int32_t bin_of(float c) {
+        for (int32_t b = 0; b < N_BINS - 1; ++b) {
+            if (c < k_bin_edges[b]) {
+                return b;
+            }
+        }
+        return N_BINS - 1;
+    }
+
+    float predict_bin_prob(float c) const {
+        const float c_clamped = std::clamp(c, 0.01f, 0.995f);
+        // Sequence-level calibration multiplier (shrinks toward 0.90 prior on round 0)
+        const float r_seq   = std::clamp((cal_acc + 1.35f) / (cal_pred + 1.50f), 0.25f, 1.15f);
+        const float prior_p = std::clamp(c_clamped * r_seq, 0.02f, 0.99f);
+        const int32_t b     = bin_of(c_clamped);
+        return (bin_acc[b] + k_bin_prior_w * prior_p) / (bin_tot[b] + k_bin_prior_w);
+    }
+
+    float predict_prob(int32_t slot, float c) const {
+        const float p_bin  = predict_bin_prob(c);
+        const int32_t s    = std::clamp<int32_t>(slot, 0, K_MAX - 1);
+        const float r_slot = std::clamp((slot_acc[s] + k_slot_prior_w) / (slot_pred[s] + k_slot_prior_w), 0.50f, 1.15f);
+        return std::clamp(p_bin * r_slot, 0.01f, 0.995f);
+    }
+
+    int32_t select_width(const float * raw_conf, int32_t n_avail, int32_t n_min) const {
+        n_avail = std::clamp<int32_t>(n_avail, 0, K_MAX);
+        if (n_avail == 0) {
+            return 0;
+        }
+
+        // Baseline: k = 0 (skip drafting, 1 token in round_ms[0])
+        double  best_tps = 1.0 / (double) std::max(round_ms[0], 0.5f);
+        int32_t best_k   = 0;
+
+        double surv    = 1.0;
+        double exp_tok = 1.0;
+        for (int32_t k = 1; k <= n_avail; ++k) {
+            const float p_i = predict_prob(k - 1, raw_conf[k - 1]);
+            surv    *= (double) p_i;
+            exp_tok += surv;
+            const double tps = exp_tok / (double) std::max(round_ms[k], 0.5f);
+            if (tps > best_tps) {
+                best_tps = tps;
+                best_k   = k;
+            }
+        }
+
+        // If best_k == 0, note that the drafter already ran this round.
+        // Fall back to k = 1 when p[0] is non-trivial (or n_min > 0), so we still
+        // get calibration feedback and amortize the sunk drafter cost; only skip
+        // completely (k = 0) when n_min == 0 and p[0] is very low (< 0.12).
+        if (best_k == 0) {
+            if (n_min > 0) {
+                best_k = std::min<int32_t>(n_min, n_avail);
+            } else if (predict_prob(0, raw_conf[0]) >= 0.12f) {
+                best_k = 1;
+            }
+        } else if (best_k < n_min) {
+            best_k = std::min<int32_t>(n_min, n_avail);
+        }
+
+        return best_k;
+    }
+
+    void record_draft(int32_t k_chosen, const float * raw_conf, int64_t t_start_us, bool single_seq) {
+        last_k              = std::clamp<int32_t>(k_chosen, 0, K_MAX);
+        last_draft_start_us = t_start_us;
+        last_single_seq     = single_seq;
+        for (int32_t i = 0; i < last_k; ++i) {
+            last_conf[i] = std::clamp(raw_conf[i], 0.01f, 0.995f);
+        }
+        k_hist[last_k]++;
+    }
+
+    void observe_accept(int32_t n_accepted, int64_t t_now_us, int32_t n_max_cfg) {
+        const int32_t k          = last_k;
+        const int64_t t_start    = last_draft_start_us;
+        const bool    single_seq = last_single_seq;
+        last_k              = 0;
+        last_draft_start_us = 0;
+        last_single_seq     = false;
+
+        if (k <= 0 || k > K_MAX) {
+            return;
+        }
+
+        // 1. Update confidence calibration on all tested positions:
+        //    positions 0..n_acc-1 were accepted (1.0); if n_acc < k, position n_acc was rejected (0.0).
+        const int32_t n_acc    = std::clamp<int32_t>(n_accepted, 0, k);
+        const int32_t n_tested = std::min<int32_t>(n_acc + 1, k);
+        for (int32_t i = 0; i < n_tested; ++i) {
+            const float c       = std::clamp(last_conf[i], 0.01f, 0.995f);
+            const float outcome = (i < n_acc) ? 1.0f : 0.0f;
+            const float p_bin   = predict_bin_prob(c);
+            const int32_t b     = bin_of(c);
+
+            cal_acc      = k_cal_decay  * cal_acc      + outcome;
+            cal_pred     = k_cal_decay  * cal_pred     + c;
+            bin_acc[b]   = k_bin_decay  * bin_acc[b]   + outcome;
+            bin_tot[b]   = k_bin_decay  * bin_tot[b]   + 1.0f;
+            slot_acc[i]  = k_slot_decay * slot_acc[i]  + outcome;
+            slot_pred[i] = k_slot_decay * slot_pred[i] + p_bin;
+        }
+
+        // 2. Update round latency model (single-sequence rounds only, outlier-filtered)
+        if (single_seq && t_start > 0 && t_now_us > t_start) {
+            const float obs_ms = (float) (t_now_us - t_start) * 1e-3f;
+            const float cur_ms = round_ms[k];
+            if (obs_ms >= 1.0f && obs_ms <= 500.0f && (obs_count[k] == 0 || obs_ms <= 3.0f * cur_ms)) {
+                const float alpha = (obs_count[k] < 3) ? 0.35f : 0.15f;
+                const float delta = obs_ms - cur_ms;
+                round_ms[k] += alpha * delta;
+                obs_count[k]++;
+
+                // Distance-weighted coupled shift: unvisited nearby widths adapt immediately
+                // to context-length shifts (1k->32k) without distorting distant slopes;
+                // visited widths track gentle drift (0.02 * delta).
+                for (int32_t j = 0; j <= K_MAX; ++j) {
+                    if (j == k) {
+                        continue;
+                    }
+                    const float dist = (float) std::abs(j - k);
+                    const float c_alpha = (obs_count[j] == 0) ? (alpha / (1.0f + 0.75f * dist)) : 0.02f;
+                    round_ms[j] = std::max(1.0f, round_ms[j] + c_alpha * delta);
+                }
+
+                // Enforce strict monotonicity round_ms[j] <= round_ms[j+1] - 0.05f around k
+                for (int32_t j = k - 1; j >= 0; --j) {
+                    if (round_ms[j] > round_ms[j + 1] - 0.05f) {
+                        round_ms[j] = std::max(1.0f, round_ms[j + 1] - 0.05f);
+                    }
+                }
+                for (int32_t j = k + 1; j <= K_MAX; ++j) {
+                    if (round_ms[j] < round_ms[j - 1] + 0.05f) {
+                        round_ms[j] = round_ms[j - 1] + 0.05f;
+                    }
+                }
+            }
+        }
+
+        // 3. Update adaptive drafter Markov early-stop cap (agx_set_dspark_active_drafts)
+        n_rounds++;
+        k_star_ema = 0.85f * k_star_ema + 0.15f * (float) k;
+        const int32_t cap_max = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
+        const int32_t cap_min = std::min<int32_t>(cap_max, 2);
+
+        if (k >= draft_cap && draft_cap < cap_max && n_acc == k) {
+            // All drafted tokens were accepted at the ceiling: ramp up
+            draft_cap = std::min<int32_t>(cap_max, draft_cap + 1);
+            below_cap_streak = 0;
+        } else if (k < draft_cap) {
+            below_cap_streak++;
+            if (below_cap_streak >= 3 && draft_cap > cap_min) {
+                const int32_t floor_cap = std::max<int32_t>(cap_min, (int32_t) std::lround(k_star_ema));
+                if (draft_cap > floor_cap) {
+                    draft_cap--;
+                }
+                below_cap_streak = 0;
+            }
+        } else {
+            below_cap_streak = 0;
+        }
+    }
+
+    // Effective drafter Markov cap for the upcoming round (includes periodic +1 probe every 16 rounds)
+    int32_t get_draft_cap(int32_t n_max_cfg) const {
+        const int32_t cap_max = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
+        int32_t cap = std::clamp<int32_t>(draft_cap, 1, cap_max);
+        if (cap < cap_max && n_rounds > 0 && (n_rounds % 16u) == 0u) {
+            cap = std::min<int32_t>(cap_max, cap + 1);
+        }
+        return cap;
+    }
+
+    static float candidate_top1_prob(const llama_token_data_array * cur_p) {
+        if (!cur_p || cur_p->size == 0) {
+            return 0.5f;
+        }
+        const float p = cur_p->data[0].p;
+        if (p > 0.0f && p <= 1.0f) {
+            return p;
+        }
+        // fallback: softmax over available candidate logits
+        float max_l = cur_p->data[0].logit;
+        for (size_t k = 1; k < cur_p->size; ++k) {
+            max_l = std::max(max_l, cur_p->data[k].logit);
+        }
+        double sum = 0.0;
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            sum += std::exp((double) (cur_p->data[k].logit - max_l));
+        }
+        return sum > 0.0 ? (float) (std::exp((double) (cur_p->data[0].logit - max_l)) / sum) : 0.5f;
+    }
+};
+
 // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
@@ -1377,7 +1662,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
     // the Markov head reads the context state of the last committed token (Inkling2 f_rnn)
     // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
-    bool has_markov_context = false;
+    bool has_markov_context  = false;
+    bool has_confidence_head = false;
+    bool planner_enabled     = true;
+    bool planner_debug       = false;
     size_t ctx_rows = 0;
     std::vector<float>     ctx_embd;
     std::vector<llama_pos> ctx_pos;
@@ -1388,7 +1676,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
 
-    // per-sequence adaptive draft length state (active when params.n_max >= 3):
+    // Wave 40: per-sequence cost-calibrated dynamic draft-width planner (active when planner_enabled && params.n_max >= 2)
+    std::vector<dspark_width_planner> planners;
+
+    // Legacy per-sequence adaptive draft length state (used when LLAMA_DSPARK_PLANNER=0 && params.n_max >= 3):
     // exponentially decayed (accepted, trials) sums estimate per-token acceptance probability p
     // without denominator-shrinkage bias when cur_n_max steps down from 3 to 2; mapped back to
     // the equivalent n_max=3 acceptance rate (p + p^2 + p^3)/3 for hysteresis gating.
@@ -1421,6 +1712,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             if (llama_model_meta_val_str(model_dft, "dflash.has_markov_context", buf, sizeof(buf)) >= 0) {
                 has_markov_context = std::strcmp(buf, "true") == 0;
             }
+            if (llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) >= 0) {
+                has_confidence_head = std::strcmp(buf, "true") == 0;
+            } else {
+                has_confidence_head = !has_markov_context;
+            }
+        }
+
+        if (const char * env = getenv("LLAMA_DSPARK_PLANNER")) {
+            planner_enabled = atoi(env) != 0;
+        }
+        if (const char * env = getenv("LLAMA_DSPARK_PLANNER_DEBUG")) {
+            planner_debug = atoi(env) != 0;
         }
 
         if (has_markov_context) {
@@ -1442,8 +1745,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
         }
 
-        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
-                sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
+        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, has_confidence_head=%s, planner=%s\n", __func__,
+                sample_from_anchor ? "true" : "false",
+                has_markov_context ? "true" : "false",
+                has_confidence_head ? "true" : "false",
+                planner_enabled ? "true" : "false");
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
@@ -1466,6 +1772,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         adapt_n_rounds    .assign(n_seq, 0);
         adapt_cur_n_max   .assign(n_seq, this->params.n_max);
         adapt_n_draft_last.assign(n_seq, 0);
+
+        planners.resize(n_seq);
+        for (uint32_t s = 0; s < n_seq; ++s) {
+            planners[s].reset(this->params.n_max);
+        }
     }
 
 protected:
@@ -1475,6 +1786,9 @@ protected:
         adapt_n_rounds    [seq_id] = 0;
         adapt_cur_n_max   [seq_id] = params.n_max;
         adapt_n_draft_last[seq_id] = 0;
+        if (seq_id >= 0 && seq_id < (llama_seq_id) planners.size()) {
+            planners[seq_id].reset(params.n_max);
+        }
     }
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         if (!has_markov_context) {
@@ -1594,18 +1908,32 @@ public:
             return;
         }
 
+        const bool use_planner = planner_enabled && params.n_max >= 2;
+        int32_t n_active_seqs = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_block_beg[seq_id] >= 0) {
+                n_active_seqs++;
+            }
+        }
+        const bool single_seq = (n_active_seqs == 1);
+
+        const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
         if (agx_set_active_drafts) {
-            const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
             uint32_t max_draft_end = 0;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_block_beg[seq_id] < 0) {
                     continue;
                 }
-                const int32_t n_draft_cur = std::clamp<int32_t>(adapt_cur_n_max[seq_id], 0, n_block[seq_id] - i_draft_beg);
+                const int32_t req_cap = use_planner
+                    ? planners[seq_id].get_draft_cap(params.n_max)
+                    : adapt_cur_n_max[seq_id];
+                const int32_t n_draft_cur = std::clamp<int32_t>(req_cap, 0, n_block[seq_id] - i_draft_beg);
                 max_draft_end = std::max<uint32_t>(max_draft_end, (uint32_t) (i_draft_beg + n_draft_cur));
             }
             agx_set_active_drafts(max_draft_end);
         }
+
+        const int64_t t_draft_start_us = use_planner ? ggml_time_us() : 0;
 
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -1613,6 +1941,8 @@ public:
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
+
+        const llama_vocab * vocab_dft = use_planner ? llama_model_get_vocab(llama_get_model(ctx_dft)) : nullptr;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -1628,9 +1958,14 @@ public:
             auto & result = *dp.result;
 
             // bonus-anchor drafts read the mask positions only, like DFlash
-            const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
-            const int32_t n_draft_cur = std::clamp<int32_t>(adapt_cur_n_max[seq_id], 0, n_block_tokens - i_draft_beg);
+            const int32_t req_cap = use_planner
+                ? planners[seq_id].get_draft_cap(params.n_max)
+                : adapt_cur_n_max[seq_id];
+            const int32_t n_draft_cur = std::clamp<int32_t>(req_cap, 0, n_block_tokens - i_draft_beg);
             const int32_t i_draft_end = i_draft_beg + n_draft_cur;
+
+            float raw_conf[dspark_width_planner::K_MAX] = {};
+            int32_t n_conf = 0;
 
             if (sampled[seq_id]) {
                 // the tokens the graph drew, and the distribution q each one was drawn from
@@ -1639,63 +1974,111 @@ public:
                 for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
                     const int32_t n_cand = (int32_t) row[1];
+                    const llama_token drawn_id = (llama_token) row[0];
 
+                    float p_draw = (n_cand > 0) ? row[2 + n_cand] : 0.5f;
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(n_cand);
                     for (int32_t k = 0; k < n_cand; ++k) {
+                        const llama_token cid = (llama_token) row[2 + k];
                         const float p = row[2 + n_cand + k];
-                        q.push_back({ (llama_token) row[2 + k], std::log(p), p });
+                        q.push_back({ cid, std::log(p), p });
+                        if (cid == drawn_id) {
+                            p_draw = p;
+                        }
                     }
-                    result.push_back((llama_token) row[0]);
+                    result.push_back(drawn_id);
+                    if (n_conf < dspark_width_planner::K_MAX) {
+                        raw_conf[n_conf++] = std::clamp(p_draw, 0.01f, 0.995f);
+                    }
+                    if (use_planner && vocab_dft && llama_vocab_is_eog(vocab_dft, drawn_id)) {
+                        break;
+                    }
                 }
+            } else {
+                // DSpark: read from the first draft slot, truncate below the confidence threshold
+                const float * conf = (has_confidence_head && (use_planner || params.p_min > 0.0f))
+                    ? llama_get_embeddings_nextn(ctx_dft)
+                    : nullptr;
+                for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
+                    const int32_t idx = beg + i;
+
+                    if (conf && params.p_min > 0.0f && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+                        break;
+                    }
+
+                    common_sampler_sample(smpl, ctx_dft, idx, true);
+
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    const llama_token id = cur_p->data[0].id;
+
+                    common_sampler_accept(smpl, id, true);
+
+                    result.push_back(id);
+                    if (n_conf < dspark_width_planner::K_MAX) {
+                        const float c_i = conf
+                            ? conf[(size_t) idx * n_embd_dec]
+                            : dspark_width_planner::candidate_top1_prob(cur_p);
+                        raw_conf[n_conf++] = std::clamp(c_i, 0.01f, 0.995f);
+                    }
+                    if (use_planner && vocab_dft && llama_vocab_is_eog(vocab_dft, id)) {
+                        break;
+                    }
+                }
+            }
+
+            if (use_planner) {
+                int32_t n_avail = (int32_t) result.size();
+                if (dp.n_max > 0) {
+                    n_avail = std::min<int32_t>(n_avail, dp.n_max);
+                }
+                const int32_t k_star = planners[seq_id].select_width(raw_conf, n_avail, params.n_min);
+                result.resize((size_t) k_star);
+                if (sampled[seq_id] && dp.result_q) {
+                    dp.result_q->resize((size_t) k_star);
+                }
+                planners[seq_id].record_draft(k_star, raw_conf, t_draft_start_us, single_seq);
+                adapt_n_draft_last[seq_id] = k_star;
+
+                if (planner_debug && (planners[seq_id].n_rounds % 32u) == 0u) {
+                    const auto & pl = planners[seq_id];
+                    const float r_seq = (pl.cal_acc + 1.35f) / (pl.cal_pred + 1.50f);
+                    LOG_INF("dspark-planner seq=%d rnd=%u k*=%d cap=%d r_seq=%.3f ms=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] hist=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+                            (int) seq_id, pl.n_rounds, (int) k_star, (int) pl.draft_cap, (double) r_seq,
+                            (double) pl.round_ms[0], (double) pl.round_ms[1], (double) pl.round_ms[2], (double) pl.round_ms[3],
+                            (double) pl.round_ms[4], (double) pl.round_ms[5], (double) pl.round_ms[6], (double) pl.round_ms[7],
+                            pl.k_hist[0], pl.k_hist[1], pl.k_hist[2], pl.k_hist[3],
+                            pl.k_hist[4], pl.k_hist[5], pl.k_hist[6], pl.k_hist[7]);
+                }
+            } else {
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
-                    dp.result_q->clear();
+                    if (sampled[seq_id] && dp.result_q) {
+                        dp.result_q->clear();
+                    }
                 }
                 adapt_n_draft_last[seq_id] = dp.n_max > 0
                     ? std::min<int32_t>((int32_t) result.size(), dp.n_max)
                     : (int32_t) result.size();
-                continue;
             }
-
-            // DSpark: read from the first draft slot, truncate below the confidence threshold
-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
-            for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
-                const int32_t idx = beg + i;
-
-                if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
-                    break;
-                }
-
-                common_sampler_sample(smpl, ctx_dft, idx, true);
-
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                }
-
-                const llama_token id = cur_p->data[0].id;
-
-                common_sampler_accept(smpl, id, true);
-
-                result.push_back(id);
-            }
-
-            if (result.size() < (size_t) params.n_min) {
-                result.clear();
-            }
-
-            adapt_n_draft_last[seq_id] = dp.n_max > 0
-                ? std::min<int32_t>((int32_t) result.size(), dp.n_max)
-                : (int32_t) result.size();
         }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        if (planner_enabled && params.n_max >= 2) {
+            planners[seq_id].observe_accept((int32_t) n_accepted, ggml_time_us(), params.n_max);
+            adapt_n_draft_last[seq_id] = 0;
             return;
         }
 
