@@ -7334,10 +7334,13 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         extern uint32_t agx_w45_pp_mask(void);
         agx_pp_flush_deferred_writes(ctx->drm);
 
-        // Submit asynchronously by default so CPU graph-build + kq_mask prep for the
-        // next chunk overlaps with GPU execution; host readbacks & next-chunk staging
-        // copies synchronize cleanly via agx_backend_synchronize / agx_cdm_wait.
-        const bool sync_submit = print_stats || ctx->profile || ctx->debug;
+        // Wave 53: Synchronize multi-chunk prefill submits (n_exec >= 64) unless explicit W45
+        // deferred staging is requested. llama_kv_cache writes kq_mask/rel_pos/k_idxs directly
+        // to AGX_Host dst->data between prefill chunks; returning async lets chunk i+1 overwrite
+        // chunk i's live AGX_Host inputs in place (causing Code 4k divergence & Code 32k NaN!).
+        // M=1..8 decode & DSpark use the megakernel / CDM replay path, not agx_graph_compute.
+        const bool sync_submit = print_stats || ctx->profile || ctx->debug ||
+                                 (n_exec >= 64u && (agx_w45_pp_mask() & 1u) == 0u);
         agx_cdm_barrier_host(stream);
         if (agx_cdm_submit(stream, sync_submit, sync_submit ? &gpu_ns : nullptr) != 0) {
             AGX_LOG_ERROR("agx_graph_compute: CDM submit failed");

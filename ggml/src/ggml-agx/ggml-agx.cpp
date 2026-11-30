@@ -292,7 +292,7 @@ static void agx_buf_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tens
                                   uint8_t value, size_t offset, size_t size) {
     auto * bctx = static_cast<agx_buffer_ctx *>(buffer->context);
     if (tensor && tensor->data && size > 0) {
-        if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+        if (bctx && bctx->dev && bctx->bo) {
             agx_pp_flush_deferred_writes(bctx->dev);
             agx_drm_sync_all(bctx->dev);
             agx_pp_set_async_in_flight(0u);
@@ -315,13 +315,12 @@ static void agx_buf_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor 
         g_agx_repack_bytes_loaded.fetch_add(size, std::memory_order_relaxed);
         return;
     }
-    // Keep AGX_Host staging writes (e.g. llama_context::process_ubatch set_inputs / kq_mask)
-    // completely non-blocking so they overlap with the in-flight GPU chunk. When writing into
-    // a device-side AGX0 buffer while a PP chunk is in flight, defer the memcpy into CPU
-    // staging so kq_mask generation + next-chunk CDM encoding overlap with the GPU, then
-    // flush right before agx_cdm_submit!
-    if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
-        if ((agx_w45_pp_mask() & 1u) != 0u &&
+    // AGX_Host buffers are GPU-mapped DRM BOs read directly by in-flight CDM work (e.g.
+    // tokens, pos, kq_mask, rel_pos). Always drain in-flight GPU work before overwriting
+    // any GPU-mapped BO (host or device) unless explicit W45 deferred staging is enabled.
+    if (bctx && bctx->dev && bctx->bo) {
+        if (!ggml_backend_buffer_is_host(buffer) &&
+            (agx_w45_pp_mask() & 1u) != 0u &&
             g_agx_pp_async_in_flight.load(std::memory_order_acquire) != 0u &&
             size <= 64ULL * 1024ULL * 1024ULL) {
             agx_enqueue_deferred_write(bctx->dev, static_cast<uint8_t *>(tensor->data) + offset, data, size);
@@ -346,7 +345,7 @@ static void agx_buf_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_t
     if (!tensor || !tensor->data || !data || size == 0) {
         return;
     }
-    if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+    if (bctx && bctx->dev && bctx->bo) {
         agx_pp_flush_deferred_writes(bctx->dev);
         agx_drm_sync_all(bctx->dev);
         agx_pp_set_async_in_flight(0u);
@@ -363,9 +362,7 @@ static bool agx_buf_cpy_tensor(ggml_backend_buffer_t buffer, const struct ggml_t
     if (!src || !dst || !src->data || !dst->data) {
         return false;
     }
-    if (dst_ctx && dst_ctx->dev &&
-        (!ggml_backend_buffer_is_host(dst->buffer) ||
-         (src->buffer && !ggml_backend_buffer_is_host(src->buffer)))) {
+    if (dst_ctx && dst_ctx->dev && dst_ctx->bo) {
         agx_pp_flush_deferred_writes(dst_ctx->dev);
         agx_drm_sync_all(dst_ctx->dev);
         agx_pp_set_async_in_flight(0u);
@@ -406,7 +403,7 @@ static bool agx_buf_cpy_tensor(ggml_backend_buffer_t buffer, const struct ggml_t
 static void agx_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * bctx = static_cast<agx_buffer_ctx *>(buffer->context);
     if (bctx && bctx->cpu_ptr && bctx->size > 0) {
-        if (bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+        if (bctx->dev && bctx->bo) {
             agx_pp_flush_deferred_writes(bctx->dev);
             agx_drm_sync_all(bctx->dev);
             agx_pp_set_async_in_flight(0u);
