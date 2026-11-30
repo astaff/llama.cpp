@@ -149,6 +149,42 @@ static const agx_kernel * get_or_compile_nvfp4_vecmat(agx_backend_context * ctx,
     return k;
 }
 
+static uint32_t agx_w42_gemm_qmv_wide_mask() {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * v = std::getenv("GGML_AGX_W42_QMV_WIDE");
+        if (!v || !*v) return 5u;
+        return static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+    }();
+    return mask;
+}
+
+static const agx_kernel * get_or_compile_nvfp4_qmv_wide(agx_backend_context * ctx,
+                                                        uint32_t              k_split) {
+    auto * st = get_gemm_state(ctx);
+    if (!st || !ctx->compiler) {
+        return nullptr;
+    }
+    char name[96];
+    std::snprintf(name, sizeof(name), "agx_w42v4_qmv_wide_dense_ks%u", k_split);
+    auto it = st->cache.find(name);
+    if (it != st->cache.end()) {
+        return it->second;
+    }
+
+    agx_compile_opts opts;
+    opts.defines.push_back("QMV_MODE=2");
+    opts.defines.push_back(std::string("K_SPLIT=") + std::to_string(k_split));
+    opts.push_constant_bytes = sizeof(agx_gemm_push_args);
+    opts.is_hot_kernel       = true;
+    opts.strict_zero_spill   = true;
+
+    const agx_kernel * k = agx_compiler_compile_file(ctx->compiler, name, "agx_nvfp4_qmv_wide.comp", opts);
+    if (k) {
+        st->cache.emplace(name, k);
+    }
+    return k;
+}
+
 static const agx_kernel * get_or_compile_q8_mxfp8_vecmat(agx_backend_context * ctx,
                                                          uint32_t              quant_mode,
                                                          uint32_t              batch_m,
@@ -268,6 +304,8 @@ bool agx_gemm_precompile_all(agx_backend_context * ctx) {
     ok &= (get_or_compile_nvfp4_vecmat(ctx, true, 1u, 1u, false) != nullptr);
     ok &= (get_or_compile_nvfp4_vecmat(ctx, true, 1u, 4u, false) != nullptr);
     ok &= (get_or_compile_nvfp4_vecmat(ctx, true, 4u, 4u, false) != nullptr);
+    // Wave 42: Full-supertile contiguous-burst 32-ActSG M=1 NVFP4 dense GEMV
+    ok &= (get_or_compile_nvfp4_qmv_wide(ctx, 1u) != nullptr);
 
     // Q8_0 repacked, BF16, F16, F32 B=1 vec-mat + narrow-N K-split (ctrl_down, router)
     for (uint32_t qm : {0u, 4u, 5u, 6u}) {
@@ -468,6 +506,18 @@ bool agx_gemm_dispatch(agx_backend_context * ctx,
 
     if (desc.layout == AGX_WEIGHT_NVFP4_REPACKED || desc.layout == AGX_WEIGHT_NVFP4_RAW) {
         const bool repacked       = (desc.layout == AGX_WEIGHT_NVFP4_REPACKED);
+        if (repacked && !desc.prec_f32 && desc.M == 1u) {
+            const uint32_t w42_mask = agx_w42_gemm_qmv_wide_mask();
+            const bool     is_large = !((desc.N * batch_z) < 10240u && desc.K >= 256u);
+            if (is_large && ((w42_mask & 4u) != 0u)) {
+                const agx_kernel * k = get_or_compile_nvfp4_qmv_wide(ctx, 1u);
+                if (!k) {
+                    return false;
+                }
+                const uint32_t gx = (desc.N + 63u) / 64u;
+                return agx_cdm_dispatch(stream, k, gx, 1u, batch_z, &pc, sizeof(pc), desc.post_barrier);
+            }
+        }
         const bool fast_shx_batch = repacked && !desc.prec_f32 && (m_spec > 1u) && ((x_stride & 3u) == 0u);
         // fast_shx_batch (M=2..8 repacked): single-dispatch 16 rows/WG (128T, 4-way K-split, 1x W read!)
         // B=1 K_SGS=4: 8 rows/WG (144 WGs on N=1152, 288 on N=2304).

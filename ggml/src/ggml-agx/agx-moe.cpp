@@ -223,6 +223,8 @@ struct agx_moe_runner {
     // Wave 39i: SLC-pinned F32 weighted-accumulate s3 (`fused_moe_pp64.comp`)
     // Indexed by [weight_mode][inter_f16][k_aligned]
     const agx_kernel * k_down_gemm_atomic[AGX_MOE_WEIGHT_MODES][2][2]      = {};
+    // Wave 42: Full-supertile contiguous-burst 32-ActSG M=1 NVFP4 GEMV (`agx_nvfp4_qmv_wide.comp`)
+    const agx_kernel * k_w42_qmv_s5[2][2]                                  = {}; // [x_f16][merged_gu]
 };
 
 static bool ensure_meta_bo(agx_moe_runner * r, size_t req_assigns) {
@@ -1128,6 +1130,35 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
     return *slot;
 }
 
+static uint32_t agx_w42_qmv_wide_mask() {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * v = std::getenv("GGML_AGX_W42_QMV_WIDE");
+        if (!v || !*v) return 5u;
+        return static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+    }();
+    return mask;
+}
+
+static const agx_kernel * get_moe_w42_qmv_s5_kernel(agx_moe_runner * r, bool x_f16, bool merged_gu) {
+    if (!r->compiler) return nullptr;
+    const uint32_t xf = x_f16 ? 1u : 0u;
+    const uint32_t mg = merged_gu ? 1u : 0u;
+    const agx_kernel ** slot = &r->k_w42_qmv_s5[xf][mg];
+    if (!*slot) {
+        agx_compile_opts opts;
+        opts.defines.push_back("QMV_MODE=0");
+        opts.defines.push_back(std::string("MOE_X_F16=") + (x_f16 ? "1" : "0"));
+        opts.defines.push_back(std::string("MERGED_GU=") + (merged_gu ? "1" : "0"));
+        opts.push_constant_bytes = sizeof(agx_push_moe_exec);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        const std::string kname  = std::string("agx_w42v4_qmv_wide_s5_xf") + (x_f16 ? "1" : "0")
+                                 + "_mrg" + (merged_gu ? "1" : "0");
+        *slot = agx_compiler_compile_file(r->compiler, kname.c_str(), "agx_nvfp4_qmv_wide.comp", opts);
+    }
+    return *slot;
+}
+
 static const agx_kernel * get_moe_s3_atomic_kernel(agx_moe_runner *  r,
                                                    agx_weight_layout layout,
                                                    bool              inter_f16,
@@ -1193,6 +1224,9 @@ bool agx_moe_precompile_inkling2(agx_moe_runner * r) {
     ok &= (get_moe_down_reduce_f32_m8_kernel(r) != nullptr);
     ok &= (get_moe_down_reduce_bf16_sconv_kernel(r) != nullptr);
     ok &= (get_moe_down_sconv_f32_kernel(r) != nullptr);
+    // Wave 42: Full-supertile contiguous-burst 32-ActSG M=1 NVFP4 s5
+    ok &= (get_moe_w42_qmv_s5_kernel(r, true,  true) != nullptr);
+    ok &= (get_moe_w42_qmv_s5_kernel(r, false, true) != nullptr);
 
     // Inkling 2 Mini hot kernel set (NVFP4 blk 0..19 + Q8_0 blk 20..23, repacked):
     // covers B=1 direct (s5/s6), Wave 15b M=2..4 2-stage direct (s5_m24/s6_m24, x_f16=0/1,
@@ -1549,16 +1583,22 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
     }
 
     const bool merged_gu = (args.gate_up_va != 0);
-    const bool use_m1_s5 = use_m24 && (args.n_tokens == 1u);
-    const agx_kernel * k_gu = use_m1_s5
-        ? get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
-                              /*inter_f16=*/true, /*x_f16=*/args.x_is_f16, /*merged_gu=*/merged_gu,
-                              false, false, false, false, /*moe_m24=*/false, /*moe_m8_grp=*/false, /*moe_m1_f16=*/true)
-        : (use_m24
+    const uint32_t w42_mask = agx_w42_qmv_wide_mask();
+    const bool use_w42_s5 = ((w42_mask & 1u) != 0u) && use_m24 && (args.n_tokens == 1u) &&
+                            (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) &&
+                            (!merged_gu || (args.n_ff & 31u) == 0u);
+    const bool use_m1_s5 = !use_w42_s5 && use_m24 && (args.n_tokens == 1u);
+    const agx_kernel * k_gu = use_w42_s5
+        ? get_moe_w42_qmv_s5_kernel(r, args.x_is_f16, merged_gu)
+        : (use_m1_s5
             ? get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
                                   /*inter_f16=*/true, /*x_f16=*/args.x_is_f16, /*merged_gu=*/merged_gu,
-                                  false, false, false, false, /*moe_m24=*/true)
-            : get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u));
+                                  false, false, false, false, /*moe_m24=*/false, /*moe_m8_grp=*/false, /*moe_m1_f16=*/true)
+            : (use_m24
+                ? get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
+                                      /*inter_f16=*/true, /*x_f16=*/args.x_is_f16, /*merged_gu=*/merged_gu,
+                                      false, false, false, false, /*moe_m24=*/true)
+                : get_moe_exec_kernel(r, 5u, args.gate_up_layout, 1u)));
     const agx_kernel * k_dn = use_m24
         ? get_moe_exec_kernel(r, 6u, args.down_layout, 1u, false, AGX_MOE_GEMM_TILE_M,
                               /*inter_f16=*/true, false, false, false, false, false, false, /*moe_m24=*/true)
@@ -1600,13 +1640,14 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
     p_gu.w_scale_va       = args.gate_up_scale_va;
     p_gu.ids_row_stride   = ids_stride;
 
-    const uint32_t gu_pairs_wg = (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 16u
+    const uint32_t gu_pairs_wg = use_w42_s5 ? 32u
+                               : (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 16u
                                : (args.gate_up_layout == AGX_WEIGHT_Q8_0_REPACKED)  ? 8u
                                                                                     : 4u;
     const uint32_t gu_grid_x = (args.n_ff + gu_pairs_wg - 1u) / gu_pairs_wg;
-    const uint32_t gu_gx     = use_m24 ? static_cast<uint32_t>(total_assigns) : (swap_xz ? args.n_tokens : gu_grid_x);
+    const uint32_t gu_gx     = use_w42_s5 ? gu_grid_x : (use_m24 ? static_cast<uint32_t>(total_assigns) : (swap_xz ? args.n_tokens : gu_grid_x));
     const uint32_t gu_gy     = use_m24 ? 1u : args.top_k;
-    const uint32_t gu_gz     = swap_xz ? gu_grid_x : args.n_tokens;
+    const uint32_t gu_gz     = use_w42_s5 ? args.top_k : (swap_xz ? gu_grid_x : args.n_tokens);
     if (!agx_cdm_dispatch(stream, k_gu, gu_gx, gu_gy, gu_gz,
                           &p_gu, sizeof(p_gu), AGX_BARRIER_STRONG_USC)) {
         *out_ok = false;
