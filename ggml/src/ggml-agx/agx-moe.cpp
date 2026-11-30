@@ -1,4 +1,5 @@
 #include "agx-moe.h"
+#include "agx-m48-shaders.h"
 
 #include <algorithm>
 #include <cmath>
@@ -191,6 +192,7 @@ struct agx_moe_runner {
     const agx_kernel * k_down_reduce_bf16       = nullptr;
     const agx_kernel * k_down_reduce_bf16_sconv = nullptr;
     const agx_kernel * k_down_sconv_f32         = nullptr;
+    const agx_kernel * k_s6_m48_dedup           = nullptr;
 
     // Indexed by [weight_mode][batch_slot: 0=(cap 1), 1=(cap 4), 2=(cap 8)][inter_f16: 0|1]([down_bf16: 0|1])
     const agx_kernel * k_gu_vecmat[AGX_MOE_WEIGHT_MODES][3][2]             = {};
@@ -677,7 +679,8 @@ void main() {
         if (eid >= 0 && uint(eid) < pc.n_expert) {
             const uint  slot = slot_base + k;
             const float wt   = (has_w ? w_b.v[slot] : 1.0f) * esc;
-            acc = acc + d4.v[slot * n4 + idx] * wt;
+            precise vec4 prod = d4.v[slot * n4 + idx] * wt;
+            acc = acc + prod;
         }
     }
     const uint out_idx = tok * n4 + idx;
@@ -694,6 +697,32 @@ void main() {
         r->k_down_reduce_f32_m8 = agx_compiler_compile_glsl(r->compiler, "moe_down_reduce_f32_m8_w41", k_src, opts);
     }
     return r->k_down_reduce_f32_m8;
+}
+
+static uint32_t agx_w46_dspark_mask() {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * env = std::getenv("GGML_AGX_W46_DSPARK");
+        if (!env || !env[0]) {
+            return 0x3u; // Bit 0: Planner v3 (speculative.cpp), Bit 1: s6_m48_dedup (agx-moe.cpp)
+        }
+        return static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+    }();
+    return mask;
+}
+
+static const agx_kernel * get_moe_s6_m48_dedup_kernel(agx_moe_runner * r) {
+    if (!r || !r->compiler) {
+        return nullptr;
+    }
+    if (!r->k_s6_m48_dedup) {
+        agx_compile_opts opts;
+        opts.push_constant_bytes = sizeof(agx_push_moe_exec);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        r->k_s6_m48_dedup = agx_compiler_compile_glsl(
+            r->compiler, "agx_moe_s6_m48_dedup_nvfp4_w46", k_agx_moe_s6_m48_dedup_nvfp4_glsl, opts);
+    }
+    return r->k_s6_m48_dedup;
 }
 
 static const agx_kernel * get_moe_down_reduce_bf16_sconv_kernel(agx_moe_runner * r) {
@@ -1267,6 +1296,10 @@ bool agx_moe_precompile_inkling2(agx_moe_runner * r) {
         // Wave 39i: SLC-pinned F32 weighted-accumulate s3 (kills 75.5 MB down_bo DRAM spill @ pp2048!)
         ok &= (get_moe_s3_atomic_kernel(r, wm, true, true) != nullptr);
     }
+    if ((agx_w46_dspark_mask() & 0x2u) != 0u) {
+        ok &= (get_moe_s6_m48_dedup_kernel(r) != nullptr);
+        ok &= (get_moe_down_reduce_f32_m8_kernel(r) != nullptr);
+    }
     return ok;
 }
 
@@ -1652,6 +1685,63 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
                           &p_gu, sizeof(p_gu), AGX_BARRIER_STRONG_USC)) {
         *out_ok = false;
         return true;
+    }
+
+    // Stage 3 (PASS_STAGE=6): Wave 46 Direct Zero-Indirect 4-Way Warp-Ballot Deduped Down (M=2..8 NVFP4)
+    //   - Cuts W_down DRAM reads by ~40% at M=4 and ~55% at M=8 vs w15b_s6_m24, zero meta_bo / zero indirect!
+    //   - Reserves down_bo for max(total_assigns, 64) so gpu_va never reallocates across M=2..8 (CDM replay safe!)
+    const bool use_w46_s6_dedup =
+        ((agx_w46_dspark_mask() & 0x2u) != 0u) &&
+        use_m24 &&
+        (args.n_tokens >= 2u && args.n_tokens <= 8u) &&
+        (args.down_layout == AGX_WEIGHT_NVFP4_REPACKED) &&
+        (args.post_conv_desc_va == 0ull) &&
+        ((args.n_embd & 3u) == 0u);
+    if (use_w46_s6_dedup) {
+        const agx_kernel * k_s6_d = get_moe_s6_m48_dedup_kernel(r);
+        const agx_kernel * k_red  = get_moe_down_reduce_f32_m8_kernel(r);
+        if (k_s6_d && k_red && ensure_down_bo(r, std::max<size_t>(total_assigns, 64u), args.n_embd, false)) {
+            agx_push_moe_exec p_dn = {};
+            p_dn.header_va      = static_cast<uint64_t>(args.n_tokens);
+            p_dn.buckets_va     = args.topk_ids_va;
+            p_dn.x_va           = inter_va;
+            p_dn.w_gate_va      = args.down_va;
+            p_dn.y_va           = r->down_bo->gpu_va;
+            p_dn.w_slice_B      = args.down_slice_B;
+            p_dn.K              = args.n_ff;
+            p_dn.N              = args.n_embd;
+            p_dn.n_ff           = args.n_expert;
+            p_dn.top_k          = args.top_k;
+            p_dn.flags          = AGX_MOE_FLAG_X_F16;
+            p_dn.ids_row_stride = ids_stride;
+            p_dn.w_scale_va     = args.down_scale_va;
+            const uint32_t dn_grid_z = (args.n_embd + 15u) / 16u;
+            if (!agx_cdm_dispatch(stream, k_s6_d, static_cast<uint32_t>(total_assigns), 1u, dn_grid_z,
+                                  &p_dn, sizeof(p_dn), AGX_BARRIER_STRONG_USC)) {
+                *out_ok = false;
+                return true;
+            }
+            agx_push_moe_bucket pr = {};
+            pr.topk_ids_va       = args.topk_ids_va;
+            pr.topk_w_va         = args.topk_w_va;
+            pr.vecmat_buckets_va = r->down_bo->gpu_va;
+            pr.gemm_tiles_va     = args.accumulate_out ? args.moe_out_va : args.res_va;
+            pr.moe_out_va        = args.moe_out_va;
+            pr.n_tokens          = args.n_tokens;
+            pr.top_k             = args.top_k;
+            pr.n_expert          = args.n_expert;
+            pr.n_embd            = args.n_embd;
+            pr.exp_scale0        = (args.exp_scale0 != 0.0f) ? args.exp_scale0 : 1.0f;
+            pr.ids_row_stride    = ids_stride;
+            const uint32_t red_gx = ((args.n_embd >> 2u) + 31u) / 32u;
+            const bool ok = agx_cdm_dispatch(stream, k_red, red_gx, args.n_tokens, 1u,
+                                             &pr, sizeof(pr), post_barrier);
+            if (ok) {
+                moe_exit_record(r, stream);
+            }
+            *out_ok = ok;
+            return true;
+        }
     }
 
     // Stage 3 (PASS_STAGE=6): Direct Fused Down + Exact Sequential Weighted-Sum [+ res_va] -> moe_out

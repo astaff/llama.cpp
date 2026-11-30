@@ -1396,20 +1396,36 @@ struct dspark_width_planner {
     static constexpr float   k_switch_ms    = 3.5f;  // Legacy 1-slot CDM replay miss cost (when GGML_AGX_CDM_CACHE_M8=0)
     static constexpr float   k_hyst_ratio   = 1.06f; // Legacy hysteresis ratio (when GGML_AGX_CDM_CACHE_M8=0)
 
+    static uint32_t w46_dspark_mask() {
+        static const uint32_t mask = []() -> uint32_t {
+            const char * v = std::getenv("GGML_AGX_W46_DSPARK");
+            if (!v || !v[0]) {
+                return 0x3u; // Bit 0: Wave 46 Planner v3, Bit 1: agx-moe s6_m48_dedup
+            }
+            return (uint32_t) std::strtoul(v, nullptr, 0);
+        }();
+        return mask;
+    }
+
+    static bool planner_v3_enabled() {
+        return (w46_dspark_mask() & 0x1u) != 0u;
+    }
+
     static bool cdm_cache_m8_enabled() {
         static const bool enabled = []() {
-            // Opt-in Wave 42 0ms-switch planner (GGML_AGX_PLANNER_W42=1).
-            // Default 0 keeps the exact Wave 40 v2 width sequence so GGML_AGX_CDM_CACHE_M8=1
-            // vs 0 preserves bit-exact I_PARITY SHA match on --temp 0!
+            const char * v = std::getenv("GGML_AGX_CDM_CACHE_M8");
+            if (v && v[0] == '0') {
+                return false;
+            }
+            if (planner_v3_enabled()) {
+                return true;
+            }
+            // Legacy Wave 42 opt-in (GGML_AGX_PLANNER_W42=1) when W46 Planner v3 is disabled
             const char * vp = std::getenv("GGML_AGX_PLANNER_W42");
             if (!vp || !vp[0] || vp[0] == '0') {
                 return false;
             }
-            const char * v = std::getenv("GGML_AGX_CDM_CACHE_M8");
-            if (!v || !v[0]) {
-                return true;
-            }
-            return v[0] != '0';
+            return true;
         }();
         return enabled;
     }
@@ -1424,6 +1440,13 @@ struct dspark_width_planner {
     // Online EMA adapts this automatically to context length (1k..32k) and hardware.
     static constexpr float k_default_round_ms[8] = {
         15.50f, 19.67f, 23.34f, 25.76f, 32.83f, 36.59f, 37.25f, 39.55f
+    };
+
+    // Wave 46 recalibrated priors (d1k, oQ4e-match, F16 KV, with s6_m48_dedup):
+    // round_ms[0] = true no-draft Plain M=1 wall-clock (12.4 ms);
+    // round_ms[1..7] = DSpark draft (~2.5 ms) + target verify M=2..8.
+    static constexpr float k_v3_round_ms[8] = {
+        12.40f, 18.50f, 22.00f, 23.90f, 27.50f, 29.80f, 31.80f, 33.80f
     };
 
     // Calibration state
@@ -1450,12 +1473,21 @@ struct dspark_width_planner {
     float    last_conf[K_MAX]    = {};
 
     // Sticky regime width (also drives agx_set_dspark_active_drafts Markov early-stop cap)
-    int32_t  active_k      = 3;
-    int32_t  steady_rounds = 0;
-    uint32_t n_rounds      = 0;
-    uint32_t warmed_k_mask = 0u;
-    bool     probed_high   = false;
-    int32_t  probe_rem     = 0;
+    int32_t  active_k           = 3;
+    int32_t  steady_rounds      = 0;
+    uint32_t n_rounds           = 0;
+    uint32_t warmed_k_mask      = 0u;
+    bool     probed_high        = false;
+    int32_t  probe_rem          = 0;
+
+    // Wave 46 Planner v3: true k=0 Plain M=1 bypass + online draft latency tracking
+    float    draft_ms_ema       = 2.50f;
+    int32_t  bypass_rem         = 0;
+    int32_t  bypass_len         = 8;
+    bool     last_was_bypass    = false;
+    bool     probe_after_bypass = false;
+    int64_t  last_bypass_us     = 0;
+    uint32_t bypass_streak      = 0;
 
     // Diagnostic stats (for SPC_DBG / LLAMA_DSPARK_PLANNER_DEBUG)
     uint32_t k_hist[K_MAX + 1] = {};
@@ -1474,11 +1506,12 @@ struct dspark_width_planner {
         std::memset(last_conf, 0, sizeof(last_conf));
         std::memset(k_hist,    0, sizeof(k_hist));
 
+        const float * priors = planner_v3_enabled() ? k_v3_round_ms : k_default_round_ms;
         for (int32_t k = 0; k <= K_MAX; ++k) {
             if (k < 8) {
-                round_ms[k] = k_default_round_ms[k];
+                round_ms[k] = priors[k];
             } else {
-                round_ms[k] = k_default_round_ms[7] + 2.0f * (float) (k - 7);
+                round_ms[k] = priors[7] + 2.0f * (float) (k - 7);
             }
         }
 
@@ -1493,7 +1526,53 @@ struct dspark_width_planner {
         warmed_k_mask       = 0u;
         probed_high         = false;
         probe_rem           = 0;
+        draft_ms_ema        = 2.50f;
+        bypass_rem          = 0;
+        bypass_len          = 8;
+        last_was_bypass     = false;
+        probe_after_bypass  = false;
+        last_bypass_us      = 0;
+        bypass_streak       = 0;
         n_switches          = 0;
+    }
+
+    // Wave 46 Planner v3: called at entry of draft() before building ctx_dft batch.
+    // Returns true if this sequence should bypass DSpark completely (k=0, Plain M=1 verify,
+    // skipping llama_process(ctx_dft)). Also updates true round_ms[0] from consecutive bypass rounds.
+    bool on_draft_entry(int64_t t_now_us, bool single_seq, int32_t n_min) {
+        if (!planner_v3_enabled()) {
+            return false;
+        }
+        if (last_was_bypass && single_seq && bypass_streak >= 1u && last_bypass_us > 0 && t_now_us > last_bypass_us) {
+            const float obs_ms = (float) (t_now_us - last_bypass_us) * 1e-3f;
+            if (obs_ms >= 3.0f && obs_ms <= 200.0f && (obs_count[0] == 0 || obs_ms <= 3.0f * round_ms[0])) {
+                const float alpha = (obs_count[0] == 0) ? 0.70f : ((obs_count[0] < 3) ? 0.35f : 0.15f);
+                round_ms[0] += alpha * (obs_ms - round_ms[0]);
+                obs_count[0]++;
+                if (round_ms[0] > round_ms[1] - 0.5f) {
+                    round_ms[0] = std::max(1.0f, round_ms[1] - 0.5f);
+                }
+            }
+        }
+        if (bypass_rem > 0 && n_min <= 0) {
+            bypass_rem--;
+            last_was_bypass = true;
+            last_bypass_us  = t_now_us;
+            bypass_streak++;
+            last_k          = 0;
+            k_hist[0]++;
+            return true;
+        }
+        last_was_bypass = false;
+        last_bypass_us  = 0;
+        bypass_streak   = 0;
+        return false;
+    }
+
+    void observe_draft_ms(float d_ms) {
+        if (d_ms >= 0.2f && d_ms <= 50.0f) {
+            draft_ms_ema = 0.85f * draft_ms_ema + 0.15f * d_ms;
+        }
     }
 
     static int32_t bin_of(float c) {
@@ -1547,14 +1626,40 @@ struct dspark_width_planner {
         }
 
         const bool m8_cache = cdm_cache_m8_enabled();
+        const bool v3       = planner_v3_enabled();
+        if (v3) {
+            // Wave 46 v3.1: llama_decode pays ~4-5 ms CPU graph-rebuild/alloc whenever M changes!
+            // Keep steady-state regimes (sw=0) for active_k <= 3, and only trim wide regimes
+            // when a single-round drop beats the real 2 * 4.5 ms switch cost.
+            if (active_k <= 3) {
+                return n_avail;
+            }
+            const int32_t k_lo = std::max<int32_t>(n_min, std::min<int32_t>(3, n_avail));
+            double  best_tps = -1.0;
+            int32_t best_k   = n_avail;
+            double  surv     = 1.0;
+            double  exp_tok  = 1.0;
+            for (int32_t k = 1; k <= n_avail; ++k) {
+                const float p_i = predict_prob(k - 1, raw_conf[k - 1]);
+                surv    *= (double) p_i;
+                exp_tok += surv;
+                if (k < k_lo) {
+                    continue;
+                }
+                const float sw_pen = (k != n_avail) ? 9.0f : 0.0f;
+                const double tps   = exp_tok / (double) std::max(round_ms[k] + sw_pen, 0.5f);
+                if (tps > best_tps) {
+                    best_tps = tps;
+                    best_k   = k;
+                }
+            }
+            return best_k;
+        }
         if (!m8_cache && active_k <= 3) {
             // Legacy 1-slot CDM mode: avoid replay thrashing in narrow regimes
             return n_avail;
         }
 
-        // Wave 42 (8-slot CDM replay cache): 0.0 ms switch cost across warmed M=1..8 ->
-        // allow per-round optimal k* = argmax(expected_tokens(k) / round_ms[k]) with zero sticky lag!
-        // Keep floor at min(3, n_avail) so single-round confidence noise never over-truncates below k=3.
         const int32_t k_lo = std::max<int32_t>(n_min, std::min<int32_t>(3, n_avail));
 
         double  best_tps = -1.0;
@@ -1596,7 +1701,7 @@ struct dspark_width_planner {
         k_hist[last_k]++;
     }
 
-    void observe_accept(int32_t n_accepted, int64_t t_now_us, int32_t n_max_cfg) {
+    void observe_accept(int32_t n_accepted, int64_t t_now_us, int32_t n_max_cfg, int32_t n_min_cfg = 0) {
         const int32_t k          = last_k;
         const int64_t t_start    = last_draft_start_us;
         const bool    single_seq = last_single_seq;
@@ -1645,9 +1750,9 @@ struct dspark_width_planner {
         }
 
         // 2. Update steady-state round latency model:
-        //    Under 8-slot CDM replay cache, warm M-switches hit replay (0.0 ms), so only
-        //    skip the first cold visit to k; under legacy 1-slot mode, skip all switch rounds.
-        const bool skip_lat_sample = m8_cache ? is_cold_k : is_switch;
+        //    Skip switch rounds in v3 (llama_decode graph-rebuild/alloc adds ~4-5 ms on M change)
+        //    so round_ms[k] tracks true steady-state latency!
+        const bool skip_lat_sample = planner_v3_enabled() ? is_switch : (m8_cache ? is_cold_k : is_switch);
         if (single_seq && !skip_lat_sample && t_start > 0 && t_now_us > t_start) {
             const float obs_ms = (float) (t_now_us - t_start) * 1e-3f;
             const float cur_ms = round_ms[k];
@@ -1681,9 +1786,75 @@ struct dspark_width_planner {
             }
         }
 
-        // 3. Regime update (drives agx_set_dspark_active_drafts Markov early-stop cap)
+        // 3. Regime update (drives agx_set_dspark_active_drafts Markov early-stop cap + k=0 bypass)
         const int32_t cap_max      = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
         const float   p_hat        = seq_p_hat();
+        const bool    v3           = planner_v3_enabled();
+
+        if (v3) {
+            const int32_t k_mid = std::min<int32_t>(3, cap_max);
+            const double  tps_0 = 1.0 / (double) std::max(round_ms[0], 0.5f);
+            double best_draft_tps = -1.0;
+            for (int32_t kc = k_mid; kc <= cap_max; ++kc) {
+                const double tps = expected_tokens_regime(kc, p_hat) / (double) std::max(round_ms[kc], 0.5f);
+                if (tps > best_draft_tps) {
+                    best_draft_tps = tps;
+                }
+            }
+            // True k=0 Plain M=1 bypass:
+            //   - Fast path for ultra-low-acceptance prose (p_hat < 0.35, n_rounds >= 4 -> bypass 16..24)
+            //   - Standard path for low-acceptance prose (p_hat < 0.44, n_rounds >= 8 -> bypass 10..18)
+            // Short hard prefixes on Code 1k/16k never trip false bypass; post-bypass probe with
+            // >= 2 accepted tokens exits bypass immediately!
+            const bool probe_recovered = probe_after_bypass && (n_acc >= 2);
+            const bool fast_prose_byp  = (n_rounds >= 4u && p_hat < 0.35f);
+            const bool std_prose_byp   = (n_rounds >= 8u && p_hat < 0.44f);
+            if (!probe_recovered && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * 1.04) {
+                bypass_rem         = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : bypass_len;
+                bypass_len         = std::min<int32_t>(bypass_rem + 4, fast_prose_byp ? 24 : 18);
+                probe_after_bypass = true;
+                active_k           = k_mid;
+                steady_rounds      = 0;
+                return;
+            }
+            bypass_len         = 10;
+            probe_after_bypass = false;
+
+            // Sticky 2-regime selector (k_mid=3 vs cap_max=7):
+            // Promote to cap_max ONLY when p_hat >= 0.85 && n_rounds >= 6 (preserves v3's
+            // Code 4k=104.5 / Code 8k=117.4 / Code 16k=92.4!), and step down fast (cooldown=2).
+            if (probe_rem > 0) {
+                probe_rem--;
+                if (probe_rem > 0) {
+                    return;
+                }
+            } else if (!probed_high && cap_max > active_k && n_rounds >= 6u && p_hat >= 0.85f) {
+                const float  opt_ms  = round_ms[active_k] + 2.2f * (float) (cap_max - active_k);
+                const double tps_cur = expected_tokens_regime(active_k, p_hat) / (double) std::max(round_ms[active_k], 0.5f);
+                const double tps_opt = expected_tokens_regime(cap_max,  p_hat) / (double) std::max(opt_ms, 0.5f);
+                if (tps_opt > tps_cur * 1.04) {
+                    probed_high = true;
+                    active_k    = cap_max;
+                    probe_rem   = 2;
+                    return;
+                }
+            } else if (steady_rounds < ((active_k > k_mid) ? 2 : 4)) {
+                return;
+            }
+
+            const double tps_cur = expected_tokens_regime(active_k, p_hat) / (double) std::max(round_ms[active_k], 0.5f);
+            const int32_t alt_k  = (active_k == k_mid) ? cap_max : k_mid;
+            if (alt_k != active_k) {
+                const double tps_alt = expected_tokens_regime(alt_k, p_hat) / (double) std::max(round_ms[alt_k], 0.5f);
+                const double hyst    = (alt_k < active_k) ? 1.02 : 1.05;
+                if (tps_alt > tps_cur * hyst && (alt_k < active_k || p_hat >= 0.85f)) {
+                    active_k      = alt_k;
+                    steady_rounds = 0;
+                }
+            }
+            return;
+        }
+
         const float   hyst_ratio   = m8_cache ? 1.03f : k_hyst_ratio;
         const int32_t cooldown_rnd = m8_cache ? 2 : 6;
         const uint32_t probe_min_r = m8_cache ? 3u : 6u;
@@ -1943,12 +2114,26 @@ public:
 
         block_state.clear();
 
+        const bool use_planner = planner_enabled && params.n_max >= 2;
+        int32_t n_drafting_req = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (dparams[seq_id].drafting) {
+                n_drafting_req++;
+            }
+        }
+        const bool    req_single_seq = (n_drafting_req == 1);
+        const int64_t t_entry_us     = use_planner ? ggml_time_us() : 0;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
             adapt_n_draft_last[seq_id] = 0;
+
+            if (use_planner && planners[seq_id].on_draft_entry(t_entry_us, req_single_seq, params.n_min)) {
+                continue; // Wave 46 Planner v3: k=0 Plain M=1 bypass (skips ctx_dft!)
+            }
 
             // the Markov head reads the context state of the token before the block, no draft without it
             const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
@@ -2006,7 +2191,6 @@ public:
             return;
         }
 
-        const bool use_planner = planner_enabled && params.n_max >= 2;
         int32_t n_active_seqs = 0;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] >= 0) {
@@ -2038,6 +2222,16 @@ public:
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
+        }
+
+        if (use_planner && single_seq && t_draft_start_us > 0) {
+            const float d_ms = (float) (ggml_time_us() - t_draft_start_us) * 1e-3f;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] >= 0) {
+                    planners[seq_id].observe_draft_ms(d_ms);
+                    break;
+                }
+            }
         }
 
         const llama_vocab * vocab_dft = use_planner ? llama_model_get_vocab(llama_get_model(ctx_dft)) : nullptr;
@@ -2176,7 +2370,7 @@ public:
         }
 
         if (planner_enabled && params.n_max >= 2) {
-            planners[seq_id].observe_accept((int32_t) n_accepted, ggml_time_us(), params.n_max);
+            planners[seq_id].observe_accept((int32_t) n_accepted, ggml_time_us(), params.n_max, params.n_min);
             adapt_n_draft_last[seq_id] = 0;
             return;
         }
