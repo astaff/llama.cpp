@@ -1370,27 +1370,31 @@ public:
     }
 };
 
-// Cost-calibrated dynamic draft-width planner for DSpark (Wave 40).
+// Cost-calibrated, CDM-replay-aware dynamic draft-width planner for DSpark (Wave 40).
 // Maintains per-sequence:
 //   1. Online confidence calibration p(slot, conf) via hierarchical binned EMA
-//      updated from observed (slot, conf, accepted) outcomes on each verified round.
-//   2. Online round wall-time table round_ms[0..K_MAX] updated via EMA from actual
-//      measured [draft -> accept] wall-clock duration, with coupled shift for unvisited
-//      widths and isotonic monotonicity enforcement.
-//   3. Exact throughput-maximizing width selection:
-//        k* = argmax_{k in 0..n_avail} (expected_tokens(k) / round_ms[k])
-//      where expected_tokens(0) = 1.0,
-//            expected_tokens(k) = 1.0 + sum_{j=0}^{k-1} prod_{i=0}^{j} p(i, c[i]).
-//   4. Smooth adaptive drafter cap (for agx_set_dspark_active_drafts) so low-acceptance
-//      regimes (e.g. Novel) don't pay wasted Markov steps beyond k*.
+//      plus a sequence-level geometric acceptance rate estimator p_hat, updated from
+//      observed (slot, conf, accepted) outcomes on each verified round.
+//   2. Online steady-state round wall-time table round_ms[0..K_MAX] updated via EMA
+//      from measured [draft -> accept] wall-clock duration on CDM-replay-hit rounds
+//      (skipping M-switch rounds so replay misses never pollute round_ms[k]).
+//   3. Sticky regime width active_k (starts at min(3, n_max) so low-acceptance prose
+//      never pays M=8 warmup or replay-miss thrashing) with hysteresis + a one-time
+//      2-round high-width probe on high-acceptance sequences to measure true M=n_max+1
+//      latency automatically across context lengths (1k..32k) and hardware/kernel builds.
+//   4. Per-round throughput-maximizing width selection with explicit CDM replay-miss
+//      switch penalty (2 * k_switch_ms for single-round early trim in wide regimes).
 struct dspark_width_planner {
     static constexpr int32_t K_MAX          = 16;
     static constexpr int32_t N_BINS         = 8;
-    static constexpr float   k_cal_decay    = 0.96f;
-    static constexpr float   k_bin_decay    = 0.95f;
-    static constexpr float   k_slot_decay   = 0.96f;
+    static constexpr float   k_cal_decay    = 0.94f;
+    static constexpr float   k_bin_decay    = 0.94f;
+    static constexpr float   k_slot_decay   = 0.95f;
+    static constexpr float   k_seq_decay    = 0.94f;
     static constexpr float   k_bin_prior_w  = 2.0f;
     static constexpr float   k_slot_prior_w = 6.0f;
+    static constexpr float   k_switch_ms    = 3.5f;  // CDM replay miss cost on M change
+    static constexpr float   k_hyst_ratio   = 1.06f; // 6% sustained gain required to switch regime
 
     // Non-uniform confidence bin upper edges (finer resolution in [0.60, 1.0])
     static constexpr float k_bin_edges[N_BINS] = {
@@ -1412,28 +1416,37 @@ struct dspark_width_planner {
     float slot_acc[K_MAX]  = {};
     float slot_pred[K_MAX] = {};
 
-    // Latency model state: round_ms[k] = estimated ms for drafting k tokens & verifying M = k + 1
+    // Sequence-level geometric acceptance rate estimator
+    float seq_ema_acc    = 0.0f;
+    float seq_ema_trials = 0.0f;
+
+    // Latency model state: steady-state CDM-replay-hit round wall-time (ms)
     float    round_ms[K_MAX + 1]  = {};
     uint32_t obs_count[K_MAX + 1] = {};
 
     // Last drafted round state (for calibration + latency update in accept())
     int64_t  last_draft_start_us = 0;
     int32_t  last_k              = 0;
+    int32_t  prev_executed_k     = -1;
     bool     last_single_seq     = false;
     float    last_conf[K_MAX]    = {};
 
-    // Adaptive drafter Markov early-stop cap (agx_set_dspark_active_drafts)
-    int32_t  draft_cap        = 0;
-    int32_t  below_cap_streak = 0;
-    float    k_star_ema       = 0.0f;
-    uint32_t n_rounds         = 0;
+    // Sticky regime width (also drives agx_set_dspark_active_drafts Markov early-stop cap)
+    int32_t  active_k      = 3;
+    int32_t  steady_rounds = 0;
+    uint32_t n_rounds      = 0;
+    bool     probed_high   = false;
+    int32_t  probe_rem     = 0;
 
     // Diagnostic stats (for SPC_DBG / LLAMA_DSPARK_PLANNER_DEBUG)
     uint32_t k_hist[K_MAX + 1] = {};
+    uint32_t n_switches        = 0;
 
     void reset(int32_t n_max_cfg) {
-        cal_acc  = 0.0f;
-        cal_pred = 0.0f;
+        cal_acc        = 0.0f;
+        cal_pred       = 0.0f;
+        seq_ema_acc    = 0.0f;
+        seq_ema_trials = 0.0f;
         std::memset(bin_acc,   0, sizeof(bin_acc));
         std::memset(bin_tot,   0, sizeof(bin_tot));
         std::memset(slot_acc,  0, sizeof(slot_acc));
@@ -1452,11 +1465,15 @@ struct dspark_width_planner {
 
         last_draft_start_us = 0;
         last_k              = 0;
+        prev_executed_k     = -1;
         last_single_seq     = false;
-        draft_cap           = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
-        below_cap_streak    = 0;
-        k_star_ema          = (float) draft_cap;
+        // Start at min(3, n_max_cfg) so prose pays zero M=8 warmup or CDM replay misses
+        active_k            = std::clamp<int32_t>(std::min<int32_t>(3, n_max_cfg), 1, K_MAX);
+        steady_rounds       = 0;
         n_rounds            = 0;
+        probed_high         = false;
+        probe_rem           = 0;
+        n_switches          = 0;
     }
 
     static int32_t bin_of(float c) {
@@ -1466,6 +1483,10 @@ struct dspark_width_planner {
             }
         }
         return N_BINS - 1;
+    }
+
+    float seq_p_hat() const {
+        return std::clamp((seq_ema_acc + 3.25f) / (seq_ema_trials + 5.0f), 0.15f, 0.98f);
     }
 
     float predict_bin_prob(float c) const {
@@ -1480,8 +1501,19 @@ struct dspark_width_planner {
     float predict_prob(int32_t slot, float c) const {
         const float p_bin  = predict_bin_prob(c);
         const int32_t s    = std::clamp<int32_t>(slot, 0, K_MAX - 1);
-        const float r_slot = std::clamp((slot_acc[s] + k_slot_prior_w) / (slot_pred[s] + k_slot_prior_w), 0.50f, 1.15f);
-        return std::clamp(p_bin * r_slot, 0.01f, 0.995f);
+        const float r_slot = std::clamp((slot_acc[s] + k_slot_prior_w) / (slot_pred[s] + k_slot_prior_w), 0.55f, 1.15f);
+        const float p_slot = std::clamp(p_bin * r_slot, 0.01f, 0.995f);
+        return std::clamp(0.75f * p_slot + 0.25f * seq_p_hat(), 0.02f, 0.995f);
+    }
+
+    static double expected_tokens_regime(int32_t k, float p_hat) {
+        double surv    = 1.0;
+        double exp_tok = 1.0;
+        for (int32_t j = 0; j < k; ++j) {
+            surv    *= (double) p_hat;
+            exp_tok += surv;
+        }
+        return exp_tok;
     }
 
     int32_t select_width(const float * raw_conf, int32_t n_avail, int32_t n_min) const {
@@ -1489,10 +1521,22 @@ struct dspark_width_planner {
         if (n_avail == 0) {
             return 0;
         }
+        // During a 2-round high-width latency probe, keep full width for a clean steady-state sample
+        if (probe_rem > 0) {
+            return n_avail;
+        }
+        // In narrow regimes (active_k <= 3), never panic-truncate on a single noisy round
+        // (avoids CDM replay thrashing; the regime controller handles 3 <-> 2 cleanly).
+        if (active_k <= 3) {
+            return n_avail;
+        }
 
-        // Baseline: k = 0 (skip drafting, 1 token in round_ms[0])
-        double  best_tps = 1.0 / (double) std::max(round_ms[0], 0.5f);
-        int32_t best_k   = 0;
+        // Wide regime (active_k >= 4): stay at n_avail (0 switch cost) unless a confidence cliff
+        // makes a smaller k >= 3 beat n_avail even after paying switch-out + switch-back (2 * k_switch_ms).
+        const int32_t k_lo = std::max<int32_t>(n_min, std::min<int32_t>(3, n_avail));
+
+        double  best_tps = -1.0;
+        int32_t best_k   = n_avail;
 
         double surv    = 1.0;
         double exp_tok = 1.0;
@@ -1500,25 +1544,15 @@ struct dspark_width_planner {
             const float p_i = predict_prob(k - 1, raw_conf[k - 1]);
             surv    *= (double) p_i;
             exp_tok += surv;
-            const double tps = exp_tok / (double) std::max(round_ms[k], 0.5f);
+            if (k < k_lo) {
+                continue;
+            }
+            const float sw_pen = (k != n_avail) ? (2.0f * k_switch_ms) : 0.0f;
+            const double tps   = exp_tok / (double) std::max(round_ms[k] + sw_pen, 0.5f);
             if (tps > best_tps) {
                 best_tps = tps;
                 best_k   = k;
             }
-        }
-
-        // If best_k == 0, note that the drafter already ran this round.
-        // Fall back to k = 1 when p[0] is non-trivial (or n_min > 0), so we still
-        // get calibration feedback and amortize the sunk drafter cost; only skip
-        // completely (k = 0) when n_min == 0 and p[0] is very low (< 0.12).
-        if (best_k == 0) {
-            if (n_min > 0) {
-                best_k = std::min<int32_t>(n_min, n_avail);
-            } else if (predict_prob(0, raw_conf[0]) >= 0.12f) {
-                best_k = 1;
-            }
-        } else if (best_k < n_min) {
-            best_k = std::min<int32_t>(n_min, n_avail);
         }
 
         return best_k;
@@ -1546,10 +1580,22 @@ struct dspark_width_planner {
             return;
         }
 
-        // 1. Update confidence calibration on all tested positions:
-        //    positions 0..n_acc-1 were accepted (1.0); if n_acc < k, position n_acc was rejected (0.0).
+        const bool is_switch = (prev_executed_k > 0 && k != prev_executed_k);
+        if (is_switch) {
+            n_switches++;
+            steady_rounds = 0;
+        } else {
+            steady_rounds++;
+        }
+        prev_executed_k = k;
+        n_rounds++;
+
+        // 1. Update confidence calibration + sequence-level geometric acceptance rate
         const int32_t n_acc    = std::clamp<int32_t>(n_accepted, 0, k);
         const int32_t n_tested = std::min<int32_t>(n_acc + 1, k);
+        seq_ema_acc    = k_seq_decay * seq_ema_acc    + (float) n_acc;
+        seq_ema_trials = k_seq_decay * seq_ema_trials + (float) n_tested;
+
         for (int32_t i = 0; i < n_tested; ++i) {
             const float c       = std::clamp(last_conf[i], 0.01f, 0.995f);
             const float outcome = (i < n_acc) ? 1.0f : 0.0f;
@@ -1564,25 +1610,23 @@ struct dspark_width_planner {
             slot_pred[i] = k_slot_decay * slot_pred[i] + p_bin;
         }
 
-        // 2. Update round latency model (single-sequence rounds only, outlier-filtered)
-        if (single_seq && t_start > 0 && t_now_us > t_start) {
+        // 2. Update steady-state round latency model (skip switch rounds so CDM replay misses don't pollute)
+        if (single_seq && !is_switch && t_start > 0 && t_now_us > t_start) {
             const float obs_ms = (float) (t_now_us - t_start) * 1e-3f;
             const float cur_ms = round_ms[k];
             if (obs_ms >= 1.0f && obs_ms <= 500.0f && (obs_count[k] == 0 || obs_ms <= 3.0f * cur_ms)) {
-                const float alpha = (obs_count[k] < 3) ? 0.35f : 0.15f;
+                const float alpha = (obs_count[k] == 0) ? 0.85f : ((obs_count[k] < 3) ? 0.40f : 0.15f);
                 const float delta = obs_ms - cur_ms;
                 round_ms[k] += alpha * delta;
                 obs_count[k]++;
 
-                // Distance-weighted coupled shift: unvisited nearby widths adapt immediately
-                // to context-length shifts (1k->32k) without distorting distant slopes;
-                // visited widths track gentle drift (0.02 * delta).
+                // Distance-weighted coupled shift for unvisited widths
                 for (int32_t j = 0; j <= K_MAX; ++j) {
                     if (j == k) {
                         continue;
                     }
-                    const float dist = (float) std::abs(j - k);
-                    const float c_alpha = (obs_count[j] == 0) ? (alpha / (1.0f + 0.75f * dist)) : 0.02f;
+                    const float dist    = (float) std::abs(j - k);
+                    const float c_alpha = (obs_count[j] == 0) ? (std::min(alpha, 0.40f) / (1.0f + 0.50f * dist)) : 0.02f;
                     round_ms[j] = std::max(1.0f, round_ms[j] + c_alpha * delta);
                 }
 
@@ -1600,38 +1644,51 @@ struct dspark_width_planner {
             }
         }
 
-        // 3. Update adaptive drafter Markov early-stop cap (agx_set_dspark_active_drafts)
-        n_rounds++;
-        k_star_ema = 0.85f * k_star_ema + 0.15f * (float) k;
+        // 3. Sticky regime update (minimizes CDM replay misses while adapting to Code vs Novel & hardware speed)
         const int32_t cap_max = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
-        const int32_t cap_min = std::min<int32_t>(cap_max, 2);
+        const float   p_hat   = seq_p_hat();
+        // Only allow stepping down below 3 when acceptance is genuinely low (< 0.45)
+        const int32_t k_lo    = std::min<int32_t>(cap_max, (p_hat < 0.45f) ? 2 : 3);
 
-        if (k >= draft_cap && draft_cap < cap_max && n_acc == k) {
-            // All drafted tokens were accepted at the ceiling: ramp up
-            draft_cap = std::min<int32_t>(cap_max, draft_cap + 1);
-            below_cap_streak = 0;
-        } else if (k < draft_cap) {
-            below_cap_streak++;
-            if (below_cap_streak >= 3 && draft_cap > cap_min) {
-                const int32_t floor_cap = std::max<int32_t>(cap_min, (int32_t) std::lround(k_star_ema));
-                if (draft_cap > floor_cap) {
-                    draft_cap--;
-                }
-                below_cap_streak = 0;
+        if (probe_rem > 0) {
+            probe_rem--;
+            if (probe_rem > 0) {
+                return; // complete 2-round probe (1 switch + 1 steady-state sample) before re-evaluating
             }
-        } else {
-            below_cap_streak = 0;
+        } else if (!probed_high && cap_max > active_k && n_rounds >= 6 && p_hat >= 0.82f) {
+            // Only probe cap_max if it could plausibly beat active_k under an optimistic fast-M8 slope
+            const float  opt_ms  = round_ms[active_k] + 1.5f * (float) (cap_max - active_k);
+            const double tps_cur = expected_tokens_regime(active_k, p_hat) / (double) std::max(round_ms[active_k], 0.5f);
+            const double tps_opt = expected_tokens_regime(cap_max,  p_hat) / (double) std::max(opt_ms, 0.5f);
+            if (tps_opt > tps_cur * (double) k_hyst_ratio) {
+                probed_high = true;
+                active_k    = cap_max;
+                probe_rem   = 2;
+                return;
+            }
+        } else if (steady_rounds < 6) {
+            return; // cooldown so CDM replay stays hot
+        }
+
+        const double tps_cur = expected_tokens_regime(active_k, p_hat) / (double) std::max(round_ms[active_k], 0.5f);
+        double  best_tps = tps_cur;
+        int32_t best_k   = active_k;
+        for (int32_t kc = k_lo; kc <= cap_max; ++kc) {
+            const double tps = expected_tokens_regime(kc, p_hat) / (double) std::max(round_ms[kc], 0.5f);
+            if (tps > best_tps) {
+                best_tps = tps;
+                best_k   = kc;
+            }
+        }
+        if (best_k != active_k && best_tps > tps_cur * (double) k_hyst_ratio) {
+            active_k      = best_k;
+            steady_rounds = 0;
         }
     }
 
-    // Effective drafter Markov cap for the upcoming round (includes periodic +1 probe every 16 rounds)
+    // Effective drafter Markov cap for the upcoming round
     int32_t get_draft_cap(int32_t n_max_cfg) const {
-        const int32_t cap_max = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
-        int32_t cap = std::clamp<int32_t>(draft_cap, 1, cap_max);
-        if (cap < cap_max && n_rounds > 0 && (n_rounds % 16u) == 0u) {
-            cap = std::min<int32_t>(cap_max, cap + 1);
-        }
-        return cap;
+        return std::clamp<int32_t>(active_k, 1, std::clamp<int32_t>(n_max_cfg, 1, K_MAX));
     }
 
     static float candidate_top1_prob(const llama_token_data_array * cur_p) {
@@ -2050,8 +2107,9 @@ public:
                 if (planner_debug && (planners[seq_id].n_rounds % 32u) == 0u) {
                     const auto & pl = planners[seq_id];
                     const float r_seq = (pl.cal_acc + 1.35f) / (pl.cal_pred + 1.50f);
-                    LOG_INF("dspark-planner seq=%d rnd=%u k*=%d cap=%d r_seq=%.3f ms=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] hist=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
-                            (int) seq_id, pl.n_rounds, (int) k_star, (int) pl.draft_cap, (double) r_seq,
+                    LOG_INF("dspark-planner seq=%d rnd=%u k*=%d act=%d sw=%u p_hat=%.3f r_seq=%.3f ms=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] hist=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+                            (int) seq_id, pl.n_rounds, (int) k_star, (int) pl.active_k, pl.n_switches,
+                            (double) pl.seq_p_hat(), (double) r_seq,
                             (double) pl.round_ms[0], (double) pl.round_ms[1], (double) pl.round_ms[2], (double) pl.round_ms[3],
                             (double) pl.round_ms[4], (double) pl.round_ms[5], (double) pl.round_ms[6], (double) pl.round_ms[7],
                             pl.k_hist[0], pl.k_hist[1], pl.k_hist[2], pl.k_hist[3],
