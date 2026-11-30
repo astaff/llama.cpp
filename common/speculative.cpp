@@ -1447,6 +1447,27 @@ struct dspark_width_planner {
         return mask;
     }
 
+    // Wave 55 DSpark Acceptance Yield & Planner bitmask (0x00 = exact 476147701 behavior):
+    //   Bit 0 (0x01): Unbiased decayed-prior seq_p_hat() (fixes permanent +3.25/+5.0 downward bias)
+    //   Bit 1 (0x02): 3-tier silicon-calibrated sticky regime {3, 5, 7} (removes p_hat>=0.85 ceiling)
+    //   Bit 2 (0x04): Bypass recovery grace + confirmation guard (stops Code 1k false k=0 lock-in)
+    //   Bit 3 (0x08): Proportional context-length latency scaling for unvisited widths (fixes 16k/32k round_ms[0]/7)
+    static uint32_t w55_dspark_mask() {
+        static const uint32_t mask = []() -> uint32_t {
+            const char * v = std::getenv("GGML_AGX_W55_DSPARK");
+            if (!v || !v[0]) {
+                return 0x0Fu;
+            }
+            return (uint32_t) std::strtoul(v, nullptr, 0);
+        }();
+        return mask;
+    }
+
+    static bool w55_unbiased_p_hat()   { return (w55_dspark_mask() & 0x01u) != 0u; }
+    static bool w55_multi_width()      { return (w55_dspark_mask() & 0x02u) != 0u; }
+    static bool w55_bypass_guard()     { return (w55_dspark_mask() & 0x04u) != 0u; }
+    static bool w55_prop_lat_scale()   { return (w55_dspark_mask() & 0x08u) != 0u; }
+
     static bool planner_v3_enabled() {
         return (w46_dspark_mask() & 0x1u) != 0u;
     }
@@ -1489,6 +1510,19 @@ struct dspark_width_planner {
         12.40f, 18.50f, 22.00f, 23.90f, 27.50f, 29.80f, 31.80f, 33.80f
     };
 
+    // Wave 55 silicon-calibrated priors (Wave 53 476147701 Suite A 1k F16 KV truth):
+    // M=1: 12.14, M=2: 19.51, M=4: 24.07, M=8: 33.97 (interpolated M=3,5,6,7).
+    static constexpr float k_v55_round_ms[8] = {
+        12.14f, 19.51f, 21.80f, 24.07f, 26.55f, 29.00f, 31.50f, 33.97f
+    };
+
+    static const float * active_priors() {
+        if (!planner_v3_enabled()) {
+            return k_default_round_ms;
+        }
+        return w55_multi_width() ? k_v55_round_ms : k_v3_round_ms;
+    }
+
     // Calibration state
     float cal_acc          = 0.0f;
     float cal_pred         = 0.0f;
@@ -1524,6 +1558,7 @@ struct dspark_width_planner {
     float    draft_ms_ema       = 2.50f;
     int32_t  bypass_rem         = 0;
     int32_t  bypass_len         = 8;
+    int32_t  bypass_grace       = 0;
     bool     last_was_bypass    = false;
     bool     probe_after_bypass = false;
     int64_t  last_bypass_us     = 0;
@@ -1536,8 +1571,14 @@ struct dspark_width_planner {
     void reset(int32_t n_max_cfg) {
         cal_acc        = 0.0f;
         cal_pred       = 0.0f;
-        seq_ema_acc    = 0.0f;
-        seq_ema_trials = 0.0f;
+        if (w55_unbiased_p_hat()) {
+            // Decayed prior: starts at 1.30 / 2.0 = 0.65 and decays naturally to zero bias
+            seq_ema_acc    = 1.30f;
+            seq_ema_trials = 2.00f;
+        } else {
+            seq_ema_acc    = 0.0f;
+            seq_ema_trials = 0.0f;
+        }
         std::memset(bin_acc,   0, sizeof(bin_acc));
         std::memset(bin_tot,   0, sizeof(bin_tot));
         std::memset(slot_acc,  0, sizeof(slot_acc));
@@ -1546,7 +1587,7 @@ struct dspark_width_planner {
         std::memset(last_conf, 0, sizeof(last_conf));
         std::memset(k_hist,    0, sizeof(k_hist));
 
-        const float * priors = planner_v3_enabled() ? k_v3_round_ms : k_default_round_ms;
+        const float * priors = active_priors();
         for (int32_t k = 0; k <= K_MAX; ++k) {
             if (k < 8) {
                 round_ms[k] = priors[k];
@@ -1569,6 +1610,7 @@ struct dspark_width_planner {
         draft_ms_ema        = 2.50f;
         bypass_rem          = 0;
         bypass_len          = 8;
+        bypass_grace        = 0;
         last_was_bypass     = false;
         probe_after_bypass  = false;
         last_bypass_us      = 0;
@@ -1625,6 +1667,9 @@ struct dspark_width_planner {
     }
 
     float seq_p_hat() const {
+        if (w55_unbiased_p_hat()) {
+            return std::clamp(seq_ema_acc / std::max(seq_ema_trials, 1e-3f), 0.15f, 0.98f);
+        }
         return std::clamp((seq_ema_acc + 3.25f) / (seq_ema_trials + 5.0f), 0.15f, 0.98f);
     }
 
@@ -1801,11 +1846,13 @@ struct dspark_width_planner {
         const bool skip_lat_sample = w49_lat_fix
             ? (is_switch || is_cold_k)
             : (planner_v3_enabled() ? is_switch : (m8_cache ? is_cold_k : is_switch));
-        const float * priors = planner_v3_enabled() ? k_v3_round_ms : k_default_round_ms;
+        const float * priors = active_priors();
+        auto prior_val = [&](int32_t j) -> float {
+            return (j < 8) ? priors[j] : (priors[7] + 2.0f * (float) (j - 7));
+        };
         auto prior_floor = [&](int32_t j) -> float {
             if (!w49_lat_fix) return 1.0f;
-            const float p = (j < 8) ? priors[j] : (priors[7] + 2.0f * (float) (j - 7));
-            return std::max(1.0f, 0.65f * p);
+            return std::max(1.0f, 0.65f * prior_val(j));
         };
         if (single_seq && !skip_lat_sample && t_start > 0 && t_now_us > t_start) {
             const float obs_ms = (float) (t_now_us - t_start) * 1e-3f;
@@ -1816,14 +1863,21 @@ struct dspark_width_planner {
                 round_ms[k] = std::max(prior_floor(k), round_ms[k] + alpha * delta);
                 obs_count[k]++;
 
-                // Distance-weighted coupled shift for unvisited widths
+                // Coupled shift for unvisited widths (W55 bit 3: proportional context-length scaling)
+                const float pk = std::max(prior_val(k), 1.0f);
                 for (int32_t j = 0; j <= K_MAX; ++j) {
                     if (j == k) {
                         continue;
                     }
-                    const float dist    = (float) std::abs(j - k);
-                    const float c_alpha = (obs_count[j] == 0) ? (std::min(alpha, 0.35f) / (1.0f + 0.50f * dist)) : 0.02f;
-                    round_ms[j] = std::max(prior_floor(j), round_ms[j] + c_alpha * delta);
+                    if (w55_prop_lat_scale()) {
+                        const float ratio   = std::clamp(prior_val(j) / pk, 0.45f, 1.65f);
+                        const float c_alpha = (obs_count[j] == 0) ? std::min(alpha, 0.55f) : 0.02f;
+                        round_ms[j] = std::max(prior_floor(j), round_ms[j] + c_alpha * delta * ratio);
+                    } else {
+                        const float dist    = (float) std::abs(j - k);
+                        const float c_alpha = (obs_count[j] == 0) ? (std::min(alpha, 0.35f) / (1.0f + 0.50f * dist)) : 0.02f;
+                        round_ms[j] = std::max(prior_floor(j), round_ms[j] + c_alpha * delta);
+                    }
                 }
 
                 // Enforce strict monotonicity round_ms[j] <= round_ms[j+1] - 0.05f around k
@@ -1856,31 +1910,102 @@ struct dspark_width_planner {
                 }
             }
             // True k=0 Plain M=1 bypass:
-            //   - Fast path for ultra-low-acceptance prose (p_hat < 0.35, n_rounds >= 4 -> bypass 16..24)
-            //   - Standard path for low-acceptance prose (p_hat < 0.44, n_rounds >= 8 -> bypass 10..18)
-            // Short hard prefixes on Code 1k/16k never trip false bypass; post-bypass probe with
-            // >= 2 accepted tokens exits bypass immediately!
-            const bool probe_recovered = probe_after_bypass && (n_acc >= 2);
-            const bool fast_prose_byp  = (n_rounds >= 4u && p_hat < 0.35f);
-            const bool std_prose_byp   = (n_rounds >= 8u && p_hat < 0.44f);
-            if (!probe_recovered && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * 1.04) {
-                bypass_rem         = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : bypass_len;
-                if ((w49_host_mask & 0x08u) != 0u) {
-                    bypass_len     = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 64 : 32);
-                } else {
-                    bypass_len     = std::min<int32_t>(bypass_rem + 4, fast_prose_byp ? 24 : 18);
+            //   - W55 Bit 2 (w55_bypass_guard): adds recovery grace window (4 rounds on n_acc>=2,
+            //     1 confirmation round on n_acc==1) so short hard prefixes on Code 1k/16k never
+            //     lock into exponential bypass while true prose (Novel 1k/4k, unseen_prose_1) still
+            //     hits full 16->32->64 bypass!
+            if (w55_bypass_guard()) {
+                const bool from_probe = probe_after_bypass;
+                probe_after_bypass = false;
+                if (from_probe && (n_acc >= 2 || n_acc >= active_k)) {
+                    bypass_grace = 4;
+                    bypass_len   = 10;
+                } else if (from_probe && n_acc == 1 && p_hat >= 0.35f) {
+                    bypass_grace = 1;
+                    bypass_len   = std::min<int32_t>(bypass_len, 12);
+                } else if (bypass_grace > 0) {
+                    bypass_grace--;
                 }
-                probe_after_bypass = true;
-                active_k           = k_mid;
-                steady_rounds      = 0;
+                const bool fast_prose_byp = (n_rounds >= 5u && p_hat < 0.28f);
+                const bool std_prose_byp  = (n_rounds >= 8u && p_hat < 0.44f);
+                if (bypass_grace == 0 && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * 1.04) {
+                    bypass_rem         = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : std::max<int32_t>(bypass_len, 10);
+                    if ((w49_host_mask & 0x08u) != 0u) {
+                        bypass_len     = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 64 : 32);
+                    } else {
+                        bypass_len     = std::min<int32_t>(bypass_rem + 4, fast_prose_byp ? 24 : 18);
+                    }
+                    probe_after_bypass = true;
+                    active_k           = k_mid;
+                    steady_rounds      = 0;
+                    return;
+                }
+                if (bypass_grace == 0) {
+                    bypass_len = 10;
+                }
+            } else {
+                const bool probe_recovered = probe_after_bypass && (n_acc >= 2);
+                const bool fast_prose_byp  = (n_rounds >= 4u && p_hat < 0.35f);
+                const bool std_prose_byp   = (n_rounds >= 8u && p_hat < 0.44f);
+                if (!probe_recovered && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * 1.04) {
+                    bypass_rem         = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : bypass_len;
+                    if ((w49_host_mask & 0x08u) != 0u) {
+                        bypass_len     = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 64 : 32);
+                    } else {
+                        bypass_len     = std::min<int32_t>(bypass_rem + 4, fast_prose_byp ? 24 : 18);
+                    }
+                    probe_after_bypass = true;
+                    active_k           = k_mid;
+                    steady_rounds      = 0;
+                    return;
+                }
+                bypass_len         = 10;
+                probe_after_bypass = false;
+            }
+
+            if (w55_multi_width()) {
+                // Wave 55 Bit 1: 3-tier silicon-calibrated sticky regime selector {k_mid=3, k_wide=5, cap_max=7}.
+                // Require n_rounds >= 6 and >= 6% throughput win to promote (amortizes ~20ms cold-M switch cost).
+                if (probe_rem > 0) {
+                    probe_rem--;
+                    if (probe_rem > 0) {
+                        return;
+                    }
+                } else if (n_rounds < 6u || steady_rounds < ((active_k > k_mid) ? 2 : 4)) {
+                    return;
+                }
+
+                const int32_t k_wide = std::min<int32_t>(5, cap_max);
+                const int32_t cands[3] = { k_mid, k_wide, cap_max };
+                const double  tps_cur  = expected_tokens_regime(active_k, p_hat) / (double) std::max(round_ms[active_k], 0.5f);
+                double        best_tps = tps_cur;
+                int32_t       best_k   = active_k;
+                for (int32_t ci = 0; ci < 3; ++ci) {
+                    const int32_t kc = cands[ci];
+                    if (kc == active_k) {
+                        continue;
+                    }
+                    const double tps_c = expected_tokens_regime(kc, p_hat) / (double) std::max(round_ms[kc], 0.5f);
+                    if (kc > active_k && active_k > k_mid && steady_rounds < 6) {
+                        continue; // Avoid double-promoting k=3 -> k=5 -> k=7 within a few rounds
+                    }
+                    const double hyst  = (kc < active_k) ? 1.02 : 1.06;
+                    if (tps_c > tps_cur * hyst && tps_c > best_tps) {
+                        best_tps = tps_c;
+                        best_k   = kc;
+                    }
+                }
+                if (best_k != active_k) {
+                    active_k      = best_k;
+                    steady_rounds = 0;
+                    if (best_k > k_mid && obs_count[best_k] == 0) {
+                        probe_rem = 2;
+                    }
+                }
                 return;
             }
-            bypass_len         = 10;
-            probe_after_bypass = false;
 
-            // Sticky 2-regime selector (k_mid=3 vs cap_max=7):
-            // Promote to cap_max ONLY when p_hat >= 0.85 && n_rounds >= 6 (preserves v3's
-            // Code 4k=104.5 / Code 8k=117.4 / Code 16k=92.4!), and step down fast (cooldown=2).
+            // Legacy Wave 46 sticky 2-regime selector (k_mid=3 vs cap_max=7):
             if (probe_rem > 0) {
                 probe_rem--;
                 if (probe_rem > 0) {
@@ -2424,12 +2549,12 @@ public:
                 planners[seq_id].record_draft(k_star, raw_conf, t_draft_start_us, single_seq);
                 adapt_n_draft_last[seq_id] = k_star;
 
-                if (planner_debug && (planners[seq_id].n_rounds % 32u) == 0u) {
+                if (planner_debug && ((planners[seq_id].n_rounds % 8u) == 0u || planners[seq_id].n_rounds <= 4u)) {
                     const auto & pl = planners[seq_id];
                     const float r_seq = (pl.cal_acc + 1.35f) / (pl.cal_pred + 1.50f);
-                    LOG_INF("dspark-planner seq=%d rnd=%u k*=%d act=%d sw=%u p_hat=%.3f r_seq=%.3f ms=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] hist=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+                    LOG_INF("dspark-planner seq=%d rnd=%u k*=%d act=%d sw=%u p_hat=%.3f r_seq=%.3f w55=0x%x ms=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] hist=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
                             (int) seq_id, pl.n_rounds, (int) k_star, (int) pl.active_k, pl.n_switches,
-                            (double) pl.seq_p_hat(), (double) r_seq,
+                            (double) pl.seq_p_hat(), (double) r_seq, (unsigned) dspark_width_planner::w55_dspark_mask(),
                             (double) pl.round_ms[0], (double) pl.round_ms[1], (double) pl.round_ms[2], (double) pl.round_ms[3],
                             (double) pl.round_ms[4], (double) pl.round_ms[5], (double) pl.round_ms[6], (double) pl.round_ms[7],
                             pl.k_hist[0], pl.k_hist[1], pl.k_hist[2], pl.k_hist[3],
