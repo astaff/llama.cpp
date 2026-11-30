@@ -2141,4 +2141,184 @@ void main() {
 }
 )GLSL";
 
+// ----------------------------------------------------------------------------
+// 7. Wave 56 Bit 0 (0x01): Direct-Reg ZERO-SRAM-K-Loop f32matmad8x8 NVFP4
+//    DSpark LM Head (M=5..8) + inline slot0_y_va direct routing
+//    - Grid: (ceil(N/64), 1, 1), Local: (128, 1, 1) (4 SGs x 16 rows = 64 rows/WG)
+//    - ZERO shared memory, ZERO barriers, exact agx_w55_nvfp4_wo_m28_mma_f16 pattern!
+// ----------------------------------------------------------------------------
+static const char * const k_glsl_w56_dspark_lm_nvfp4_m58_mma_f16 = R"GLSL(#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer BufU2R  { uvec2   v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1)  readonly  buffer BufU8R  { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer BufU4R  { uvec4   v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer BufF32W { float   v[]; };
+
+layout(push_constant) uniform PushArgs {
+    uint64_t w_va;
+    uint64_t x_va;
+    uint64_t y_va;
+    uint     M;
+    uint     N;
+    uint     K;
+    uint     x_stride;
+    uint     y_stride;
+    float    softcap;
+    float    inv_softcap;
+    uint     pad0;
+    uint64_t slot0_y_va;
+    uint     slot0_y_stride;
+    uint     slot0_blk_drafts;
+} pc;
+
+f16vec2 w56_e2m1_swar2(uint p) {
+    f16vec2 raw = unpackFloat2x16(0x38003800u + ((p & 0x00070007u) << 9u));
+    f16vec2 mag = min(raw, fma(raw, f16vec2(float16_t(2.0)), f16vec2(float16_t(-1.0))));
+    return unpackFloat2x16(packFloat2x16(mag) | ((p & 0x00080008u) << 12u));
+}
+
+float16_t w56_ue4m3_to_f16(uint u) {
+    uint u7 = u & 0x7Fu;
+    float16_t sub_v  = unpackFloat2x16(0x2400u | (u7 << 7u)).x - float16_t(0.015625);
+    float16_t norm_v = unpackFloat2x16(0x2000u + (u7 << 7u)).x;
+    float16_t val    = (u7 < 8u) ? sub_v : norm_v;
+    return (u == 0x7Fu) ? float16_t(0.0) : val;
+}
+
+void w56_lm_mma8_tile(
+    uvec2 q, float16_t sc, uvec4 bx0, uvec4 bx1,
+    inout coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc)
+{
+    const f16vec2 a0 = unpackFloat2x16(bx0.x), a1 = unpackFloat2x16(bx0.y);
+    const f16vec2 a2 = unpackFloat2x16(bx0.z), a3 = unpackFloat2x16(bx0.w);
+    const f16vec2 b0 = unpackFloat2x16(bx1.x), b1 = unpackFloat2x16(bx1.y);
+    const f16vec2 b2 = unpackFloat2x16(bx1.z), b3 = unpackFloat2x16(bx1.w);
+
+    {
+        const f16vec2 u0 = w56_e2m1_swar2(q.x) * sc;
+        const f16vec2 v0 = w56_e2m1_swar2(q.y) * sc;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+        ma0[0] = u0.x; ma0[1] = v0.x; mb0[0] = a0.x; mb0[1] = b0.x;
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        ma1[0] = u0.y; ma1[1] = v0.y; mb1[0] = a2.x; mb1[1] = b2.x;
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+    {
+        const f16vec2 u1 = w56_e2m1_swar2(q.x >> 4u) * sc;
+        const f16vec2 v1 = w56_e2m1_swar2(q.y >> 4u) * sc;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+        ma0[0] = u1.x; ma0[1] = v1.x; mb0[0] = a0.y; mb0[1] = b0.y;
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        ma1[0] = u1.y; ma1[1] = v1.y; mb1[0] = a2.y; mb1[1] = b2.y;
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+    {
+        const f16vec2 u2 = w56_e2m1_swar2(q.x >> 8u) * sc;
+        const f16vec2 v2 = w56_e2m1_swar2(q.y >> 8u) * sc;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+        ma0[0] = u2.x; ma0[1] = v2.x; mb0[0] = a1.x; mb0[1] = b1.x;
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        ma1[0] = u2.y; ma1[1] = v2.y; mb1[0] = a3.x; mb1[1] = b3.x;
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+    {
+        const f16vec2 u3 = w56_e2m1_swar2(q.x >> 12u) * sc;
+        const f16vec2 v3 = w56_e2m1_swar2(q.y >> 12u) * sc;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+        ma0[0] = u3.x; ma0[1] = v3.x; mb0[0] = a1.y; mb0[1] = b1.y;
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        ma1[0] = u3.y; ma1[1] = v3.y; mb1[0] = a3.y; mb1[1] = b3.y;
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+}
+
+void store_out(uint m, uint row, float v) {
+    if (m < pc.M) {
+        if (pc.slot0_y_va != 0ul && pc.slot0_blk_drafts > 1u && (m % pc.slot0_blk_drafts) == 0u) {
+            const uint blk = m / pc.slot0_blk_drafts;
+            BufF32W(pc.slot0_y_va).v[blk * pc.slot0_y_stride + row] = v;
+        } else {
+            BufF32W(pc.y_va).v[m * pc.y_stride + row] = v;
+        }
+    }
+}
+
+void main() {
+    const uint lane     = gl_SubgroupInvocationID;
+    const uint sg_id    = gl_SubgroupID;
+    const uint half_idx = gl_WorkGroupID.x * 4u + sg_id;
+    if (half_idx * 16u >= pc.N) return;
+
+    const uint fm       = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+    const uint fn       = ((lane & 1u) << 1u) | ((lane >> 1u) & 4u);
+    const uint fn2      = fn >> 1u;
+
+    const uint nb_k     = pc.K >> 6u;
+    const uint tn       = half_idx >> 1u;
+    const uint q2_0     = ((half_idx & 1u) << 6u) + (fm << 2u) + fn2;
+    const uint K8       = pc.x_stride >> 3u;
+    const uint m_max    = max(pc.M, 1u) - 1u;
+
+    uint64_t st_va  = pc.w_va + uint64_t(tn * nb_k) * 1152ul;
+    uint64_t d0_va  = st_va + uint64_t(q2_0);
+    uint64_t q0_va  = st_va + 128ul + uint64_t(q2_0) * 8ul;
+
+    BufU4R x_buf8   = BufU4R(pc.x_va);
+    uint   x0_idx   = min(fn,      m_max) * K8 + fm;
+    uint   x1_idx   = min(fn + 1u, m_max) * K8 + fm;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+    [[dont_unroll]] for (uint tk = 0u; tk < nb_k; ++tk) {
+        const uvec4 bx0 = x_buf8.v[x0_idx];
+        const uvec4 bx1 = x_buf8.v[x1_idx];
+
+        const float16_t sc0 = w56_ue4m3_to_f16(uint(BufU8R(d0_va).v[0]));
+        const uvec2     q0  = BufU2R(q0_va).v[0];
+        w56_lm_mma8_tile(q0, sc0, bx0, bx1, acc0);
+
+        const float16_t sc1 = w56_ue4m3_to_f16(uint(BufU8R(d0_va).v[32]));
+        const uvec2     q1  = BufU2R(q0_va).v[32];
+        w56_lm_mma8_tile(q1, sc1, bx0, bx1, acc1);
+
+        d0_va  += 1152ul;
+        q0_va  += 1152ul;
+        x0_idx += 8u;
+        x1_idx += 8u;
+    }
+
+    const uint r0 = half_idx * 16u + fm;
+    const uint r1 = r0 + 8u;
+    if (r0 < pc.N) {
+        store_out(fn,      r0, acc0[0]);
+        store_out(fn + 1u, r0, acc0[1]);
+    }
+    if (r1 < pc.N) {
+        store_out(fn,      r1, acc1[0]);
+        store_out(fn + 1u, r1, acc1[1]);
+    }
+}
+)GLSL";
+
 } // namespace

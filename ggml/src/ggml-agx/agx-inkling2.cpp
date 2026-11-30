@@ -2612,6 +2612,183 @@ void main() {
 }
 )GLSL";
 
+// Wave 56 Bit 0 (0x01): Direct-Reg ZERO-SRAM-K-Loop f32matmad8x8 NVFP4 LM Head + Softcap + Vocab Truncation (M=2..8)
+//   - Exact agx_w55_nvfp4_wo_m28_mma_f16 direct-reg MMA pattern, ZERO shared memory, ZERO barriers!
+//   - Grid: (ceil(N/64), 1, 1), Local: (128, 1, 1) (4 SGs x 16 rows = 64 rows/WG)
+static const char * k_glsl_w56_nvfp4_lm_softcap_m28_mma_f16 = R"GLSL(
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer BufU2R  { uvec2   v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1)  readonly  buffer BufU8R  { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer BufU4R  { uvec4   v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer BufF32W { float   v[]; };
+
+layout(push_constant, scalar) uniform PushArgs {
+    uint64_t w_va;
+    uint64_t x_va;
+    uint64_t y_va;
+    uint     M;
+    uint     N;
+    uint     K;
+    uint     x_stride;
+    uint     y_stride;
+    float    softcap;
+    float    inv_softcap;
+    uint     pad0;
+} pc;
+
+f16vec2 w56_e2m1_swar2(uint p) {
+    f16vec2 raw = unpackFloat2x16(0x38003800u + ((p & 0x00070007u) << 9u));
+    f16vec2 mag = min(raw, fma(raw, f16vec2(float16_t(2.0)), f16vec2(float16_t(-1.0))));
+    return unpackFloat2x16(packFloat2x16(mag) | ((p & 0x00080008u) << 12u));
+}
+
+float16_t w56_ue4m3_to_f16(uint u) {
+    uint u7 = u & 0x7Fu;
+    float16_t sub_v  = unpackFloat2x16(0x2400u | (u7 << 7u)).x - float16_t(0.015625);
+    float16_t norm_v = unpackFloat2x16(0x2000u + (u7 << 7u)).x;
+    float16_t val    = (u7 < 8u) ? sub_v : norm_v;
+    return (u == 0x7Fu) ? float16_t(0.0) : val;
+}
+
+void w56_lm_mma8_tile(
+    uvec2 q, float16_t sc, uvec4 bx0, uvec4 bx1,
+    inout coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc)
+{
+    const f16vec2 a0 = unpackFloat2x16(bx0.x), a1 = unpackFloat2x16(bx0.y);
+    const f16vec2 a2 = unpackFloat2x16(bx0.z), a3 = unpackFloat2x16(bx0.w);
+    const f16vec2 b0 = unpackFloat2x16(bx1.x), b1 = unpackFloat2x16(bx1.y);
+    const f16vec2 b2 = unpackFloat2x16(bx1.z), b3 = unpackFloat2x16(bx1.w);
+
+    {
+        const f16vec2 u0 = w56_e2m1_swar2(q.x) * sc;
+        const f16vec2 v0 = w56_e2m1_swar2(q.y) * sc;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+        ma0[0] = u0.x; ma0[1] = v0.x; mb0[0] = a0.x; mb0[1] = b0.x;
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        ma1[0] = u0.y; ma1[1] = v0.y; mb1[0] = a2.x; mb1[1] = b2.x;
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+    {
+        const f16vec2 u1 = w56_e2m1_swar2(q.x >> 4u) * sc;
+        const f16vec2 v1 = w56_e2m1_swar2(q.y >> 4u) * sc;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+        ma0[0] = u1.x; ma0[1] = v1.x; mb0[0] = a0.y; mb0[1] = b0.y;
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        ma1[0] = u1.y; ma1[1] = v1.y; mb1[0] = a2.y; mb1[1] = b2.y;
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+    {
+        const f16vec2 u2 = w56_e2m1_swar2(q.x >> 8u) * sc;
+        const f16vec2 v2 = w56_e2m1_swar2(q.y >> 8u) * sc;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+        ma0[0] = u2.x; ma0[1] = v2.x; mb0[0] = a1.x; mb0[1] = b1.x;
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        ma1[0] = u2.y; ma1[1] = v2.y; mb1[0] = a3.x; mb1[1] = b3.x;
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+    {
+        const f16vec2 u3 = w56_e2m1_swar2(q.x >> 12u) * sc;
+        const f16vec2 v3 = w56_e2m1_swar2(q.y >> 12u) * sc;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0, ma1;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+        ma0[0] = u3.x; ma0[1] = v3.x; mb0[0] = a1.y; mb0[1] = b1.y;
+        acc = coopMatMulAdd(ma0, mb0, acc);
+        ma1[0] = u3.y; ma1[1] = v3.y; mb1[0] = a3.y; mb1[1] = b3.y;
+        acc = coopMatMulAdd(ma1, mb1, acc);
+    }
+}
+
+void main() {
+    const uint lane     = gl_SubgroupInvocationID;
+    const uint sg_id    = gl_SubgroupID;
+    const uint half_idx = gl_WorkGroupID.x * 4u + sg_id;
+    if (half_idx * 16u >= pc.N) return;
+
+    const uint fm       = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+    const uint fn       = ((lane & 1u) << 1u) | ((lane >> 1u) & 4u);
+    const uint fn2      = fn >> 1u;
+
+    const uint nb_k     = pc.K >> 6u;
+    const uint tn       = half_idx >> 1u;
+    const uint q2_0     = ((half_idx & 1u) << 6u) + (fm << 2u) + fn2;
+    const uint K8       = pc.x_stride >> 3u;
+    const uint m_max    = max(pc.M, 1u) - 1u;
+
+    uint64_t st_va  = pc.w_va + uint64_t(tn * nb_k) * 1152ul;
+    uint64_t d0_va  = st_va + uint64_t(q2_0);
+    uint64_t q0_va  = st_va + 128ul + uint64_t(q2_0) * 8ul;
+
+    BufU4R x_buf8   = BufU4R(pc.x_va);
+    uint   x0_idx   = min(fn,      m_max) * K8 + fm;
+    uint   x1_idx   = min(fn + 1u, m_max) * K8 + fm;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+    [[dont_unroll]] for (uint tk = 0u; tk < nb_k; ++tk) {
+        const uvec4 bx0 = x_buf8.v[x0_idx];
+        const uvec4 bx1 = x_buf8.v[x1_idx];
+
+        const float16_t sc0 = w56_ue4m3_to_f16(uint(BufU8R(d0_va).v[0]));
+        const uvec2     q0  = BufU2R(q0_va).v[0];
+        w56_lm_mma8_tile(q0, sc0, bx0, bx1, acc0);
+
+        const float16_t sc1 = w56_ue4m3_to_f16(uint(BufU8R(d0_va).v[32]));
+        const uvec2     q1  = BufU2R(q0_va).v[32];
+        w56_lm_mma8_tile(q1, sc1, bx0, bx1, acc1);
+
+        d0_va  += 1152ul;
+        q0_va  += 1152ul;
+        x0_idx += 8u;
+        x1_idx += 8u;
+    }
+
+    BufF32W yb = BufF32W(pc.y_va);
+    const uint r0 = half_idx * 16u + fm;
+    const uint r1 = r0 + 8u;
+    if (fn < pc.M) {
+        float v0 = acc0[0];
+        float v1 = acc1[0];
+        if (pc.softcap > 0.0) {
+            v0 = pc.softcap * tanh(v0 * pc.inv_softcap);
+            v1 = pc.softcap * tanh(v1 * pc.inv_softcap);
+        }
+        if (r0 < pc.N) yb.v[fn * pc.y_stride + r0] = v0;
+        if (r1 < pc.N) yb.v[fn * pc.y_stride + r1] = v1;
+    }
+    if (fn + 1u < pc.M) {
+        float v0 = acc0[1];
+        float v1 = acc1[1];
+        if (pc.softcap > 0.0) {
+            v0 = pc.softcap * tanh(v0 * pc.inv_softcap);
+            v1 = pc.softcap * tanh(v1 * pc.inv_softcap);
+        }
+        if (r0 < pc.N) yb.v[(fn + 1u) * pc.y_stride + r0] = v0;
+        if (r1 < pc.N) yb.v[(fn + 1u) * pc.y_stride + r1] = v1;
+    }
+}
+)GLSL";
+
 // Wave 46 (Bit 3b): Full-block lane8 Q8_0_8BLK LM Head + Softcap (128T = 4 SGs = 16 rows/WG, 0 SRAM, 0 barriers, <=36 GPR32, ActSG=32)
 // Halves WGs (12,568 vs 25,136), halves d16 loads/unpacks/FP32 FMAs, uses uvec4 X loads + ping-pong prefetch + pointer increment.
 static const char * k_glsl_w46_q8_lm_softcap_m1_f16 = R"GLSL(
@@ -3097,6 +3274,8 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w52_nvfp4_wo_m4_f16         = nullptr;
     const agx_kernel * k_w52_nvfp4_wo_m8_f16         = nullptr;
     const agx_kernel * k_w55_nvfp4_wo_m28_mma_f16    = nullptr;
+    const agx_kernel * k_w56_nvfp4_lm_softcap_m28_mma_f16 = nullptr;
+    const agx_kernel * k_w56_dspark_lm_nvfp4_m58_mma_f16  = nullptr;
     const agx_kernel * k_w50_nvfp4_lm_softcap_m28_mma_f16 = nullptr;
     const agx_kernel * k_w15_greedy_argmax           = nullptr;
     const agx_kernel * k_w39_nvfp4_wo_m1_f16         = nullptr;
@@ -3539,6 +3718,10 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
         o_w55_mma.strict_zero_spill = true;
         eng->k_w55_nvfp4_wo_m28_mma_f16 = agx_compiler_compile_glsl(
             comp, "agx_w55_nvfp4_wo_m28_mma_f16", k_agx_w55_nvfp4_wo_m28_mma_f16_glsl, o_w55_mma);
+        eng->k_w56_nvfp4_lm_softcap_m28_mma_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w56_nvfp4_lm_softcap_m28_mma_f16", k_glsl_w56_nvfp4_lm_softcap_m28_mma_f16, o_w55_mma);
+        eng->k_w56_dspark_lm_nvfp4_m58_mma_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w56_dspark_lm_nvfp4_m58_mma_f16", k_glsl_w56_dspark_lm_nvfp4_m58_mma_f16, o_w55_mma);
 
         agx_compile_opts o_lm;
         o_lm.is_hot_kernel     = true;
@@ -7683,11 +7866,17 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         if (!agx_gemm_infer_weight_layout(G.output, &lm_layout)) return false;
         const bool lm_allow_m8 = true;
         const bool route_slot0 = (!mw.sample_from_anchor && G.final_out_va != 0ull && G.block_drafts >= 1u);
-        const agx_kernel * k_lm_nvfp4 = ((w51_mask & 0x01u) != 0u &&
-                                         lm_layout == AGX_WEIGHT_NVFP4_REPACKED &&
-                                         (D % 64u) == 0u && M >= 1u && M <= 4u)
-            ? eng->k_w51_dspark_lm_nvfp4_m4
-            : nullptr;
+        const bool use_w56_dspark_lm = ((agx_w56_fuse_mask() & 0x01u) != 0u &&
+                                        lm_layout == AGX_WEIGHT_NVFP4_REPACKED &&
+                                        (D % 64u) == 0u && M >= 5u && M <= 8u &&
+                                        eng->k_w56_dspark_lm_nvfp4_m58_mma_f16 != nullptr);
+        const agx_kernel * k_lm_nvfp4 = use_w56_dspark_lm
+            ? eng->k_w56_dspark_lm_nvfp4_m58_mma_f16
+            : (((w51_mask & 0x01u) != 0u &&
+                lm_layout == AGX_WEIGHT_NVFP4_REPACKED &&
+                (D % 64u) == 0u && M >= 1u && M <= 4u)
+               ? eng->k_w51_dspark_lm_nvfp4_m4
+               : nullptr);
         if (k_lm_nvfp4 != nullptr) {
             agx_w9_q8_gemv_m_push pc{};
             pc.w_va             = agx_tensor_gpu_va(G.output);
@@ -7701,7 +7890,8 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             pc.slot0_y_va       = route_slot0 ? G.final_out_va : 0ull;
             pc.slot0_y_stride   = route_slot0 ? (G.block_drafts * G.n_vocab) : 0u;
             pc.slot0_blk_drafts = route_slot0 ? G.block_drafts : 0u;
-            if (!agx_cdm_dispatch(stream, k_lm_nvfp4, (G.n_vocab + 31u) / 32u, 1u, 1u,
+            const uint32_t lm_gx = use_w56_dspark_lm ? ((G.n_vocab + 63u) / 64u) : ((G.n_vocab + 31u) / 32u);
+            if (!agx_cdm_dispatch(stream, k_lm_nvfp4, lm_gx, 1u, 1u,
                                   &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
@@ -9495,12 +9685,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             // Stage 1c (Fused W_o) + Stage 2a + FFN Loop Ctrl + Stage 2b (Router):
             // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=3)
             if (use_ctrl_bf16) {
+                const uint32_t w56_fuse = agx_w56_fuse_mask();
                 const uint64_t hm3_sync_va = ((M == 1u && hp.n_expert <= 128u) ||
-                                              (M >= 2u && M <= 8u && ((w52_nonmoe & 0x04u) != 0u)))
+                                              (M >= 2u && M <= 8u && (((w52_nonmoe & 0x04u) != 0u) || ((w56_fuse & 0x02u) != 0u))))
                                            ? eng->va_hm_sync : 0ull;
                 if (!agx_w17_hm3_dispatch(stream, &eng->w17_hm3, w5m_descs_gpu_va, v, M, P.has_loop,
                                           AGX_BARRIER_STRONG_USC, hm3_sync_va,
-                                          mk_profile ? &prof_hm3 : nullptr)) {
+                                          mk_profile ? &prof_hm3 : nullptr, hp.n_expert)) {
                     return false;
                 }
             } else {
@@ -9732,6 +9923,28 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             lpc.softcap     = hp.f_final_logit_softcapping;
             lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
             if (!agx_cdm_dispatch(stream, k_lm_fp4, (hp.n_vocab_unpadded + 63u) / 64u, 1u, 1u,
+                                  &lpc, sizeof(lpc), lm_final_bar)) {
+                return false;
+            }
+            ran_fused_lm_softcap = true;
+        } else if (G.n_out >= 2u && G.n_out <= 8u &&
+                   lm_layout == AGX_WEIGHT_NVFP4_REPACKED && lm_f16_ready &&
+                   (D % 64u) == 0u && ((agx_w56_fuse_mask() & 0x01u) != 0u) &&
+                   eng->k_w56_nvfp4_lm_softcap_m28_mma_f16 != nullptr &&
+                   G.result_output_va != 0ull) {
+            // Wave 56 Bit 0: Direct-Reg ZERO-SRAM-K-Loop f32matmad8x8 NVFP4 LM Head + Softcap + Vocab Truncation
+            agx_w50_nvfp4_mma_push lpc{};
+            lpc.w_va        = agx_tensor_gpu_va(W.output);
+            lpc.x_va        = lm_in_f16_va;
+            lpc.y_va        = G.result_output_va;
+            lpc.M           = G.n_out;
+            lpc.N           = hp.n_vocab_unpadded;
+            lpc.K           = D;
+            lpc.x_stride    = D;
+            lpc.y_stride    = hp.n_vocab_unpadded;
+            lpc.softcap     = hp.f_final_logit_softcapping;
+            lpc.inv_softcap = (hp.f_final_logit_softcapping > 0.0f) ? (1.0f / hp.f_final_logit_softcapping) : 0.0f;
+            if (!agx_cdm_dispatch(stream, eng->k_w56_nvfp4_lm_softcap_m28_mma_f16, (hp.n_vocab_unpadded + 63u) / 64u, 1u, 1u,
                                   &lpc, sizeof(lpc), lm_final_bar)) {
                 return false;
             }
