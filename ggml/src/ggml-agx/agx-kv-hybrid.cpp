@@ -521,6 +521,15 @@ static const agx_kernel * get_full_phase2_wide_kernel(agx_kv_hybrid_pool * pool,
     return pool->k_full_phase2_wide[hs];
 }
 
+static uint32_t w49_ppfa_mask() {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * env = std::getenv("GGML_AGX_W49_PPFA");
+        if (!env || !*env) return 0x03u; // 0x01=lean 1-pass FP16 RelBias + hoist Rcur + q_seq, 0x02=log2 exp2
+        return static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+    }();
+    return mask;
+}
+
 static const agx_kernel * get_full_prefill_kernel(agx_kv_hybrid_pool * pool,
                                                   agx_kv_dtype         k_dt,
                                                   agx_kv_dtype         v_dt,
@@ -536,11 +545,16 @@ static const agx_kernel * get_full_prefill_kernel(agx_kv_hybrid_pool * pool,
         ? pool->k_full_prefill_br32_inl[ik][iv]
         : ((pf_br == 32u) ? pool->k_full_prefill_br32[ik][iv] : pool->k_full_prefill[ik][iv]);
     if (!slot && pool->compiler) {
+        const uint32_t w49_m = use_inl ? w49_ppfa_mask() : 0u;
+        const bool w49_1p    = (w49_m & 0x01u) != 0u;
+        const bool w49_log2  = (w49_m & 0x02u) != 0u && w49_1p;
         agx_compile_opts opts;
         opts.defines.push_back("PASS_MODE=3");
         opts.defines.push_back("PF_BR=" + std::to_string(pf_br));
         if (use_inl) {
             opts.defines.push_back("INLINE_REL_MODE=1");
+            if (w49_1p)   opts.defines.push_back("W49_PPFA_MODE=1");
+            if (w49_log2) opts.defines.push_back("W49_PPFA_LOG2=1");
         }
         opts.defines.push_back("HEAD_DIM=128");
         opts.defines.push_back("KV_DTYPE_K=" + std::to_string(ik));
@@ -548,8 +562,11 @@ static const agx_kernel * get_full_prefill_kernel(agx_kv_hybrid_pool * pool,
         opts.defines.push_back("N_SG=8");
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
+        const std::string w49_tag = use_inl
+            ? (w49_1p ? (w49_log2 ? "_inl_w49v2l" : "_inl_w49v2") : "_inl")
+            : "";
         const std::string name = "fused_full_flash_prefill_w12_br" + std::to_string(pf_br)
-                               + (use_inl ? "_inl" : "")
+                               + w49_tag
                                + "_d128_k" + std::to_string(ik) + "_v" + std::to_string(iv);
         slot = agx_compiler_compile_file(
             pool->compiler, name.c_str(), "fused_full_flash_decode.comp", opts);

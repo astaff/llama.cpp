@@ -2404,6 +2404,13 @@ void pf_load_v_2x2tiles(uint64_t v_rva0, uint64_t v_rva1, uint d_sg_base, uint c
 #endif
 }
 
+#ifndef W49_PPFA_MODE
+#define W49_PPFA_MODE 0
+#endif
+#ifndef W49_PPFA_LOG2
+#define W49_PPFA_LOG2 0
+#endif
+
 float pf_compute_invl(bool valid, uint q_row, uint h_q, float M, float L) {
     float ms = 1.0f;
     if (valid) {
@@ -2412,8 +2419,14 @@ float pf_compute_invl(bool valid, uint q_row, uint h_q, float M, float L) {
         get_sink_info(q_row, h_q, has_sink, eff_sink);
         if (has_sink) {
             float vs = 1.0f;
+#if W49_PPFA_LOG2 == 1
+            const float eff_s2 = eff_sink * 1.4426950408889634f;
+            if (eff_s2 > M) { ms = (M > -1.0e30f) ? exp2(M - eff_s2) : 0.0f; }
+            else            { vs = exp2(eff_s2 - M); }
+#else
             if (eff_sink > M) { ms = (M > -1.0e30f) ? exp(M - eff_sink) : 0.0f; }
             else              { vs = exp(eff_sink - M); }
+#endif
             L = L * ms + vs;
         }
     }
@@ -2524,8 +2537,27 @@ float eval_inline_rel_dot(uint q_row, uint h_q, uint d_idx) {
             acc += BufF32(rva).d[r + 0u] * bv.x + BufF32(rva).d[r + 1u] * bv.y;
         }
     }
+#if W49_PPFA_LOG2 == 1
+    return acc * 1.4426950408889634f;
+#else
     return acc;
+#endif
 }
+#if W49_PPFA_MODE >= 1
+f16vec2 pf_load_rel_bias_pair(uint64_t bva, uint col, uint wtype) {
+    if (wtype == 0u) {
+        vec2 bf = vec2(BufF32(bva).d[col + 0u], BufF32(bva).d[col + 1u]);
+        return f16vec2(clamp(bf, vec2(-65504.0f), vec2(65504.0f)));
+    } else if (wtype == 1u) {
+        return unpackFloat2x16(BufU32(bva).d[col >> 1u]);
+    } else {
+        uint pk = BufU32(bva).d[col >> 1u];
+        vec2 bf = vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u),
+                       uintBitsToFloat(pk & 0xFFFF0000u));
+        return f16vec2(clamp(bf, vec2(-65504.0f), vec2(65504.0f)));
+    }
+}
+#endif
 #endif
 
 void main() {
@@ -2551,7 +2583,11 @@ void main() {
     // 1. Load Q[q0..q0+31, h_q, 0..127] * kq_scale -> packed XOR-swizzled sh_q[d * 16 + col_sw]
     //    Each iter loads coalesced vec4 for (ql_even, ql_odd) and packs 4 f16vec2 uints (exact 2 iters/thread!)
     const bool q_is_f16 = (pc.flags & FLAG_Q_F16) != 0u;
+#if INLINE_REL_MODE == 1 && W49_PPFA_LOG2 == 1
+    const float q_sc = pc.kq_scale * 1.4426950408889634f;
+#else
     const float q_sc = pc.kq_scale;
+#endif
     [[dont_unroll]] for (uint idx = tid; idx < 16u * 32u; idx += 256u) {
         const uint qp  = idx >> 5u;            // 0..15 (pair of Q rows)
         const uint ql0 = qp * 2u;
@@ -2586,11 +2622,61 @@ void main() {
         const int p = tok_ok ? BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q0 + lane] : -1073741824;
         const int pmin = subgroupMin(tok_ok ? p : 1073741824);
         const int pmax = subgroupMax(p);
+#if INLINE_REL_MODE == 1 && W49_PPFA_MODE >= 1
+        const bool q_is_seq = subgroupAll(!tok_ok || (p == pmin + int(lane)));
+        if (lane == 0u) {
+            sh_buf[512] = uint(pmin);
+            sh_buf[513] = uint(pmax);
+            sh_buf[514] = q_is_seq ? 1u : 0u;
+        }
+#else
         if (lane == 0u) {
             sh_buf[0] = uint(pmin);
             sh_buf[1] = uint(pmax);
         }
+#endif
     }
+
+#if INLINE_REL_MODE == 1 && W49_PPFA_MODE >= 1
+    // Wave 49: Load Rcur[q0..q0+31, h_q, 0..n_rel-1] ONCE in prologue into sh_buf[0..511]
+    // (disjoint from sh_buf[512..514]) and hoist into 4 scalar GPRs per thread after the
+    // existing prologue barrier! Eliminates 16x-288x global DRAM reloads + 2 barriers/tile!
+    if (has_inline_rel && tid < 128u) {
+        const uint n_rel = pc.page_v_off_B;
+        const uint qp_i  = tid >> 3u;        // 0..15
+        const uint r_c4  = (tid & 7u) << 2u; // 0, 4, ..., 28
+        f16vec4 rv0 = f16vec4(float16_t(0.0));
+        f16vec4 rv1 = f16vec4(float16_t(0.0));
+        if (r_c4 < n_rel) {
+            const uint ql0 = qp_i * 2u;
+#if W49_PPFA_LOG2 == 1
+            const float r_sc = 1.4426950408889634f;
+#else
+            const float r_sc = 1.0f;
+#endif
+            if (q0 + ql0 < pc.n_tokens) {
+                const uint64_t rva = pc.pos_kv_va
+                    + uint64_t((q0 + ql0) * pc.n_head_q + h_q) * uint64_t(n_rel) * 4ul;
+                BufF32 rb = BufF32(rva);
+                vec4 rf = vec4(rb.d[r_c4 + 0u], rb.d[r_c4 + 1u], rb.d[r_c4 + 2u], rb.d[r_c4 + 3u]) * r_sc;
+                rv0 = f16vec4(clamp(rf, vec4(-65504.0f), vec4(65504.0f)));
+            }
+            if (q0 + ql0 + 1u < pc.n_tokens) {
+                const uint64_t rva = pc.pos_kv_va
+                    + uint64_t((q0 + ql0 + 1u) * pc.n_head_q + h_q) * uint64_t(n_rel) * 4ul;
+                BufF32 rb = BufF32(rva);
+                vec4 rf = vec4(rb.d[r_c4 + 0u], rb.d[r_c4 + 1u], rb.d[r_c4 + 2u], rb.d[r_c4 + 3u]) * r_sc;
+                rv1 = f16vec4(clamp(rf, vec4(-65504.0f), vec4(65504.0f)));
+            }
+        }
+        const uint sw_a = qp_i ^ ((r_c4 & 4u) << 1u);
+        const uint sw_b = sw_a ^ 4u;
+        sh_buf[(r_c4 + 0u) * 16u + sw_a] = packFloat2x16(f16vec2(rv0.x, rv1.x));
+        sh_buf[(r_c4 + 1u) * 16u + sw_a] = packFloat2x16(f16vec2(rv0.y, rv1.y));
+        sh_buf[(r_c4 + 2u) * 16u + sw_b] = packFloat2x16(f16vec2(rv0.z, rv1.z));
+        sh_buf[(r_c4 + 3u) * 16u + sw_b] = packFloat2x16(f16vec2(rv0.w, rv1.w));
+    }
+#endif
 
     uint kv_beg = 0u;
     uint kv_end = pc.n_kv;
@@ -2608,8 +2694,26 @@ void main() {
 
     barrier();
 
+#if INLINE_REL_MODE == 1 && W49_PPFA_MODE >= 1
+    const int  q_pmin = has_banded ? int(sh_buf[512]) : 1073741824;
+    const int  q_pmax = has_banded ? int(sh_buf[513]) : -1073741824;
+    const bool q_seq  = has_banded && (sh_buf[514] != 0u);
+    uint rcur0 = 0u;
+    uint rcur1 = 0u;
+    uint rcur2 = 0u;
+    uint rcur3 = 0u;
+    if (has_inline_rel) {
+        const uint r_qcol  = ((cm_c >> 1u) ^ q_sw) ^ ((sg & 3u) * 4u);
+        const uint n_rel_p = pc.page_v_off_B;
+        if ( 0u + cm_r < n_rel_p) rcur0 = sh_buf[( 0u + cm_r) * 16u + r_qcol];
+        if ( 8u + cm_r < n_rel_p) rcur1 = sh_buf[( 8u + cm_r) * 16u + r_qcol];
+        if (16u + cm_r < n_rel_p) rcur2 = sh_buf[(16u + cm_r) * 16u + r_qcol];
+        if (24u + cm_r < n_rel_p) rcur3 = sh_buf[(24u + cm_r) * 16u + r_qcol];
+    }
+#else
     const int q_pmin = has_banded ? int(sh_buf[0]) : 1073741824;
     const int q_pmax = has_banded ? int(sh_buf[1]) : -1073741824;
+#endif
     // Defer releasing sh_buf[0..1] via prev_sh_live = has_banded (overlaps behind Phase 1 K*Q^T!)
 
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> OfMat[PF_Q_TILES][2];
@@ -2738,9 +2842,15 @@ void main() {
             const float rmax  = subgroupMax(max(s0, s1));
             const float m_old = Mf[r];
             const float m_new = max(m_old, rmax);
+#if INLINE_REL_MODE == 1 && W49_PPFA_LOG2 == 1
+            const float eM    = (m_old > -1.0e30f) ? exp2(m_old - m_new) : 0.0f;
+            const float p0    = exp2(s0 - m_new);
+            const float p1    = exp2(s1 - m_new);
+#else
             const float eM    = (m_old > -1.0e30f) ? exp(m_old - m_new) : 0.0f;
             const float p0    = exp(s0 - m_new);
             const float p1    = exp(s1 - m_new);
+#endif
 
             Mf[r] = m_new;
             Lf[r] = Lf[r] * eM + subgroupAdd(p0 + p1);
@@ -2857,13 +2967,18 @@ void main() {
                     d_lo = max(0, q_pmin - tmax);
                     d_hi = min(rel_lim - 1, q_pmax - tmin);
                     if (d_lo <= d_hi) {
+#if W49_PPFA_MODE >= 1
+                        use_inline_mma = has_inline_rel && (d_hi - d_lo < 128);
+#else
                         use_inline_mma = has_inline_rel && (d_hi - d_lo < 96);
+#endif
                         need_p2_rel    = !use_inline_mma;
                     }
                 }
             }
         }
 
+#if W49_PPFA_MODE == 0
         // Load Rcur into sh_buf[0..511] BEFORE SfMat[4] becomes live (keeps peak GPRs <= 96!)
         if (use_inline_mma) {
             if (prev_sh_live) {
@@ -2902,6 +3017,7 @@ void main() {
             }
             barrier();
         }
+#endif
 #else
         if (has_banded) {
             const uint b64 = kv0 >> 6u;
@@ -2911,13 +3027,89 @@ void main() {
         }
 #endif
 
+#if INLINE_REL_MODE == 1 && W49_PPFA_MODE >= 1
+        // Wave 49 Lean 1-Pass Packed-FP16 Inline RelBias using hoisted rcur0..3 BEFORE SfMat[4] is live!
+        // Single-loop r8 (3-mux ternary on scalar rcur0..3 -> 0 spills, compact I-cache, low GPR32),
+        // 128x16 u32 sh_buf[0..2047] (32/32 bank bijection), 5 WG barriers/tile (down from 8)!
+        if (use_inline_mma) {
+            if (prev_sh_live) {
+                barrier();
+                prev_sh_live = false;
+            }
+            const uint n_rel  = pc.page_v_off_B;
+            const uint wtype  = pc.page_ks_off_B;
+            const uint n_r8   = (n_rel + 7u) >> 3u;
+            const uint n_dt   = (uint(d_hi - d_lo) + 16u) >> 4u; // 1..8 (16 d-rows/iter across 2 half-WGs)
+            const uint r_sg_d = sg >> 2u;
+            const uint q_pair = ((sg & 3u) * 8u + cm_c) >> 1u;   // 0..15
+
+            [[dont_unroll]] for (uint dt = 0u; dt < n_dt; ++dt) {
+                const uint d_loc = dt * 16u + r_sg_d * 8u + cm_r;
+                const uint d_idx = uint(d_lo) + d_loc;
+                const bool d_ok  = d_idx <= uint(d_hi);
+                const uint64_t bva = pc.rel_table_va + uint64_t(d_idx) * uint64_t(pc.page_vs_off_B);
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> RbAcc =
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+
+                [[dont_unroll]] for (uint ri = 0u; ri < n_r8; ++ri) {
+                    const uint rcur_u = (ri == 0u) ? rcur0 : ((ri == 1u) ? rcur1 : ((ri == 2u) ? rcur2 : rcur3));
+                    f16vec2 rqp = unpackFloat2x16(rcur_u);
+                    coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Rm;
+                    Rm[0] = rqp.x; Rm[1] = rqp.y;
+
+                    const uint col = (ri << 3u) + cm_c;
+                    f16vec2 bv = (d_ok && col < n_rel) ? pf_load_rel_bias_pair(bva, col, wtype) : f16vec2(float16_t(0.0));
+                    coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Bm;
+                    Bm[0] = bv.x; Bm[1] = bv.y;
+                    RbAcc = coopMatMulAdd(Bm, Rm, RbAcc);
+                }
+
+                const uint sw_rb = (d_loc & 6u) << 1u;
+                sh_buf[d_loc * 16u + (q_pair ^ sw_rb)] =
+                    packFloat2x16(f16vec2(clamp(vec2(RbAcc[0], RbAcc[1]), vec2(-65504.0f), vec2(65504.0f))));
+            }
+            barrier();
+        }
+#endif
+
         // Phase 1: S^T = [S_rel^T +] K * Q^T (Zero K SRAM! 16 MMAs per 4 global K loads -> 2x AI vs Br=16!)
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> SfMat[PF_Q_TILES];
         [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
             SfMat[m] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
         }
 
-#if INLINE_REL_MODE == 1
+#if INLINE_REL_MODE == 1 && W49_PPFA_MODE >= 1
+        if (use_inline_mma) {
+            const uint kv_idx_r = kv0 + sg * 8u + cm_r;
+            if (kv_idx_r < pc.n_kv) {
+                const int  kp_k        = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv_idx_r];
+                const uint d_span      = uint(d_hi - d_lo);
+                const uint q_pair_base = cm_c >> 1u;
+                [[unroll]] for (uint m = 0u; m < PF_Q_TILES; ++m) {
+                    const uint ql0 = m * 8u + cm_c;
+                    const uint qp  = m * 4u + q_pair_base;
+                    if (q0 + ql0 < pc.n_tokens) {
+                        const int  d0  = (q_seq ? (q_pmin + int(ql0)) : BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q0 + ql0]) - kp_k;
+                        const uint dl0 = uint(d0 - d_lo);
+                        if (d0 >= d_lo && dl0 <= d_span) {
+                            const uint sw0 = (dl0 & 6u) << 1u;
+                            SfMat[m][0] = float(unpackFloat2x16(sh_buf[dl0 * 16u + (qp ^ sw0)]).x);
+                        }
+                    }
+                    const uint ql1 = ql0 + 1u;
+                    if (q0 + ql1 < pc.n_tokens) {
+                        const int  d1  = (q_seq ? (q_pmin + int(ql1)) : BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q0 + ql1]) - kp_k;
+                        const uint dl1 = uint(d1 - d_lo);
+                        if (d1 >= d_lo && dl1 <= d_span) {
+                            const uint sw1 = (dl1 & 6u) << 1u;
+                            SfMat[m][1] = float(unpackFloat2x16(sh_buf[dl1 * 16u + (qp ^ sw1)]).y);
+                        }
+                    }
+                }
+            }
+            prev_sh_live = true;
+        }
+#elif INLINE_REL_MODE == 1
         // Wave 12 Tile-Local 2-Pass Exact-FP32 8x8 MMA Inline RelBias (BF16 RelBias[48x32] x Rcur[32x32]^T):
         if (use_inline_mma) {
             const uint n_rel    = pc.page_v_off_B;
@@ -3111,7 +3303,11 @@ void main() {
                 }
                 if (need_p2_rel) {
                     const int rel_lim2 = int(min(pc.n_rel_extent, pc.rel_table_len));
+#if INLINE_REL_MODE == 1 && W49_PPFA_MODE >= 1
+                    const int qp = q_seq ? (q_pmin + int(rl)) : BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q_row];
+#else
                     const int qp = BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + q_row];
+#endif
                     const int d0 = qp - kp0;
                     const int d1 = qp - kp1;
 #if INLINE_REL_MODE == 1
@@ -3136,9 +3332,15 @@ void main() {
             const float rmax  = subgroupMax(max(s0, s1));
             const float m_old = Mf[r];
             const float m_new = max(m_old, rmax);
+#if INLINE_REL_MODE == 1 && W49_PPFA_LOG2 == 1
+            const float eM    = (m_old > -1.0e30f) ? exp2(m_old - m_new) : 0.0f;
+            const float p0    = (ok0 && s0 > -1.0e30f) ? exp2(s0 - m_new) : 0.0f;
+            const float p1    = (ok1 && s1 > -1.0e30f) ? exp2(s1 - m_new) : 0.0f;
+#else
             const float eM    = (m_old > -1.0e30f) ? exp(m_old - m_new) : 0.0f;
             const float p0    = (ok0 && s0 > -1.0e30f) ? exp(s0 - m_new) : 0.0f;
             const float p1    = (ok1 && s1 > -1.0e30f) ? exp(s1 - m_new) : 0.0f;
+#endif
 
             Mf[r] = m_new;
             Lf[r] = Lf[r] * eM + subgroupAdd(p0 + p1);
@@ -3544,9 +3746,15 @@ void main() {
             const float rmax  = subgroupMax(max(s0, s1));
             const float m_old = Mf[r];
             const float m_new = max(m_old, rmax);
+#if INLINE_REL_MODE == 1 && W49_PPFA_LOG2 == 1
+            const float eM    = (m_old > -1.0e30f) ? exp2(m_old - m_new) : 0.0f;
+            const float p0    = (ok0 && s0 > -1.0e30f) ? exp2(s0 - m_new) : 0.0f;
+            const float p1    = (ok1 && s1 > -1.0e30f) ? exp2(s1 - m_new) : 0.0f;
+#else
             const float eM    = (m_old > -1.0e30f) ? exp(m_old - m_new) : 0.0f;
             const float p0    = (ok0 && s0 > -1.0e30f) ? exp(s0 - m_new) : 0.0f;
             const float p1    = (ok1 && s1 > -1.0e30f) ? exp(s1 - m_new) : 0.0f;
+#endif
 
             Mf[r] = m_new;
             Lf[r] = Lf[r] * eM + subgroupAdd(p0 + p1);
