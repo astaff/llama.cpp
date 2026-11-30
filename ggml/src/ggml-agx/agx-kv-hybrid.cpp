@@ -370,6 +370,27 @@ static uint32_t w44_fa_mode() {
     return mode;
 }
 
+// Wave 45 FA A/B env toggle (`GGML_AGX_W45_FA`, default 0x0F):
+//   0x00     : exact Wave 44 baseline (A/B reference)
+//   bit  0   : 0x01 = Wave 45 lean ActSG=32 M1_TK=6 (3-lane parallel SWA mask + 3x2 half-tile +
+//                     split vec2 K/V unpack + deferred b_rt_va + 32-bit Q8_0 KV load + 2-pass FP2 @ d<=256) [default ON]
+//   bit  1   : 0x02 = Wave 45 8-SG 2-pass parallel-subgroup-max p2wide_w45 (P2_WIDE=2, 0 exp() in 8-SG loop!) [default ON]
+//   bits 2..3: W45 splits profile override:
+//              0x00 = exact W44 high-occ (10/15/40/40/45/50/50/80/100, d16384=80)
+//              0x04 = ActSG=32 wave-exact (10/15/50/50/50/60/80/100/120, d1024=50/d4096=50/d16384=100)
+//              0x08 = d16384=100 only (10/15/40/40/45/50/50/100/120)
+//              0x0C = Wave 45 optimal (10/15/40/40/60/60/80/120/120: d1024=40, d4096=60, d16384=120!) [default]
+static uint32_t w45_fa_mode() {
+    static const uint32_t mode = []() -> uint32_t {
+        const char * env = std::getenv("GGML_AGX_W45_FA");
+        if (!env || !*env) {
+            return 0x0Fu;
+        }
+        return static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+    }();
+    return mode;
+}
+
 static const agx_kernel * get_full_phase1_m1_tk4_kernel(agx_kv_hybrid_pool * pool,
                                                         agx_kv_dtype         k_dt,
                                                         agx_kv_dtype         v_dt,
@@ -384,8 +405,10 @@ static const agx_kernel * get_full_phase1_m1_tk4_kernel(agx_kv_hybrid_pool * poo
         ? pool->k_full_phase1_m1_fp2[spec][ik][iv]
         : pool->k_full_phase1_m1_tk4[spec][ik][iv];
     if (!slot && pool->compiler) {
-        const uint32_t mode  = w44_fa_mode();
-        const uint32_t m1_sb = (!fused_p2 && ((mode & 2u) != 0u)) ? 1u : 0u;
+        const uint32_t mode     = w44_fa_mode();
+        const uint32_t w45_mode = w45_fa_mode();
+        const uint32_t w45_lean = ((w45_mode & 1u) != 0u) ? 1u : 0u;
+        const uint32_t m1_sb    = (((!fused_p2) || (w45_lean != 0u)) && ((mode & 2u) != 0u)) ? 1u : 0u;
 
         agx_compile_opts opts;
         opts.defines.push_back("PASS_MODE=0");
@@ -394,6 +417,7 @@ static const agx_kernel * get_full_phase1_m1_tk4_kernel(agx_kv_hybrid_pool * poo
         opts.defines.push_back("M1_TK=6");
         opts.defines.push_back("M1_SB=" + std::to_string(m1_sb));
         opts.defines.push_back("M1_SPEC=" + std::to_string(spec));
+        opts.defines.push_back("M1_W45_LEAN=" + std::to_string(w45_lean));
         opts.defines.push_back("M1_FUSED_P2=" + std::to_string(fused_p2 ? 1u : 0u));
         opts.defines.push_back("HEAD_DIM=128");
         opts.defines.push_back("KV_DTYPE_K=" + std::to_string(ik));
@@ -401,8 +425,9 @@ static const agx_kernel * get_full_phase1_m1_tk4_kernel(agx_kv_hybrid_pool * poo
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
         const std::string stag = (spec == 1u) ? "_swam" : ((spec == 2u) ? "_glbs" : "");
+        const std::string ltag = w45_lean ? "_w45v2" : "";
         const std::string name = std::string("fused_full_flash_decode_m1tk6")
-                               + (m1_sb ? "sb" : "db") + stag + (fused_p2 ? "_fp2" : "_s132")
+                               + (m1_sb ? "sb" : "db") + stag + ltag + (fused_p2 ? "_fp2" : "_s132")
                                + "_d128_k" + std::to_string(ik) + "_v" + std::to_string(iv);
         slot = agx_compiler_compile_file(
             pool->compiler, name.c_str(), "fused_full_flash_decode.comp", opts);
@@ -464,13 +489,16 @@ static const agx_kernel * get_full_phase2_wide_kernel(agx_kv_hybrid_pool * pool,
         return nullptr;
     }
     if (!pool->k_full_phase2_wide[hs] && pool->compiler) {
+        const bool w45_p2 = ((w45_fa_mode() & 2u) != 0u);
         agx_compile_opts opts;
         opts.defines.push_back("PASS_MODE=1");
-        opts.defines.push_back("P2_WIDE=1");
+        opts.defines.push_back(w45_p2 ? "P2_WIDE=2" : "P2_WIDE=1");
         opts.defines.push_back("HEAD_DIM=" + std::to_string(head_dim));
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
-        const std::string name = "fused_full_flash_decode_p2wide_w44v4_s132_d" + std::to_string(head_dim);
+        const std::string name = std::string(w45_p2
+            ? "fused_full_flash_decode_p2wide_w45_s132_d"
+            : "fused_full_flash_decode_p2wide_w44v4_s132_d") + std::to_string(head_dim);
         pool->k_full_phase2_wide[hs] = agx_compiler_compile_file(
             pool->compiler, name.c_str(), "fused_full_flash_decode.comp", opts);
     }
@@ -1069,21 +1097,55 @@ bool agx_kv_hybrid_m1_tk4_enabled() {
 
 static uint32_t choose_m1_tk4_splits(uint32_t n_kv, uint32_t n_head_kv) {
     // Target exact multiples of 40 cores on M4 Max (n_head_kv=8 -> multiples of 5 splits -> ZERO tail wave!)
+    const uint32_t w45_sp  = (w45_fa_mode() >> 2u) & 3u;
     const uint32_t sp_prof = (w44_fa_mode() >> 3u) & 3u;
     uint32_t target_wgs = 80u;
-    if (sp_prof == 1u) {
-        // ActSG=32 Wave-Matched (default): 6/8/9 WGs/core @ d1024/d4096/d16384 (1.0 full wave @ d16384!)
-        if      (n_kv <= 256u)   target_wgs =  40u; //  5 splits @ Hkv=8 ( 40 WGs = 1.0 WG/core)
-        else if (n_kv <= 512u)   target_wgs =  80u; // 10 splits @ Hkv=8 ( 80 WGs = 2.0 WGs/core)
-        else if (n_kv <= 1088u)  target_wgs = 240u; // 30 splits @ Hkv=8 (240 WGs = 6.0 WGs/core)
-        else if (n_kv <= 2048u)  target_wgs = 240u; // 30 splits @ Hkv=8 (240 WGs = 6.0 WGs/core)
-        else if (n_kv <= 4096u)  target_wgs = 320u; // 40 splits @ Hkv=8 (320 WGs = 8.0 WGs/core)
-        else if (n_kv <= 8192u)  target_wgs = 320u; // 40 splits @ Hkv=8 (320 WGs = 8.0 WGs/core)
-        else if (n_kv <= 16384u) target_wgs = 360u; // 45 splits @ Hkv=8 (360 WGs = 9.0 WGs/core)
-        else if (n_kv <= 32768u) target_wgs = 480u; // 60 splits @ Hkv=8 (480 WGs = 12.0 WGs/core)
-        else                     target_wgs = 640u; // 80 splits @ Hkv=8
+    if (w45_sp == 1u) {
+        // Wave 45 ActSG=32 wave-exact: 10 WGs/core (50 splits) @ d1024/d4096, 20 WGs/core (100 splits) @ d16384!
+        if      (n_kv <= 256u)   target_wgs =  80u; //  10 splits
+        else if (n_kv <= 512u)   target_wgs = 120u; //  15 splits
+        else if (n_kv <= 1088u)  target_wgs = 400u; //  50 splits (10 WGs/core = 1.0 wave)
+        else if (n_kv <= 2048u)  target_wgs = 400u; //  50 splits
+        else if (n_kv <= 4096u)  target_wgs = 400u; //  50 splits (10 WGs/core = 1.0 wave)
+        else if (n_kv <= 8192u)  target_wgs = 480u; //  60 splits (12 WGs/core)
+        else if (n_kv <= 16384u) target_wgs = 640u; //  80 splits (16 WGs/core)
+        else if (n_kv <= 32768u) target_wgs = 800u; // 100 splits (20 WGs/core = 2.0 waves!)
+        else                     target_wgs = 960u; // 120 splits
+    } else if (w45_sp == 2u) {
+        // Wave 45 d16384=100 only (keeps d1024=40, d4096=50 identical to W44!)
+        if      (n_kv <= 256u)   target_wgs =  80u; //  10 splits
+        else if (n_kv <= 512u)   target_wgs = 120u; //  15 splits
+        else if (n_kv <= 1088u)  target_wgs = 320u; //  40 splits
+        else if (n_kv <= 2048u)  target_wgs = 320u; //  40 splits
+        else if (n_kv <= 4096u)  target_wgs = 360u; //  45 splits
+        else if (n_kv <= 8192u)  target_wgs = 400u; //  50 splits
+        else if (n_kv <= 16384u) target_wgs = 400u; //  50 splits
+        else if (n_kv <= 32768u) target_wgs = 800u; // 100 splits (20 WGs/core = 2.0 waves!)
+        else                     target_wgs = 960u; // 120 splits
+    } else if (w45_sp == 3u) {
+        // Wave 45 optimal (d1024=40, d4096=60, d16384=120)
+        if      (n_kv <= 256u)   target_wgs =  80u; //  10 splits
+        else if (n_kv <= 512u)   target_wgs = 120u; //  15 splits
+        else if (n_kv <= 1088u)  target_wgs = 320u; //  40 splits (exact 0x03 d1024 winner!)
+        else if (n_kv <= 2048u)  target_wgs = 320u; //  40 splits
+        else if (n_kv <= 4096u)  target_wgs = 480u; //  60 splits
+        else if (n_kv <= 8192u)  target_wgs = 480u; //  60 splits (exact 0x0F d4096 winner!)
+        else if (n_kv <= 16384u) target_wgs = 640u; //  80 splits
+        else if (n_kv <= 32768u) target_wgs = 960u; // 120 splits (exact 0x0F d16384 winner!)
+        else                     target_wgs = 960u; // 120 splits
+    } else if (sp_prof == 1u) {
+        // ActSG=32 Wave-Matched: 6/8/9 WGs/core @ d1024/d4096/d16384
+        if      (n_kv <= 256u)   target_wgs =  40u; //  5 splits
+        else if (n_kv <= 512u)   target_wgs =  80u; // 10 splits
+        else if (n_kv <= 1088u)  target_wgs = 240u; // 30 splits
+        else if (n_kv <= 2048u)  target_wgs = 240u; // 30 splits
+        else if (n_kv <= 4096u)  target_wgs = 320u; // 40 splits
+        else if (n_kv <= 8192u)  target_wgs = 320u; // 40 splits
+        else if (n_kv <= 16384u) target_wgs = 360u; // 45 splits
+        else if (n_kv <= 32768u) target_wgs = 480u; // 60 splits
+        else                     target_wgs = 640u; // 80 splits
     } else if (sp_prof == 2u) {
-        // Compact Low-Atomic: 20/30/40 splits @ d1024/d4096/d16384 (minimal last-WG reduce!)
+        // Compact Low-Atomic: 20/30/40 splits
         if      (n_kv <= 256u)   target_wgs =  40u; //  5 splits
         else if (n_kv <= 512u)   target_wgs =  80u; // 10 splits
         else if (n_kv <= 1088u)  target_wgs = 160u; // 20 splits
@@ -1094,27 +1156,27 @@ static uint32_t choose_m1_tk4_splits(uint32_t n_kv, uint32_t n_head_kv) {
         else if (n_kv <= 32768u) target_wgs = 480u; // 60 splits
         else                     target_wgs = 640u; // 80 splits
     } else if (sp_prof == 3u) {
-        // High-Occupancy 10-WG/core: 40/45/50 splits @ d1024/d4096/d16384
-        if      (n_kv <= 256u)   target_wgs =  80u; // 10 splits
-        else if (n_kv <= 512u)   target_wgs = 120u; // 15 splits
-        else if (n_kv <= 1088u)  target_wgs = 320u; // 40 splits (8 WGs/core)
-        else if (n_kv <= 2048u)  target_wgs = 320u; // 40 splits
-        else if (n_kv <= 4096u)  target_wgs = 360u; // 45 splits (9 WGs/core)
-        else if (n_kv <= 8192u)  target_wgs = 400u; // 50 splits (10 WGs/core)
-        else if (n_kv <= 16384u) target_wgs = 400u; // 50 splits (10 WGs/core)
-        else if (n_kv <= 32768u) target_wgs = 640u; // 80 splits
+        // High-Occupancy 10-WG/core (W44 default): d1024=40, d4096=50, d16384=80
+        if      (n_kv <= 256u)   target_wgs =  80u; //  10 splits
+        else if (n_kv <= 512u)   target_wgs = 120u; //  15 splits
+        else if (n_kv <= 1088u)  target_wgs = 320u; //  40 splits (8 WGs/core)
+        else if (n_kv <= 2048u)  target_wgs = 320u; //  40 splits
+        else if (n_kv <= 4096u)  target_wgs = 360u; //  45 splits (9 WGs/core)
+        else if (n_kv <= 8192u)  target_wgs = 400u; //  50 splits (10 WGs/core)
+        else if (n_kv <= 16384u) target_wgs = 400u; //  50 splits (10 WGs/core)
+        else if (n_kv <= 32768u) target_wgs = 640u; //  80 splits (16 WGs/core)
         else                     target_wgs = 800u; // 100 splits
     } else {
         // Legacy profile (Wave 39/42)
-        if      (n_kv <= 256u)   target_wgs =  80u; // 10 splits @ Hkv=8 ( 80 WGs =  2.0 waves)
-        else if (n_kv <= 512u)   target_wgs = 120u; // 15 splits @ Hkv=8 (120 WGs =  3.0 waves)
-        else if (n_kv <= 1088u)  target_wgs = 160u; // 20 splits @ Hkv=8 (160 WGs =  4.0 waves)
-        else if (n_kv <= 2048u)  target_wgs = 200u; // 25 splits @ Hkv=8 (200 WGs =  5.0 waves)
-        else if (n_kv <= 4096u)  target_wgs = 240u; // 30 splits @ Hkv=8 (240 WGs =  6.0 waves)
-        else if (n_kv <= 8192u)  target_wgs = 320u; // 40 splits @ Hkv=8 (320 WGs =  8.0 waves)
-        else if (n_kv <= 16384u) target_wgs = 480u; // 60 splits @ Hkv=8 (480 WGs = 12.0 waves)
-        else if (n_kv <= 32768u) target_wgs = 640u; // 80 splits @ Hkv=8 (640 WGs = 16.0 waves)
-        else                     target_wgs = 800u; // 100 splits @ Hkv=8 (800 WGs = 20.0 waves)
+        if      (n_kv <= 256u)   target_wgs =  80u;
+        else if (n_kv <= 512u)   target_wgs = 120u;
+        else if (n_kv <= 1088u)  target_wgs = 160u;
+        else if (n_kv <= 2048u)  target_wgs = 200u;
+        else if (n_kv <= 4096u)  target_wgs = 240u;
+        else if (n_kv <= 8192u)  target_wgs = 320u;
+        else if (n_kv <= 16384u) target_wgs = 480u;
+        else if (n_kv <= 32768u) target_wgs = 640u;
+        else                     target_wgs = 800u;
     }
     const uint32_t hkv = std::max<uint32_t>(1u, n_head_kv);
     const uint32_t max_by_kv = std::max<uint32_t>(2u, n_kv / 16u);
@@ -1293,6 +1355,7 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
                                      ((pc.flags & AGX_ATTN_FLAG_BANDED_REL_BIAS) == 0u) &&
                                      args.inline_rel_bias_va != 0ull && args.inline_rcur_va != 0ull &&
                                      args.inline_rclip_va != 0ull && args.inline_n_rel > 0u && args.inline_n_rel <= 32u;
+        const uint32_t m1_splits = choose_m1_tk4_splits(args.n_kv, args.n_head_kv);
         const bool use_fp2 = !want_inline_swa && ((w44_mode & 4u) != 0u) &&
                              (args.n_kv <= 256u) && (args.n_head_kv <= 32u);
         uint32_t m1_spec = 0u;
@@ -1318,7 +1381,6 @@ bool agx_kv_hybrid_dispatch_full_attn(agx_kv_hybrid_pool *        pool,
                 pc.page_vs_off_B = args.inline_bias_nb1;
                 pc.m0            = args.inline_rel_clip;
             }
-            const uint32_t m1_splits = choose_m1_tk4_splits(args.n_kv, args.n_head_kv);
             if (use_fp2) {
                 pc.n_splits = m1_splits;
                 if (m1_splits == 1u) {

@@ -89,6 +89,10 @@
 #define M1_SPEC 0
 #endif
 
+#ifndef M1_W45_LEAN
+#define M1_W45_LEAN 0
+#endif
+
 #ifndef INLINE_SWA_RB
 #define INLINE_SWA_RB 0
 #endif
@@ -115,6 +119,8 @@ layout(local_size_x = 32, local_size_y = N_SG, local_size_z = 1) in;
 #endif
 #elif PASS_MODE == 1 && P2_WIDE == 1
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+#elif PASS_MODE == 1 && P2_WIDE == 2
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 #elif PASS_MODE == 3 || PASS_MODE == 4
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 #else
@@ -129,6 +135,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer Bu
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly  buffer BufF32    { float     d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer BufF32W   { float     d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly  buffer BufU32    { uint      d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly  buffer BufU32A2  { uint      d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer BufU32W   { uint      d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly  buffer BufI32    { int       d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer BufI32W   { int       d[]; };
@@ -617,6 +624,19 @@ void m1_load_mask_pair(uint buf, uint kv_a, uint kv_b, uint g, uint lane,
                        uint64_t mask_h0_va, uint mask_nb2,
                        out bool load_a, out bool load_b) {
 #if M1_SPEC == 1
+#if M1_W45_LEAN == 1
+    // Wave 45: 3-lane parallel per-head F16 mask load (1 ptr + 2 floats vs 3 ptrs + 6 floats -> -7 GPR32!)
+    const uint hi = min(lane, 2u);
+    BufF16 mb = BufF16(mask_h0_va + uint64_t(hi) * uint64_t(mask_nb2));
+    const float ma  = float(mb.d[kv_a]);
+    const float mbv = float(mb.d[kv_b]);
+    if (lane < 3u) {
+        sh_m1_mv[buf][lane][g]      = ma;
+        sh_m1_mv[buf][lane][g + 3u] = mbv;
+    }
+    load_a = subgroupAny(ma  > -1.0e29f);
+    load_b = subgroupAny(mbv > -1.0e29f);
+#else
     BufF16 mb0 = BufF16(mask_h0_va);
     BufF16 mb1 = BufF16(mask_h0_va + uint64_t(mask_nb2));
     BufF16 mb2 = BufF16(mask_h0_va + uint64_t(mask_nb2) * 2ul);
@@ -630,6 +650,7 @@ void m1_load_mask_pair(uint buf, uint kv_a, uint kv_b, uint g, uint lane,
     }
     load_a = (a0 > -1.0e29f) || (a1 > -1.0e29f) || (a2 > -1.0e29f);
     load_b = (b0 > -1.0e29f) || (b1 > -1.0e29f) || (b2 > -1.0e29f);
+#endif
 #elif M1_SPEC == 2
     float mva = 0.0f, mvb = 0.0f;
     if (has_mask_f16) {
@@ -710,6 +731,14 @@ bool m1_load_mask_single(uint buf, uint slot, uint kv_idx, uint lane,
                          bool shared_mask, bool has_mask_f16, bool has_mask_f32,
                          uint64_t mask_h0_va, uint mask_nb2) {
 #if M1_SPEC == 1
+#if M1_W45_LEAN == 1
+    const uint hi = min(lane, 2u);
+    const float mv = float(BufF16(mask_h0_va + uint64_t(hi) * uint64_t(mask_nb2)).d[kv_idx]);
+    if (lane < 3u) {
+        sh_m1_mv[buf][lane][slot] = mv;
+    }
+    return subgroupAny(mv > -1.0e29f);
+#else
     float m0 = float(BufF16(mask_h0_va).d[kv_idx]);
     float m1 = float(BufF16(mask_h0_va + uint64_t(mask_nb2)).d[kv_idx]);
     float m2 = float(BufF16(mask_h0_va + uint64_t(mask_nb2) * 2ul).d[kv_idx]);
@@ -719,6 +748,7 @@ bool m1_load_mask_single(uint buf, uint slot, uint kv_idx, uint lane,
         sh_m1_mv[buf][2][slot] = m2;
     }
     return (m0 > -1.0e29f) || (m1 > -1.0e29f) || (m2 > -1.0e29f);
+#endif
 #elif M1_SPEC == 2
     float mv = 0.0f;
     if (has_mask_f16)      mv = float(BufF16(mask_h0_va).d[kv_idx]);
@@ -791,12 +821,18 @@ M1_SH_K_T m1_load_ext_k_packed(uint64_t head_va, uint nb1, uint kv_idx, uint lan
     return vec4(fb.d[o + 0u], fb.d[o + 1u], fb.d[o + 2u], fb.d[o + 3u]);
 #elif KV_DTYPE_K == 4
     uint blk = lane >> 3;
-    uint sub16 = (lane & 7u) * 2u;
     uint64_t blk_va = row_va + uint64_t(blk) * 34ul;
     float16_t sc = BufF16(blk_va).d[0];
+#if M1_W45_LEAN == 1
+    uint q32 = BufU32A2(blk_va + 2ul).d[lane & 7u];
+    f16vec2 lo = agx_q8_u16_magic_to_f16vec2(q32 & 0xFFFFu) * sc;
+    f16vec2 hi = agx_q8_u16_magic_to_f16vec2(q32 >> 16u) * sc;
+#else
+    uint sub16 = (lane & 7u) * 2u;
     BufU16 qb = BufU16(blk_va + 2ul);
     f16vec2 lo = agx_q8_u16_magic_to_f16vec2(uint(qb.d[sub16 + 0u])) * sc;
     f16vec2 hi = agx_q8_u16_magic_to_f16vec2(uint(qb.d[sub16 + 1u])) * sc;
+#endif
     return uvec2(packFloat2x16(lo), packFloat2x16(hi));
 #else
     return BufUvec2(row_va).d[lane];
@@ -818,12 +854,18 @@ M1_SH_V_T m1_load_ext_v_packed(uint64_t head_va, uint nb1, uint kv_idx, uint lan
     return vec4(fb.d[o + 0u], fb.d[o + 1u], fb.d[o + 2u], fb.d[o + 3u]);
 #elif KV_DTYPE_V == 4
     uint blk = lane >> 3;
-    uint sub16 = (lane & 7u) * 2u;
     uint64_t blk_va = row_va + uint64_t(blk) * 34ul;
     float16_t sc = BufF16(blk_va).d[0];
+#if M1_W45_LEAN == 1
+    uint q32 = BufU32A2(blk_va + 2ul).d[lane & 7u];
+    f16vec2 lo = agx_q8_u16_magic_to_f16vec2(q32 & 0xFFFFu) * sc;
+    f16vec2 hi = agx_q8_u16_magic_to_f16vec2(q32 >> 16u) * sc;
+#else
+    uint sub16 = (lane & 7u) * 2u;
     BufU16 qb = BufU16(blk_va + 2ul);
     f16vec2 lo = agx_q8_u16_magic_to_f16vec2(uint(qb.d[sub16 + 0u])) * sc;
     f16vec2 hi = agx_q8_u16_magic_to_f16vec2(uint(qb.d[sub16 + 1u])) * sc;
+#endif
     return uvec2(packFloat2x16(lo), packFloat2x16(hi));
 #else
     return BufUvec2(row_va).d[lane];
@@ -895,6 +937,73 @@ void m1_compute_tile3_phase_a(uint buf, uint mv_g, uint lane, vec4 q,
 void m1_compute_tile6_phase_a(uint buf, uint mv_g, uint lane, vec4 q,
                               bool has_softcap, float neg_inf,
                               inout float m, inout float l, inout vec4 o) {
+#if M1_W45_LEAN == 1
+    // Wave 45 v2: 3x2 half-tile loop + split vec2 K/V unpack -> <= 52 GPR32 (ActSG=32!)
+    [[dont_unroll]] for (uint half_i = 0u; half_i < 6u; half_i += 2u) {
+        const float mv0 = sh_m1_mv[buf][mv_g][half_i + 0u];
+        const float mv1 = sh_m1_mv[buf][mv_g][half_i + 1u];
+        if (min(mv0, mv1) > -1.0e29f && !has_softcap) {
+            float d0, d1;
+#if KV_DTYPE_K == 3
+            d0 = dot(q, sh_m1_k[buf][half_i + 0u][lane]);
+            d1 = dot(q, sh_m1_k[buf][half_i + 1u][lane]);
+#else
+            {
+                uvec2 pk = sh_m1_k[buf][half_i + 0u][lane];
+                d0 = dot(q.xy, unpackHalf2x16(pk.x)) + dot(q.zw, unpackHalf2x16(pk.y));
+            }
+            {
+                uvec2 pk = sh_m1_k[buf][half_i + 1u][lane];
+                d1 = dot(q.xy, unpackHalf2x16(pk.x)) + dot(q.zw, unpackHalf2x16(pk.y));
+            }
+#endif
+            float s0 = subgroupAdd(d0) + mv0;
+            float s1 = subgroupAdd(d1) + mv1;
+            float m_new = max(m, max(s0, s1));
+            float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
+            o *= alpha;
+            float p0 = exp(s0 - m_new);
+#if KV_DTYPE_V == 3
+            o = fma(sh_m1_v[buf][half_i + 0u][lane], vec4(p0), o);
+#else
+            {
+                uvec2 pv = sh_m1_v[buf][half_i + 0u][lane];
+                o.xy = fma(unpackHalf2x16(pv.x), vec2(p0), o.xy);
+                o.zw = fma(unpackHalf2x16(pv.y), vec2(p0), o.zw);
+            }
+#endif
+            float p1 = exp(s1 - m_new);
+#if KV_DTYPE_V == 3
+            o = fma(sh_m1_v[buf][half_i + 1u][lane], vec4(p1), o);
+#else
+            {
+                uvec2 pv = sh_m1_v[buf][half_i + 1u][lane];
+                o.xy = fma(unpackHalf2x16(pv.x), vec2(p1), o.xy);
+                o.zw = fma(unpackHalf2x16(pv.y), vec2(p1), o.zw);
+            }
+#endif
+            l = fma(l, alpha, p0 + p1);
+            m = m_new;
+        } else if (max(mv0, mv1) > -1.0e29f) {
+            [[dont_unroll]] for (uint j = 0u; j < 2u; ++j) {
+                float mvj = sh_m1_mv[buf][mv_g][half_i + j];
+                if (mvj > -1.0e29f) {
+                    float sj = subgroupAdd(dot(q, m1_unpack_k(sh_m1_k[buf][half_i + j][lane])));
+                    if (has_softcap) {
+                        sj = pc.logit_softcap * tanh(sj);
+                    }
+                    sj += mvj;
+                    float m_new = max(m, sj);
+                    float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
+                    float pj    = exp(sj - m_new);
+                    o = o * alpha + m1_unpack_v(sh_m1_v[buf][half_i + j][lane]) * pj;
+                    l = l * alpha + pj;
+                    m = m_new;
+                }
+            }
+        }
+    }
+#else
     const float mv0 = sh_m1_mv[buf][mv_g][0];
     const float mv1 = sh_m1_mv[buf][mv_g][1];
     const float mv2 = sh_m1_mv[buf][mv_g][2];
@@ -944,6 +1053,7 @@ void m1_compute_tile6_phase_a(uint buf, uint mv_g, uint lane, vec4 q,
             }
         }
     }
+#endif // M1_W45_LEAN
 }
 #endif // M1_TK == 3
 
@@ -1087,8 +1197,12 @@ void main() {
     }
 
     const uint h_q0 = h_kv * 3u;
+#if M1_W45_LEAN == 1
+    const uint64_t q_row_va  = pc.q_va + uint64_t(h_q0 + g) * uint64_t(pc.q_nb2);
+#else
     const uint h_q  = h_q0 + g;
     const uint64_t q_row_va  = pc.q_va + uint64_t(h_q) * uint64_t(pc.q_nb2);
+#endif
     const uint64_t k_head_va = pc.k_or_pt_va + uint64_t(h_kv) * uint64_t(pc.ext_k_nb2);
     const uint64_t v_head_va = pc.v_va       + uint64_t(h_kv) * uint64_t(pc.ext_v_nb2);
     const vec4 q = m1_load_q(q_row_va, lane);
@@ -1263,7 +1377,9 @@ void main() {
 
 #if M1_SPEC != 1
     const int      b_pos_q   = has_banded ? BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off] : 0;
+#if M1_W45_LEAN == 0
     const uint64_t b_rt_va   = has_banded ? (pc.rel_table_va + uint64_t(h_q) * uint64_t(pc.rel_table_len) * 4ul) : 0ul;
+#endif
     const uint     b_rel_lim = min(pc.n_rel_extent, pc.rel_table_len);
 
     // Exact Phase A / Phase B split via tile64_minmax (workgroup-uniform!):
@@ -1310,6 +1426,9 @@ void main() {
     }
 
 #if M1_SPEC != 1
+#if M1_W45_LEAN == 1
+    const uint64_t b_rt_va = has_banded ? (pc.rel_table_va + uint64_t(gl_WorkGroupID.x * 3u + g) * uint64_t(pc.rel_table_len) * 4ul) : 0ul;
+#endif
     // ------------------------------------------------------------------------
     // Wave 44 Phase B: Banded Rel-Bias TK=3 Cooperative 1x-KV-Load Loop
     // ------------------------------------------------------------------------
@@ -1432,6 +1551,9 @@ void main() {
     }
 
 #if M1_SPEC != 1
+#if M1_W45_LEAN == 1
+    const uint64_t b_rt_va = has_banded ? (pc.rel_table_va + uint64_t(gl_WorkGroupID.x * 3u + g) * uint64_t(pc.rel_table_len) * 4ul) : 0ul;
+#endif
     // ------------------------------------------------------------------------
     // Phase B: Banded Rel-Bias TK=6 Cooperative 1x-KV-Load Loop
     // ------------------------------------------------------------------------
@@ -1539,6 +1661,9 @@ void main() {
 #endif // M1_TK == 3
 #endif // INLINE_SWA_RB == 1
 
+#if M1_W45_LEAN == 1
+    const uint h_q = gl_WorkGroupID.x * 3u + g;
+#endif
 #if M1_FUSED_P2 == 1
     // Wave 44: 1-Dispatch Fused Coherent Atomic Last-WG Reduction (eliminates 48x FA P2!)
     if (pc.n_splits == 1u) {
@@ -1591,10 +1716,83 @@ void main() {
         float eff_sink;
         get_sink_info(0u, h_q, has_sink, eff_sink);
 
+        const uint head_base = h_q * pc.n_splits;
+#if M1_W45_LEAN == 1 && M1_TK == 6
+        // Wave 45: 2-Pass Parallel-Subgroup-Max + 2x-Pipelined Coherent Vec4 Reduction (n_splits <= 64)
+        //   - Pass 1: 32 lanes read (m, l) for splits [0..63] in parallel -> 1-2 exp()s total (was 80-100!)
+        //   - Reuses dead sh_m1_k[0][g*2 + 0..1][0..31] for weights w[sp] (ZERO extra SRAM!)
+        //   - Pass 2: pure 2x-pipelined coherent vec4 loads + FMAs (ZERO exp(), ZERO m/l reads!)
+        float m0 = neg_inf, l0 = 0.0f;
+        if (lane < pc.n_splits) {
+            const uint b4 = (head_base + lane) * 33u;
+            l0 = pbf.d[b4 * 4u + 129u];
+            if (l0 > 0.0f) {
+                m0 = pbf.d[b4 * 4u + 128u];
+            }
+        }
+        float m1 = neg_inf, l1 = 0.0f;
+        if (lane + 32u < pc.n_splits) {
+            const uint b4 = (head_base + lane + 32u) * 33u;
+            l1 = pbf.d[b4 * 4u + 129u];
+            if (l1 > 0.0f) {
+                m1 = pbf.d[b4 * 4u + 128u];
+            }
+        }
+        float m_tot = subgroupMax(max(m0, m1));
+        if (has_sink) {
+            m_tot = max(m_tot, eff_sink);
+        }
+        const float w0_l = (l0 > 0.0f) ? exp(m0 - m_tot) : 0.0f;
+        const float w1_l = (l1 > 0.0f) ? exp(m1 - m_tot) : 0.0f;
+        const float l_tot = subgroupAdd(l0 * w0_l + l1 * w1_l)
+                          + (has_sink ? exp(eff_sink - m_tot) : 0.0f);
+#if KV_DTYPE_K == 3
+        sh_m1_k[0][g * 2u + 0u][lane].x = w0_l;
+        sh_m1_k[0][g * 2u + 1u][lane].x = w1_l;
+#else
+        sh_m1_k[0][g * 2u + 0u][lane].x = floatBitsToUint(w0_l);
+        sh_m1_k[0][g * 2u + 1u][lane].x = floatBitsToUint(w1_l);
+#endif
+        subgroupMemoryBarrierShared();
+
+        vec4 o_tot = vec4(0.0f);
+        uint sp = 0u;
+        [[dont_unroll]] for (; sp + 1u < pc.n_splits; sp += 2u) {
+            const uint r0 = g * 2u + (sp >> 5u);
+            const uint r1 = g * 2u + ((sp + 1u) >> 5u);
+#if KV_DTYPE_K == 3
+            const float w0 = sh_m1_k[0][r0][sp & 31u].x;
+            const float w1 = sh_m1_k[0][r1][(sp + 1u) & 31u].x;
+#else
+            const float w0 = uintBitsToFloat(sh_m1_k[0][r0][sp & 31u].x);
+            const float w1 = uintBitsToFloat(sh_m1_k[0][r1][(sp + 1u) & 31u].x);
+#endif
+            if (w0 > 0.0f && w1 > 0.0f) {
+                const vec4 o0 = pb4.d[(head_base + sp)      * 33u + lane];
+                const vec4 o1 = pb4.d[(head_base + sp + 1u) * 33u + lane];
+                o_tot = fma(o0, vec4(w0), o_tot);
+                o_tot = fma(o1, vec4(w1), o_tot);
+            } else if (w0 > 0.0f) {
+                o_tot = fma(pb4.d[(head_base + sp)      * 33u + lane], vec4(w0), o_tot);
+            } else if (w1 > 0.0f) {
+                o_tot = fma(pb4.d[(head_base + sp + 1u) * 33u + lane], vec4(w1), o_tot);
+            }
+        }
+        if (sp < pc.n_splits) {
+            const uint r0 = g * 2u + (sp >> 5u);
+#if KV_DTYPE_K == 3
+            const float w0 = sh_m1_k[0][r0][sp & 31u].x;
+#else
+            const float w0 = uintBitsToFloat(sh_m1_k[0][r0][sp & 31u].x);
+#endif
+            if (w0 > 0.0f) {
+                o_tot = fma(pb4.d[(head_base + sp) * 33u + lane], vec4(w0), o_tot);
+            }
+        }
+#else
         float m_tot = has_sink ? eff_sink : neg_inf;
         float l_tot = has_sink ? 1.0f : 0.0f;
         vec4  o_tot = vec4(0.0f);
-        const uint head_base = h_q * pc.n_splits;
         [[dont_unroll]] for (uint sp = 0u; sp < pc.n_splits; ++sp) {
             const uint  b4   = (head_base + sp) * 33u;
             const float l_sp = pbf.d[b4 * 4u + 129u];
@@ -1615,6 +1813,7 @@ void main() {
                 }
             }
         }
+#endif
         vec4 out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : vec4(0.0f);
         apply_epilogue_and_store(out_v, 0u, 0u, h_q, lane);
     }
@@ -3954,6 +4153,97 @@ void main() {
             }
         }
 
+        VEC_T out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : VEC_T(0.0f);
+        apply_epilogue_and_store(out_v, batch, tok, h_q, lane);
+    }
+}
+#elif P2_WIDE == 2
+// Wave 45 Phase 2 Wide: 256T (8 SGs/head) 2-Pass Parallel-Subgroup-Max Reduction
+//   - Pass 1 (sg == 0): 32-lane parallel (m, l) scan -> 1-4 exp()s total (was 20-40/SG!)
+//   - Pass 2 (all 8 SGs): pure vec4 FMA accumulation (ZERO exp(), ZERO m/l reads, 2x wider!)
+//   - Total SRAM: 4,612 B -> ActSG=32, 0:0 spills
+shared float sh_p2_w[128];
+shared float sh_p2_l_tot;
+shared VEC_T sh_p2_o[8][32];
+
+void main() {
+    const uint lane       = gl_LocalInvocationID.x;
+    const uint sg         = gl_LocalInvocationID.y;
+    const uint h_q        = gl_WorkGroupID.x;
+    const uint tok_global = gl_WorkGroupID.y;
+    const uint n_batches  = max(1u, pc.n_batches);
+
+    if (h_q >= pc.n_head_q || tok_global >= pc.n_tokens * n_batches) {
+        return;
+    }
+
+    const uint batch = (n_batches > 1u) ? (tok_global / pc.n_tokens) : 0u;
+    const uint tok   = (n_batches > 1u) ? (tok_global - batch * pc.n_tokens) : tok_global;
+
+    BufF32 pb = BufF32(pc.partial_va);
+#if HEAD_DIM != 64
+    BufVec4R pb4 = BufVec4R(pc.partial_va);
+#endif
+    const uint head_base = (tok_global * pc.n_head_q + h_q) * pc.n_splits * PARTIAL_STRIDE;
+
+    if (sg == 0u) {
+        bool  has_sink;
+        float eff_sink;
+        get_sink_info(tok_global, h_q, has_sink, eff_sink);
+
+        const float neg_inf = -3.402823466e+38f * 0.5f;
+        float m_lane = neg_inf;
+        [[dont_unroll]] for (uint s = lane; s < pc.n_splits; s += 32u) {
+            const uint off = head_base + s * PARTIAL_STRIDE;
+            if (pb.d[off + uint(HEAD_DIM) + 1u] > 0.0f) {
+                m_lane = max(m_lane, pb.d[off + uint(HEAD_DIM) + 0u]);
+            }
+        }
+        float m_tot = subgroupMax(m_lane);
+        if (has_sink) {
+            m_tot = max(m_tot, eff_sink);
+        }
+
+        float l_lane = 0.0f;
+        [[dont_unroll]] for (uint s = lane; s < pc.n_splits; s += 32u) {
+            const uint off = head_base + s * PARTIAL_STRIDE;
+            const float ls = pb.d[off + uint(HEAD_DIM) + 1u];
+            float ws = 0.0f;
+            if (ls > 0.0f) {
+                ws = exp(pb.d[off + uint(HEAD_DIM) + 0u] - m_tot);
+                l_lane += ls * ws;
+            }
+            sh_p2_w[s] = ws;
+        }
+        const float l_tot = subgroupAdd(l_lane) + (has_sink ? exp(eff_sink - m_tot) : 0.0f);
+        if (lane == 0u) {
+            sh_p2_l_tot = l_tot;
+        }
+    }
+    barrier();
+
+    VEC_T o_sg = VEC_T(0.0f);
+    [[dont_unroll]] for (uint s = sg; s < pc.n_splits; s += 8u) {
+        const float ws = sh_p2_w[s];
+        if (ws > 0.0f) {
+            const uint off = head_base + s * PARTIAL_STRIDE;
+#if HEAD_DIM == 64
+            const uint d_off = off + lane * ELEMS_PER_LANE;
+            o_sg = fma(vec2(pb.d[d_off + 0u], pb.d[d_off + 1u]), vec2(ws), o_sg);
+#else
+            o_sg = fma(pb4.d[(off >> 2u) + lane], vec4(ws), o_sg);
+#endif
+        }
+    }
+    sh_p2_o[sg][lane] = o_sg;
+    barrier();
+
+    if (sg == 0u) {
+        VEC_T o_tot = (sh_p2_o[0][lane] + sh_p2_o[1][lane])
+                    + (sh_p2_o[2][lane] + sh_p2_o[3][lane])
+                    + (sh_p2_o[4][lane] + sh_p2_o[5][lane])
+                    + (sh_p2_o[6][lane] + sh_p2_o[7][lane]);
+        const float l_tot = sh_p2_l_tot;
         VEC_T out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : VEC_T(0.0f);
         apply_epilogue_and_store(out_v, batch, tok, h_q, lane);
     }
