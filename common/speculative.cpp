@@ -1473,6 +1473,19 @@ struct dspark_width_planner {
     static bool w55_bypass_guard()     { return (w55_dspark_mask() & 0x04u) != 0u; }
     static bool w55_prop_lat_scale()   { return (w55_dspark_mask() & 0x08u) != 0u; }
 
+    // Wave 61: Silicon-calibrated priors + empirical survival curve (eliminates Jensen bias on bursty code)
+    // + 4-tier {2,3,5,7} regime selector with faster warmup & direct 3->7 jump (default ON; set 0 for W55 baseline).
+    static bool w61_planner_enabled() {
+        static const bool enabled = []() {
+            const char * v = std::getenv("GGML_AGX_W61_PLANNER");
+            if (!v || !v[0]) {
+                return true;
+            }
+            return std::atoi(v) != 0;
+        }();
+        return enabled;
+    }
+
     static bool planner_v3_enabled() {
         return (w46_dspark_mask() & 0x1u) != 0u;
     }
@@ -1513,9 +1526,17 @@ struct dspark_width_planner {
         12.14f, 19.51f, 21.80f, 24.07f, 26.55f, 29.00f, 31.50f, 33.97f
     };
 
+    // Wave 61 silicon-calibrated priors (48403d708 F16 KV short-ctx truth: M=1 ~12.85, M=4 ~24.0, M=8 ~32.0):
+    static constexpr float k_v61_round_ms[8] = {
+        12.85f, 19.20f, 21.60f, 24.00f, 26.00f, 28.00f, 30.00f, 32.00f
+    };
+
     static const float * active_priors() {
         if (!planner_v3_enabled()) {
             return k_default_round_ms;
+        }
+        if (w61_planner_enabled()) {
+            return k_v61_round_ms;
         }
         return w55_multi_width() ? k_v55_round_ms : k_v3_round_ms;
     }
@@ -1531,6 +1552,10 @@ struct dspark_width_planner {
     // Sequence-level geometric acceptance rate estimator
     float seq_ema_acc    = 0.0f;
     float seq_ema_trials = 0.0f;
+
+    // Wave 61: per-position empirical survival EMA P(n_acc >= i+1) for non-parametric E[tokens(k)]
+    float surv_ema[K_MAX]     = {};
+    float surv_obs_ema[K_MAX] = {};
 
     // Latency model state: steady-state CDM-replay-hit round wall-time (ms)
     float    round_ms[K_MAX + 1]  = {};
@@ -1576,13 +1601,15 @@ struct dspark_width_planner {
             seq_ema_acc    = 0.0f;
             seq_ema_trials = 0.0f;
         }
-        std::memset(bin_acc,   0, sizeof(bin_acc));
-        std::memset(bin_tot,   0, sizeof(bin_tot));
-        std::memset(slot_acc,  0, sizeof(slot_acc));
-        std::memset(slot_pred, 0, sizeof(slot_pred));
-        std::memset(obs_count, 0, sizeof(obs_count));
-        std::memset(last_conf, 0, sizeof(last_conf));
-        std::memset(k_hist,    0, sizeof(k_hist));
+        std::memset(bin_acc,      0, sizeof(bin_acc));
+        std::memset(bin_tot,      0, sizeof(bin_tot));
+        std::memset(slot_acc,     0, sizeof(slot_acc));
+        std::memset(slot_pred,    0, sizeof(slot_pred));
+        std::memset(surv_ema,     0, sizeof(surv_ema));
+        std::memset(surv_obs_ema, 0, sizeof(surv_obs_ema));
+        std::memset(obs_count,    0, sizeof(obs_count));
+        std::memset(last_conf,    0, sizeof(last_conf));
+        std::memset(k_hist,       0, sizeof(k_hist));
 
         const float * priors = active_priors();
         for (int32_t k = 0; k <= K_MAX; ++k) {
@@ -1692,6 +1719,43 @@ struct dspark_width_planner {
         double exp_tok = 1.0;
         for (int32_t j = 0; j < k; ++j) {
             surv    *= (double) p_hat;
+            exp_tok += surv;
+        }
+        return exp_tok;
+    }
+
+    // Wave 61: Non-parametric empirical survival curve for observed slots [0..obs_max]
+    // plus conditional tail continuation p_tail for wider unobserved slots (eliminates
+    // Jensen's inequality underestimation on bursty code/repetitive text).
+    double expected_tokens_w61(int32_t k, float p_hat) const {
+        k = std::clamp<int32_t>(k, 0, K_MAX);
+        if (k == 0) {
+            return 1.0;
+        }
+        int32_t last_obs = -1;
+        for (int32_t j = 0; j < K_MAX; ++j) {
+            if (surv_obs_ema[j] >= 1.5f) {
+                last_obs = j;
+            } else {
+                break;
+            }
+        }
+        if (last_obs < 1) {
+            return expected_tokens_regime(k, p_hat);
+        }
+        const float s_last = std::clamp(surv_ema[last_obs] / surv_obs_ema[last_obs], 0.0f, 0.99f);
+        const float s_prev = std::clamp(surv_ema[last_obs - 1] / surv_obs_ema[last_obs - 1], 0.0f, 0.99f);
+        const float p_cond = (s_prev > 0.08f) ? std::clamp(s_last / s_prev, 0.15f, 0.92f) : p_hat;
+        const float p_tail = 0.65f * p_cond + 0.35f * p_hat;
+
+        double exp_tok = 1.0;
+        double surv    = 1.0;
+        for (int32_t j = 0; j < k; ++j) {
+            if (j <= last_obs) {
+                surv = (double) std::clamp(surv_ema[j] / surv_obs_ema[j], 0.0f, 0.99f);
+            } else {
+                surv *= (double) p_tail;
+            }
             exp_tok += surv;
         }
         return exp_tok;
@@ -1811,6 +1875,11 @@ struct dspark_width_planner {
         seq_ema_acc    = k_seq_decay * seq_ema_acc    + (float) n_acc;
         seq_ema_trials = k_seq_decay * seq_ema_trials + (float) n_tested;
 
+        for (int32_t i = 0; i < k; ++i) {
+            surv_ema[i]     = k_seq_decay * surv_ema[i]     + ((i < n_acc) ? 1.0f : 0.0f);
+            surv_obs_ema[i] = k_seq_decay * surv_obs_ema[i] + 1.0f;
+        }
+
         for (int32_t i = 0; i < n_tested; ++i) {
             const float c       = std::clamp(last_conf[i], 0.01f, 0.995f);
             const float outcome = (i < n_acc) ? 1.0f : 0.0f;
@@ -1897,11 +1966,16 @@ struct dspark_width_planner {
         const bool    v3           = planner_v3_enabled();
 
         if (v3) {
+            const bool    w61   = w61_planner_enabled();
             const int32_t k_mid = std::min<int32_t>(3, cap_max);
             const double  tps_0 = 1.0 / (double) std::max(round_ms[0], 0.5f);
+            auto exp_tok_fn = [&](int32_t kc) -> double {
+                return w61 ? expected_tokens_w61(kc, p_hat) : expected_tokens_regime(kc, p_hat);
+            };
             double best_draft_tps = -1.0;
-            for (int32_t kc = k_mid; kc <= cap_max; ++kc) {
-                const double tps = expected_tokens_regime(kc, p_hat) / (double) std::max(round_ms[kc], 0.5f);
+            const int32_t kc_beg = w61 ? std::min<int32_t>(2, cap_max) : k_mid;
+            for (int32_t kc = kc_beg; kc <= cap_max; ++kc) {
+                const double tps = exp_tok_fn(kc) / (double) std::max(round_ms[kc], 0.5f);
                 if (tps > best_draft_tps) {
                     best_draft_tps = tps;
                 }
@@ -1958,6 +2032,49 @@ struct dspark_width_planner {
                 }
                 bypass_len         = 10;
                 probe_after_bypass = false;
+            }
+
+            if (w61) {
+                // Wave 61: 4-tier silicon-calibrated sticky regime selector {k_lo=2 (low-acc), 3, 5, 7}
+                // using non-parametric empirical survival + conditional tail extrapolation.
+                if (probe_rem > 0) {
+                    probe_rem--;
+                    if (probe_rem > 0) {
+                        return;
+                    }
+                } else if (n_rounds < 4u || steady_rounds < ((active_k > k_mid) ? 2 : 3)) {
+                    return;
+                }
+
+                const int32_t k_lo   = std::min<int32_t>((p_hat < 0.52f) ? 2 : 3, cap_max);
+                const int32_t k_wide = std::min<int32_t>(5, cap_max);
+                const int32_t cands[4] = { k_lo, k_mid, k_wide, cap_max };
+                const double  tps_cur  = exp_tok_fn(active_k) / (double) std::max(round_ms[active_k], 0.5f);
+                double        best_tps = tps_cur;
+                int32_t       best_k   = active_k;
+                for (int32_t ci = 0; ci < 4; ++ci) {
+                    const int32_t kc = cands[ci];
+                    if (kc == active_k) {
+                        continue;
+                    }
+                    const double tps_c = exp_tok_fn(kc) / (double) std::max(round_ms[kc], 0.5f);
+                    if (kc > active_k && active_k > k_mid && steady_rounds < 4) {
+                        continue; // Avoid double-promoting k=5 -> k=7 immediately after entering k=5
+                    }
+                    const double hyst  = (kc < active_k) ? 1.02 : 1.03;
+                    if (tps_c > tps_cur * hyst && tps_c > best_tps) {
+                        best_tps = tps_c;
+                        best_k   = kc;
+                    }
+                }
+                if (best_k != active_k) {
+                    active_k      = best_k;
+                    steady_rounds = 0;
+                    if (best_k > k_mid && obs_count[best_k] == 0) {
+                        probe_rem = 2;
+                    }
+                }
+                return;
             }
 
             if (w55_multi_width()) {
@@ -2104,6 +2221,207 @@ struct dspark_width_planner {
     }
 };
 
+// Wave 61: Zero-cost (< 5 us) CPU prompt/history copy proposer for DSpark.
+// Indexes every committed 4-gram into a 4-way 8192-bucket L2-resident hash table.
+// When the trailing N >= 5 tokens (or N >= 4 during an active copy streak) match an
+// earlier span in the prompt or generated history, proposes up to n_max verbatim tokens
+// directly and skips the ~3 ms DSpark GPU forward pass completely (100% lossless in greedy mode).
+struct dspark_copy_proposer {
+    static constexpr uint32_t TABLE_BITS = 13u;
+    static constexpr uint32_t TABLE_SIZE = 1u << TABLE_BITS;
+    static constexpr uint32_t TABLE_MASK = TABLE_SIZE - 1u;
+    static constexpr uint32_t EMPTY_POS  = 0xFFFFFFFFu;
+    static constexpr int32_t  WAYS       = 4;
+
+    std::vector<llama_token>               history;
+    std::vector<std::array<uint32_t, WAYS>> table;
+    llama_tokens                           last_draft;
+
+    bool     synced          = false;
+    bool     cur_inserted    = false;
+    bool     last_was_copy   = false;
+    bool     in_copy_streak  = false;
+    int32_t  copy_cooldown   = 0;
+    float    copy_acc_ema    = 0.85f;
+    float    copy_tr_ema     = 1.00f;
+
+    uint32_t n_copy_rounds   = 0;
+    uint32_t n_copy_drafted  = 0;
+    uint32_t n_copy_accepted = 0;
+
+    static inline uint32_t hash4(llama_token t0, llama_token t1, llama_token t2, llama_token t3) {
+        uint64_t h = (uint64_t) (uint32_t) t0 * 0x9E3779B185EBCA87ull;
+        h ^= (uint64_t) (uint32_t) t1 * 0xC2B2AE3D27D4EB4Full;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+        h ^= (uint64_t) (uint32_t) t2 * 0x165667B19E3779F9ull;
+        h = (h ^ (h >> 31)) * 0xD6E8FEB86659FD93ull;
+        h ^= (uint64_t) (uint32_t) t3 * 0xA0761D6478BD642Full;
+        return (uint32_t) ((h ^ (h >> 32)) & (uint64_t) TABLE_MASK);
+    }
+
+    inline void insert_pos(uint32_t end_pos) {
+        if (end_pos < 3u || end_pos >= history.size()) {
+            return;
+        }
+        const uint32_t b = hash4(history[end_pos - 3u], history[end_pos - 2u], history[end_pos - 1u], history[end_pos]);
+        auto & slot = table[b];
+        slot[3] = slot[2];
+        slot[2] = slot[1];
+        slot[1] = slot[0];
+        slot[0] = end_pos;
+    }
+
+    void reset(const llama_tokens & prompt) {
+        if (table.size() != TABLE_SIZE) {
+            table.resize(TABLE_SIZE);
+        }
+        for (auto & slot : table) {
+            slot.fill(EMPTY_POS);
+        }
+        history = prompt;
+        const size_t n = history.size();
+        for (size_t i = 3; i < n; ++i) {
+            insert_pos((uint32_t) i);
+        }
+        last_draft.clear();
+        synced          = true;
+        cur_inserted    = true;
+        last_was_copy   = false;
+        in_copy_streak  = false;
+        copy_cooldown   = 0;
+        copy_acc_ema    = 0.85f;
+        copy_tr_ema     = 1.00f;
+        n_copy_rounds   = 0;
+        n_copy_drafted  = 0;
+        n_copy_accepted = 0;
+    }
+
+    void on_draft_begin(llama_pos pos0, llama_token id_last) {
+        if (!synced || pos0 < 0) {
+            synced = false;
+            return;
+        }
+        const size_t p0 = (size_t) pos0;
+        if (history.size() == p0) {
+            history.push_back(id_last);
+            cur_inserted = false;
+        } else if (history.size() > p0) {
+            // Checkpoint rollback/truncation: resync tail cleanly
+            history.resize(p0);
+            history.push_back(id_last);
+            cur_inserted = false;
+        } else {
+            synced = false;
+        }
+    }
+
+    void insert_cur() {
+        if (synced && !cur_inserted && history.size() >= 4u) {
+            insert_pos((uint32_t) (history.size() - 1u));
+            cur_inserted = true;
+        }
+    }
+
+    bool propose(int32_t n_max, const llama_vocab * vocab, llama_tokens & out) {
+        if (!synced || n_max < 2 || history.size() < 6u) {
+            insert_cur();
+            return false;
+        }
+        const uint32_t cur = (uint32_t) (history.size() - 1u);
+        const uint32_t b   = hash4(history[cur - 3u], history[cur - 2u], history[cur - 1u], history[cur]);
+        const auto & slot  = table[b];
+
+        const int32_t min_len  = in_copy_streak ? 4 : (copy_cooldown > 0 ? 7 : 5);
+        int32_t       best_len = 0;
+        uint32_t      best_pos = EMPTY_POS;
+
+        for (int32_t w = 0; w < WAYS; ++w) {
+            const uint32_t cand = slot[w];
+            if (cand == EMPTY_POS || cand < 3u || cand + 2u > cur) {
+                continue;
+            }
+            if (history[cand]      != history[cur]      ||
+                history[cand - 1u] != history[cur - 1u] ||
+                history[cand - 2u] != history[cur - 2u] ||
+                history[cand - 3u] != history[cur - 3u]) {
+                continue;
+            }
+            int32_t mlen = 4;
+            const int32_t max_back = (int32_t) std::min<uint32_t>(12u, cand + 1u);
+            while (mlen < max_back && history[cand - (uint32_t) mlen] == history[cur - (uint32_t) mlen]) {
+                mlen++;
+            }
+            if (mlen > best_len || (mlen == best_len && (best_pos == EMPTY_POS || cand > best_pos))) {
+                best_len = mlen;
+                best_pos = cand;
+            }
+        }
+
+        insert_cur();
+
+        if (best_pos == EMPTY_POS || best_len < min_len) {
+            return false;
+        }
+
+        const int32_t k_copy = std::min<int32_t>(n_max, (int32_t) (cur - best_pos));
+        if (k_copy < 2) {
+            return false;
+        }
+
+        out.clear();
+        out.reserve((size_t) k_copy);
+        for (int32_t j = 0; j < k_copy; ++j) {
+            const llama_token tok = history[best_pos + 1u + (uint32_t) j];
+            out.push_back(tok);
+            if (vocab && llama_vocab_is_eog(vocab, tok)) {
+                break;
+            }
+        }
+
+        last_draft    = out;
+        last_was_copy = true;
+        return !out.empty();
+    }
+
+    void record_dspark_draft(const llama_tokens & draft) {
+        last_draft    = draft;
+        last_was_copy = false;
+    }
+
+    bool on_accept(uint16_t n_accepted) {
+        const size_t n_add = std::min<size_t>((size_t) n_accepted, last_draft.size());
+        if (synced) {
+            for (size_t j = 0; j < n_add; ++j) {
+                history.push_back(last_draft[j]);
+                insert_pos((uint32_t) (history.size() - 1u));
+            }
+        }
+        const bool was_copy = last_was_copy;
+        if (was_copy) {
+            n_copy_rounds++;
+            n_copy_drafted  += (uint32_t) last_draft.size();
+            n_copy_accepted += (uint32_t) n_add;
+            in_copy_streak   = (n_add >= 3u);
+            const float n_tr = (float) std::min<size_t>(n_add + 1u, last_draft.size());
+            copy_acc_ema     = 0.85f * copy_acc_ema + (float) n_add;
+            copy_tr_ema      = 0.85f * copy_tr_ema  + n_tr;
+            if (n_add == 0u && (copy_acc_ema / std::max(copy_tr_ema, 1e-3f)) < 0.45f) {
+                copy_cooldown = 8;
+            } else if (copy_cooldown > 0) {
+                copy_cooldown--;
+            }
+        } else {
+            in_copy_streak = false;
+            if (copy_cooldown > 0) {
+                copy_cooldown--;
+            }
+        }
+        last_draft.clear();
+        last_was_copy = false;
+        return was_copy;
+    }
+};
+
 // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
@@ -2128,6 +2446,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
     // Wave 40: per-sequence cost-calibrated dynamic draft-width planner (active when planner_enabled && params.n_max >= 2)
     std::vector<dspark_width_planner> planners;
+
+    // Wave 61: opt-in zero-cost CPU prompt-copy proposer (LLAMA_DSPARK_COPY_PROPOSER=1)
+    bool                              copy_proposer_enabled = false;
+    std::vector<dspark_copy_proposer> copy_proposers;
 
     // Legacy per-sequence adaptive draft length state (used when LLAMA_DSPARK_PLANNER=0 && params.n_max >= 3):
     // exponentially decayed (accepted, trials) sums estimate per-token acceptance probability p
@@ -2190,6 +2512,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         if (const char * env = getenv("LLAMA_DSPARK_FIXED_N")) {
             fixed_n = std::max(0, atoi(env));
         }
+        if (const char * env = getenv("LLAMA_DSPARK_COPY_PROPOSER")) {
+            copy_proposer_enabled = atoi(env) != 0;
+        }
 
         if (has_markov_context) {
             ctx_rows = (size_t) block_size + 1;
@@ -2210,11 +2535,13 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
         }
 
-        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, has_confidence_head=%s, planner=%s, fixed_n=%d\n", __func__,
+        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, has_confidence_head=%s, planner=%s, w61_planner=%s, copy_proposer=%s, fixed_n=%d\n", __func__,
                 sample_from_anchor ? "true" : "false",
                 has_markov_context ? "true" : "false",
                 has_confidence_head ? "true" : "false",
                 planner_enabled ? "true" : "false",
+                dspark_width_planner::w61_planner_enabled() ? "true" : "false",
+                copy_proposer_enabled ? "true" : "false",
                 fixed_n);
 
         // anchor-first DSpark yields a full block_size draft tokens
@@ -2246,6 +2573,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         planners.resize(n_seq);
         for (uint32_t s = 0; s < n_seq; ++s) {
             planners[s].reset(this->params.n_max);
+        }
+        if (copy_proposer_enabled) {
+            copy_proposers.resize(n_seq);
         }
     }
 
@@ -2300,6 +2630,9 @@ public:
                 draw_seed[seq_id] = -1;
             }
             reset_adaptive(seq_id);
+            if (copy_proposer_enabled && seq_id < (llama_seq_id) copy_proposers.size()) {
+                copy_proposers[seq_id].reset(prompt);
+            }
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -2339,12 +2672,31 @@ public:
         const bool    req_single_seq = (n_drafting_req == 1);
         const int64_t t_entry_us     = use_planner ? ggml_time_us() : 0;
 
+        const llama_vocab * vocab_copy = copy_proposer_enabled ? llama_model_get_vocab(llama_get_model(ctx_dft)) : nullptr;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
             adapt_n_draft_last[seq_id] = 0;
+
+            if (copy_proposer_enabled) {
+                copy_proposers[seq_id].on_draft_begin(dp.pos0, dp.id_last);
+                const bool prob_reject = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
+                if (fixed_n <= 0 && !prob_reject) {
+                    int32_t n_copy_max = params.n_max;
+                    if (dp.n_max > 0) {
+                        n_copy_max = std::min<int32_t>(n_copy_max, dp.n_max);
+                    }
+                    if (copy_proposers[seq_id].propose(n_copy_max, vocab_copy, *dp.result)) {
+                        adapt_n_draft_last[seq_id] = (int32_t) dp.result->size();
+                        continue; // Wave 61: zero-cost CPU prompt-copy hit (skips ctx_dft!)
+                    }
+                } else {
+                    copy_proposers[seq_id].insert_cur();
+                }
+            }
 
             if (use_planner && planners[seq_id].on_draft_entry(t_entry_us, req_single_seq, params.n_min)) {
                 continue; // Wave 46 Planner v3: k=0 Plain M=1 bypass (skips ctx_dft!)
@@ -2587,6 +2939,10 @@ public:
                     ? std::min<int32_t>((int32_t) result.size(), dp.n_max)
                     : (int32_t) result.size();
             }
+
+            if (copy_proposer_enabled) {
+                copy_proposers[seq_id].record_dspark_draft(result);
+            }
         }
         if (spec_timer) {
             st.dft_sample_us = ggml_time_us() - t_draft_dec_end_us;
@@ -2601,6 +2957,14 @@ public:
         pos_rounds[seq_id]++;
         for (uint32_t i = 0; i < 7u && i < (uint32_t) n_accepted; ++i) {
             pos_acc[seq_id][i]++;
+        }
+
+        if (copy_proposer_enabled && seq_id < (llama_seq_id) copy_proposers.size()) {
+            const bool was_copy = copy_proposers[seq_id].on_accept(n_accepted);
+            if (was_copy) {
+                adapt_n_draft_last[seq_id] = 0;
+                return;
+            }
         }
 
         if (fixed_n > 0) {
@@ -2671,6 +3035,13 @@ public:
                 r, c[0], c[1], c[2], c[3], c[4], c[5], c[6],
                 c[0] * inv_r, c[1] * inv_r, c[2] * inv_r, c[3] * inv_r,
                 c[4] * inv_r, c[5] * inv_r, c[6] * inv_r);
+            if (copy_proposer_enabled && s < (llama_seq_id) copy_proposers.size() && copy_proposers[s].n_copy_rounds > 0u) {
+                const auto & cp = copy_proposers[s];
+                const double pct = cp.n_copy_drafted > 0u ? (100.0 * (double) cp.n_copy_accepted / (double) cp.n_copy_drafted) : 0.0;
+                std::fprintf(stderr,
+                    "[DSPARK_COPY] rounds=%u acc=%u/%u (%.1f%%)\n",
+                    cp.n_copy_rounds, cp.n_copy_accepted, cp.n_copy_drafted, pct);
+            }
             std::fflush(stderr);
         }
     }
