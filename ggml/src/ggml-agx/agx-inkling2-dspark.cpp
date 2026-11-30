@@ -999,8 +999,11 @@ bool agx_i2_execute_dspark_draft_cgraph(agx_backend_context *         ctx,
     const size_t sz_inter_f16= agx_align_up((size_t) M_cap * F * sizeof(uint16_t), AGX_CACHE_LINE_BYTES);
     const size_t sz_ss       = agx_align_up((size_t) ((D + 7u) / 8u) * 32u * sizeof(float), AGX_CACHE_LINE_BYTES);
     const size_t sz_counters = 69u * AGX_CACHE_LINE_BYTES; // [0]=Mode15 done_cnt, [1..64]=Mode16 done_heads, [65..68]=Mode13 fused merge done_cnt[0..3]
-    const size_t sz_lm_pad   = G.lm_pad_aliases_out
-        ? agx_align_up((size_t) M * G.n_vocab_padded * sizeof(float), AGX_CACHE_LINE_BYTES) : 0u;
+    // Wave 60 Bug-2 Fix: ALWAYS isolate va_lm_pad inside dspark_scratch_bo so it is
+    // strictly disjoint from every ggml_gallocr output buffer (final_out_va, final_h_nextn_va,
+    // topk_rows[0..7]). Previously gallocr could alias lm_head_pad_va with h_nextn/topk,
+    // causing Markov steps 0..6 writes to clobber va_lm_pad[7] before step 7 read it!
+    const size_t sz_lm_pad   = agx_align_up((size_t) M * G.n_vocab_padded * sizeof(float), AGX_CACHE_LINE_BYTES);
     static const bool dspark_profile = agx_env_nonzero("GGML_AGX_DSPARK_PROFILE");
     const size_t sz_prof_topk = (dspark_profile && G.has_any_topk && !G.topk_rows.empty())
         ? agx_align_up(G.topk_rows.size() * sizeof(agx_w7_dspark_topk_entry), AGX_CACHE_LINE_BYTES) : 0u;
@@ -1026,7 +1029,7 @@ bool agx_i2_execute_dspark_draft_cgraph(agx_backend_context *         ctx,
     const size_t o_inter_f16 = take_off(sz_inter_f16);
     const size_t o_ss        = take_off(sz_ss);
     const size_t o_counters  = take_off(sz_counters);
-    const size_t o_lm_pad    = sz_lm_pad ? take_off(sz_lm_pad) : 0u;
+    const size_t o_lm_pad    = take_off(sz_lm_pad);
     const size_t o_prof_topk = sz_prof_topk ? take_off(sz_prof_topk) : 0u;
     const size_t alloc_sz    = std::max<size_t>(cur_off, 8u * 1024u * 1024u);
 
@@ -1063,7 +1066,7 @@ bool agx_i2_execute_dspark_draft_cgraph(agx_backend_context *         ctx,
     const uint64_t va_done_cnt    = sb + o_counters;
     const uint64_t va_done_heads  = sb + o_counters + AGX_CACHE_LINE_BYTES;
     const uint64_t va_w2_done_cnt = sb + o_counters + 65u * AGX_CACHE_LINE_BYTES;
-    const uint64_t va_lm_pad      = G.lm_pad_aliases_out ? (sb + o_lm_pad) : G.lm_head_pad_va;
+    const uint64_t va_lm_pad      = sb + o_lm_pad;
 
     auto * kv_pool = static_cast<agx_kv_hybrid_pool *>(ctx->kv_hybrid_state);
     agx_cdm_stream * stream = ctx->stream;
