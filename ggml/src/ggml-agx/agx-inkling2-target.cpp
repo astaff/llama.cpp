@@ -637,6 +637,12 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         return (cur_va == slc->h_cur) ? va_h_alt : slc->h_cur;
     };
 
+    static const bool w61_auto_barrier = []() {
+        const char * e = std::getenv("GGML_AGX_W61_AUTO_BARRIER");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    const uint64_t embd_row_B = (uint64_t) M * D * sizeof(float);
+
     auto emit_layer_inp_stores = [&](const std::vector<w4_layer_inp_store> & stores, uint64_t src_va) -> bool {
         for (const auto & st : stores) {
             const bool vec4_ok = ((D & 3u) == 0u) && ((st.dst_nb1_B & 15u) == 0u);
@@ -645,6 +651,12 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 (st.ids_is_i64 ? 1u : 0u) | (vec4_ok ? 2u : 0u)
             };
             const uint32_t gx = vec4_ok ? (((D >> 2u) + 255u) / 256u) : ((D + 255u) / 256u);
+            if (w61_auto_barrier) {
+                const uint64_t dst_span = (uint64_t) std::max<uint32_t>(M, 1u) * (uint64_t) std::max<uint32_t>(st.dst_nb1_B, D * 4u);
+                agx_cdm_auto_barrier(stream,
+                                     { { src_va, embd_row_B }, { st.ids_va, (uint64_t) M * (st.ids_is_i64 ? 8u : 4u) } },
+                                     { { st.dst_va, dst_span } });
+            }
             if (!agx_cdm_dispatch(stream, eng->k_w4_scatter_rows_f32, gx, M, 1u,
                                   &sp, sizeof(sp), AGX_BARRIER_NONE)) {
                 return false;
@@ -654,6 +666,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
     };
 
     auto emit_step0 = [&]() -> bool {
+        if (w61_auto_barrier) {
+            agx_cdm_hazard_reset(stream);
+        }
         uint32_t emb_rb = 0;
         embd_rmsnorm_push ep{};
         ep.embd_va    = agx_tensor_gpu_va(W.tok_embd);
@@ -665,12 +680,20 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         ep.wtype      = agx_inkling2_tensor_wtype(W.tok_embd, &emb_rb);
         ep.row_bytes  = emb_rb;
         ep.eps        = hp.f_norm_rms_eps;
+        if (w61_auto_barrier) {
+            agx_cdm_auto_barrier(stream,
+                                 { { G.inp_tokens_va, (uint64_t) M * sizeof(int32_t) } },
+                                 { { va_h_0, embd_row_B } });
+        }
         if (!agx_cdm_dispatch(stream, eng->k_embd_rmsnorm, M, 1u, 1u, &ep, sizeof(ep), AGX_BARRIER_NONE)) {
             return false;
         }
         for (uint32_t v = 0; v < 48u; ++v) {
             if (G.passes[v].rs_zero_va && G.passes[v].rs_zero_elems > 0u) {
                 w4_fill_f32_push fp{ G.passes[v].rs_zero_va, G.passes[v].rs_zero_elems, 0.0f };
+                if (w61_auto_barrier) {
+                    agx_cdm_auto_barrier(stream, {}, { { fp.dst_va, (uint64_t) fp.n_elems * sizeof(float) } });
+                }
                 if (!agx_cdm_dispatch(stream, eng->k_w4_fill_f32, (fp.n_elems + 255u) / 256u, 1u, 1u,
                                       &fp, sizeof(fp), AGX_BARRIER_NONE)) {
                     return false;
@@ -679,13 +702,21 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         }
         if (G.export_tok_norm != 0ull) {
             copy_f32_push cp{ va_h_0, G.export_tok_norm, M * D, 0u };
-            agx_cdm_barrier_usc(stream);
+            if (w61_auto_barrier) {
+                agx_cdm_auto_barrier(stream,
+                                     { { va_h_0, embd_row_B } },
+                                     { { G.export_tok_norm, embd_row_B } });
+            } else {
+                agx_cdm_barrier_usc(stream);
+            }
             if (!agx_cdm_dispatch(stream, eng->k_copy_f32, (M * D + 255u) / 256u, 1u, 1u,
                                   &cp, sizeof(cp), AGX_BARRIER_NONE)) {
                 return false;
             }
         }
-        agx_cdm_barrier_usc(stream);
+        if (!w61_auto_barrier) {
+            agx_cdm_barrier_usc(stream);
+        }
 
         if (!emit_layer_inp_stores(G.tok_norm_stores, va_h_0)) {
             return false;
@@ -696,6 +727,11 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             va_h_0, agx_tensor_gpu_va(W.layers[0].attn_norm), L.x_q,
             D, M, hp.f_norm_rms_eps, 0u, L.x_q_f16
         };
+        if (w61_auto_barrier) {
+            agx_cdm_auto_barrier(stream,
+                                 { { va_h_0, embd_row_B } },
+                                 { { L.x_q, embd_row_B }, { L.x_q_f16, embd_row_B / 2u } });
+        }
         return agx_cdm_dispatch(stream, eng->k_rmsnorm_f32, M, 1u, 1u, &np, sizeof(np), AGX_BARRIER_STRONG_USC);
     };
 
@@ -729,6 +765,22 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         }
 
         agx_w5_pass_desc mdescs[48]{};
+        bool moe_grp_fused_v[48]{};
+        bool moe_red_fused_v[48]{};
+        static const bool w61_fuse_moe_grp = []() {
+            const char * e = std::getenv("GGML_AGX_W61_FUSE_MOE_GRP");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        static const bool w61_fuse_down_red = []() {
+            const char * e = std::getenv("GGML_AGX_W61_FUSE_DOWN_RED");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        const bool can_w61_hm3_rtr = (M >= 2u && M <= 8u && hp.n_expert <= 128u && hp.n_expert_used == 8u &&
+                                      eng->va_hm_sync != 0ull && ((agx_w56_fuse_mask() & 0x02u) != 0u) &&
+                                      eng->w17_hm3.k_w56_hm3_rb != nullptr &&
+                                      (((M <= 4u) ? eng->w17_hm3.k_w56_s3_rtr_top8_m4 : eng->w17_hm3.k_w56_s3_rtr_top8_m8) != nullptr));
+        const bool can_w61_hm4_s0  = (M >= 2u && M <= 8u && hp.n_expert <= 128u && hp.n_expert_used == 8u &&
+                                      eng->va_hm_sync != 0ull && ((agx_w52_nonmoe_mask() & 0x04u) != 0u));
         std::vector<uint64_t> m_blocks;
         m_blocks.reserve(6);
         std::vector<uint64_t> m_bank;
@@ -928,6 +980,30 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             d.n_tokens            = M;
             d.rollback_slots      = P.rollback_slots;
             d.rollback_stride_f32 = P.rollback_stride_f32;
+
+            if ((w61_fuse_moe_grp && can_w61_hm3_rtr) || (w61_fuse_down_red && can_w61_hm4_s0)) {
+                agx_weight_layout gu_l = AGX_WEIGHT_F32, dn_l = AGX_WEIGHT_F32;
+                agx_moe_m8_grp_meta gmeta{};
+                if (!s6_post_conv_v[v] &&
+                    agx_gemm_infer_weight_layout(layer.ffn_gate_up_exps, &gu_l) &&
+                    agx_gemm_infer_weight_layout(layer.ffn_down_exps,    &dn_l) &&
+                    agx_moe_prepare_m8_grp(moe_runner, M, D, hp.n_ff_exp, hp.n_expert_used, gu_l, dn_l, &gmeta)) {
+                    if (w61_fuse_moe_grp && can_w61_hm3_rtr) {
+                        d.moe_grp_header_va = gmeta.header_va;
+                        d.moe_grp_groups_va = gmeta.groups_va;
+                        d.moe_gu_grid_z     = gmeta.gu_grid_z;
+                        d.moe_dn_grid_z     = gmeta.dn_grid_z;
+                        d.moe_s5_lx         = gmeta.s5_lx;
+                        d.moe_s6_lx         = gmeta.s6_lx;
+                        moe_grp_fused_v[v]  = true;
+                    }
+                    const bool nhl = (v < 47u && G.passes[v + 1u].has_loop);
+                    if (w61_fuse_down_red && can_w61_hm4_s0 && eng->w17_hm4.k_stage0_m28_w52[nhl ? 1u : 0u] != nullptr) {
+                        d.moe_down_bo_va   = gmeta.down_bo_va;
+                        moe_red_fused_v[v] = true;
+                    }
+                }
+            }
 
             m_cur_va = next_cur_va;
         }
@@ -1172,6 +1248,18 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                               : ((M >= 5u && M <= 8u && ((w52_nonmoe & 0x08u) != 0u) && eng->k_w52_qkv_prep_m8)
                                               ? eng->k_w52_qkv_prep_m8
                                               : eng->k_w12_qkv_prep);
+                if (w61_auto_barrier && !use_inline_swa_m1) {
+                    const agx_cdm_buf_access qkv_reads[] = {
+                        { raw_va[0], (uint64_t) M * raw_stride[0] * sizeof(float) },
+                        { raw_va[4], (uint64_t) M * raw_stride[4] * sizeof(float) },
+                        { raw_va[5], (uint64_t) M * raw_stride[5] * sizeof(float) },
+                    };
+                    const agx_cdm_buf_access qkv_writes[] = {
+                        { L.q_out, (uint64_t) M * 24u * 128u * sizeof(float) },
+                        { need_pack_qgate ? L.qgate_compact : L.q_out, (uint64_t) M * 24u * 128u * sizeof(float) },
+                    };
+                    agx_cdm_assert_disjoint(stream, qkv_reads, 3u, qkv_writes, need_pack_qgate ? 2u : 1u, "qkv_prep");
+                }
                 if (!agx_cdm_dispatch(stream, k_qkv_prep, 40u, 1u, 1u,
                                       &pc, sizeof(pc),
                                       use_inline_swa_m1 ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_NONE)) {
@@ -1186,6 +1274,17 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     rtpc.dst_va       = P.rel_table_va;
                     rtpc.sinks_dst_va = need_pack_sinks ? L.sinks_compact : 0ull;
                     rtpc.eff_rows     = P.rel_table_len;
+                    if (w61_auto_barrier) {
+                        const agx_cdm_buf_access rel_reads[] = {
+                            { raw_va[2], (uint64_t) M * raw_stride[2] * sizeof(float) },
+                            { raw_va[3], (uint64_t) M * raw_stride[3] * sizeof(float) },
+                        };
+                        const agx_cdm_buf_access rel_writes[] = {
+                            { P.rel_table_va, (uint64_t) 24u * M * P.rel_table_len * sizeof(uint16_t) },
+                            { need_pack_sinks ? L.sinks_compact : P.rel_table_va, (uint64_t) M * 24u * sizeof(float) },
+                        };
+                        agx_cdm_assert_disjoint(stream, rel_reads, 2u, rel_writes, need_pack_sinks ? 2u : 1u, "rel_bias_table");
+                    }
                     if (M == 1u && ((w45_m1_mask & 16u) != 0u) && eng->k_w45_rel_bias_table_m1) {
                         if (!agx_cdm_dispatch(stream, eng->k_w45_rel_bias_table_m1,
                                               (P.rel_table_len + 127u) / 128u, 1u, 24u,
@@ -1532,6 +1631,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 margs.post_conv_desc_va = s6_post_conv_v[v]
                     ? (w5m_descs_gpu_va + (uint64_t) v * sizeof(agx_w5_pass_desc))
                     : 0ull;
+                margs.grp_precomputed   = moe_grp_fused_v[v];
+                margs.skip_down_reduce  = moe_red_fused_v[v];
                 if (!agx_moe_dispatch_fused_situ_down(moe_runner, stream, margs, AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
@@ -1743,10 +1844,16 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         for (size_t i = 0; i < G.logits_copies.size(); ++i) {
             const auto & lc = G.logits_copies[i];
             const bool is_last_ep = (i + 1u == G.logits_copies.size()) && G.greedy_writes.empty();
+            const uint64_t logits_row_B = (uint64_t) hp.n_vocab_unpadded * sizeof(float);
             copy_f32_push cp{
-                G.result_output_va + (uint64_t) lc.row * hp.n_vocab_unpadded * sizeof(float),
+                G.result_output_va + (uint64_t) lc.row * logits_row_B,
                 lc.dst_va, hp.n_vocab_unpadded, 0u
             };
+            if (w61_auto_barrier) {
+                agx_cdm_auto_barrier(stream,
+                                     { { cp.src_va, logits_row_B } },
+                                     { { cp.dst_va, logits_row_B } });
+            }
             if (!agx_cdm_dispatch(stream, eng->k_copy_f32, (hp.n_vocab_unpadded + 255u) / 256u, 1u, 1u,
                                   &cp, sizeof(cp), is_last_ep ? AGX_BARRIER_MEMORY_HOST : AGX_BARRIER_NONE)) {
                 return false;
@@ -1783,6 +1890,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         gpc.n_out       = G.n_out;
         gpc.n_splits    = 40u;
         gpc.n_writes    = (uint32_t) G.greedy_writes.size();
+        if (w61_auto_barrier) {
+            const uint64_t logits_tot_B = (uint64_t) G.n_out * hp.n_vocab_unpadded * sizeof(float);
+            agx_cdm_auto_barrier(stream,
+                                 { { gpc.logits_va, logits_tot_B } },
+                                 { { gpc.part_val_va, (uint64_t) G.n_out * 64u * sizeof(float) },
+                                   { gpc.part_idx_va, (uint64_t) G.n_out * 64u * sizeof(float) } });
+        }
         if (!agx_cdm_dispatch(stream, eng->k_w15_greedy_argmax, 40u, G.n_out, 1u,
                               &gpc, sizeof(gpc), AGX_BARRIER_MEMORY_HOST)) {
             return false;
