@@ -1346,7 +1346,7 @@ bool agx_moe_dispatch_bucket(agx_moe_runner *           r,
 static bool moe_m8_grp_enabled() {
     static const bool enabled = []() {
         const char * env = std::getenv("GGML_AGX_MOE_M8_GRP");
-        return !(env && env[0] == '0');
+        return (env && env[0] == '1');
     }();
     return enabled;
 }
