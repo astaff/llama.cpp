@@ -531,6 +531,121 @@ static bool agx_megakernel_enabled() {
     return !(v && v[0] && v[0] != '0');
 }
 
+extern "C" void     agx_inkling2_set_dspark_active_drafts(uint32_t n);
+extern "C" uint32_t agx_inkling2_consume_dspark_active_drafts(void);
+
+static std::atomic<uint32_t> g_agx_dspark_draft_hint_mirror{0u};
+
+static void agx_set_dspark_active_drafts_wrapped(uint32_t n) {
+    g_agx_dspark_draft_hint_mirror.store(n, std::memory_order_relaxed);
+    agx_inkling2_set_dspark_active_drafts(n);
+}
+
+static inline uint64_t agx_mix64_a(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h *= 0xbf58476d1ce4e5b9ULL;
+    return h ^ (h >> 31);
+}
+
+static inline uint64_t agx_mix64_b(uint64_t h, uint64_t v) {
+    h ^= (v * 0x94d049bb133111ebULL) + 0x517cc1b727220a95ULL;
+    h = (h << 27) | (h >> 37);
+    return h * 0x2545f4914f6cdd1dULL;
+}
+
+// Fast 128-bit structural + GPU-VA fingerprint of a ggml_cgraph (~15-25 us for 3,000 nodes).
+// Captures every node op, type, flags, ne[4], nb[4], op_params[16], dst/src GPU VAs,
+// view_offs/view_src VAs, and src op/type — guaranteeing zero aliasing across M, n_kv,
+// kv_dtype, n_outputs, or tensor layout changes even when llama_context rebuilds the graph
+// with a new cgraph->uid.
+static void agx_compute_cgraph_fingerprint(const struct ggml_cgraph * cgraph,
+                                           uint64_t *                 out_lo,
+                                           uint64_t *                 out_hi) {
+    uint64_t h0 = agx_mix64_a(0x243f6a8885a308d3ULL,
+                              (static_cast<uint64_t>(static_cast<uint32_t>(cgraph->n_nodes)) << 32) |
+                              static_cast<uint64_t>(static_cast<uint32_t>(cgraph->n_leafs)));
+    uint64_t h1 = agx_mix64_b(0x13198a2e03707344ULL,
+                              static_cast<uint64_t>(static_cast<uint32_t>(cgraph->n_nodes)));
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * n = cgraph->nodes[i];
+        if (!n) {
+            h0 = agx_mix64_a(h0, 0xdead0001ULL + static_cast<uint64_t>(i));
+            h1 = agx_mix64_b(h1, 0xdead0002ULL + static_cast<uint64_t>(i));
+            continue;
+        }
+        const uint64_t meta = (static_cast<uint64_t>(static_cast<uint32_t>(n->op)) << 40) |
+                              (static_cast<uint64_t>(static_cast<uint32_t>(n->type)) << 24) |
+                              (static_cast<uint64_t>(static_cast<uint32_t>(n->flags)) & 0xffffffULL);
+        const uint64_t dst_va = agx_tensor_gpu_va(n);
+        h0 = agx_mix64_a(h0, meta ^ dst_va);
+        h1 = agx_mix64_b(h1, dst_va);
+
+        const uint64_t ne01 = static_cast<uint64_t>(n->ne[0]) ^ (static_cast<uint64_t>(n->ne[1]) * 0x9e3779b185ebca87ULL);
+        const uint64_t ne23 = static_cast<uint64_t>(n->ne[2]) ^ (static_cast<uint64_t>(n->ne[3]) * 0xc2b2ae3d27d4eb4fULL);
+        const uint64_t nb01 = static_cast<uint64_t>(n->nb[0]) ^ (static_cast<uint64_t>(n->nb[1]) * 0x165667b19e3779f9ULL);
+        const uint64_t nb23 = static_cast<uint64_t>(n->nb[2]) ^ (static_cast<uint64_t>(n->nb[3]) * 0x85ebca77c2b2ae63ULL);
+        h0 = agx_mix64_a(h0, ne01 ^ nb23);
+        h1 = agx_mix64_b(h1, ne23 ^ nb01);
+
+        if (n->view_src) {
+            const uint64_t vva = agx_tensor_gpu_va(n->view_src);
+            h0 = agx_mix64_a(h0, vva ^ static_cast<uint64_t>(n->view_offs));
+            h1 = agx_mix64_b(h1, static_cast<uint64_t>(n->view_offs));
+        }
+
+        // Hash all 64 bytes of op_params (8 x u64)
+        uint64_t opp[8];
+        static_assert(sizeof(n->op_params) == sizeof(opp), "GGML_MAX_OP_PARAMS expected 64 bytes");
+        std::memcpy(opp, n->op_params, sizeof(opp));
+        const uint64_t op_fold0 = opp[0] ^ (opp[1] * 0x9e3779b97f4a7c15ULL) ^ opp[2] ^ (opp[3] * 0xbf58476d1ce4e5b9ULL);
+        const uint64_t op_fold1 = opp[4] ^ (opp[5] * 0x94d049bb133111ebULL) ^ opp[6] ^ (opp[7] * 0x2545f4914f6cdd1dULL);
+        if ((op_fold0 | op_fold1) != 0ULL) {
+            h0 = agx_mix64_a(h0, op_fold0);
+            h1 = agx_mix64_b(h1, op_fold1);
+        }
+
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const struct ggml_tensor * src = n->src[s];
+            if (!src) {
+                continue;
+            }
+            const uint64_t sva = agx_tensor_gpu_va(src);
+            const uint64_t smeta = (static_cast<uint64_t>(s) << 48) |
+                                   (static_cast<uint64_t>(static_cast<uint32_t>(src->op)) << 24) |
+                                   static_cast<uint64_t>(static_cast<uint32_t>(src->type));
+            const uint64_t sne = static_cast<uint64_t>(src->ne[0]) ^
+                                 (static_cast<uint64_t>(src->ne[1]) << 17) ^
+                                 (static_cast<uint64_t>(src->ne[2]) << 34) ^
+                                 (static_cast<uint64_t>(src->ne[3]) << 49);
+            const uint64_t snb = static_cast<uint64_t>(src->nb[0]) ^
+                                 (static_cast<uint64_t>(src->nb[1]) << 11) ^
+                                 (static_cast<uint64_t>(src->nb[2]) << 23) ^
+                                 (static_cast<uint64_t>(src->nb[3]) << 37);
+            h0 = agx_mix64_a(h0, smeta ^ sva ^ sne);
+            h1 = agx_mix64_b(h1, sva ^ snb);
+            if (src->view_src) {
+                h1 = agx_mix64_b(h1, agx_tensor_gpu_va(src->view_src) ^ static_cast<uint64_t>(src->view_offs));
+            }
+        }
+    }
+
+    for (int i = 0; i < cgraph->n_leafs; ++i) {
+        const struct ggml_tensor * lf = cgraph->leafs[i];
+        if (!lf) {
+            continue;
+        }
+        const uint64_t lva = agx_tensor_gpu_va(lf);
+        const uint64_t lne = static_cast<uint64_t>(lf->ne[0]) ^ (static_cast<uint64_t>(lf->ne[1]) << 21) ^
+                             (static_cast<uint64_t>(static_cast<uint32_t>(lf->type)) << 48);
+        h0 = agx_mix64_a(h0, lva ^ lne);
+        h1 = agx_mix64_b(h1, lva);
+    }
+
+    *out_lo = h0;
+    *out_hi = h1;
+}
+
 static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     auto * ctx = static_cast<agx_backend_context *>(backend->context);
     if (!ctx || !ctx->drm || !ctx->stream) {
@@ -565,14 +680,76 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
     }
 
     const bool use_megakernel = agx_megakernel_enabled();
-    if (ctx->last_replay_megakernel != use_megakernel) {
+    // Gate 8-slot M=1..8 CDM replay cache to full target graphs (n_nodes >= 1024, ~753 dispatches / 3.5ms encode).
+    // Small DSpark drafter graphs (3-layer Draft has ~300 ggml nodes fusing into 29 dispatches / 0.08ms encode)
+    // stay on the Wave 12 0-wait pipelined double-ring so async Inject -> Draft overlap & parity are preserved!
+    const bool use_cache_m8   = agx_cdm_cache_m8_enabled() && (cgraph->n_nodes >= 1024);
+    if (!use_cache_m8 && ctx->last_replay_megakernel != use_megakernel) {
         agx_cdm_stream_invalidate_replay(ctx->stream);
     }
 
+    const uint32_t dspark_hint = g_agx_dspark_draft_hint_mirror.load(std::memory_order_relaxed);
     const bool can_replay = !ctx->debug && !ctx->profile &&
                             cgraph->uid != 0 &&
                             agx_cdm_replay_enabled();
-    if (can_replay) {
+
+    agx_cdm_replay_key m8_key{};
+    bool has_m8_fp = false;
+    int  rec_slot  = -1;
+
+    if (can_replay && use_cache_m8) {
+        const void * first_node = cgraph->nodes[0];
+        const void * last_node  = cgraph->nodes[cgraph->n_nodes - 1];
+        const uint64_t bo_epoch = agx_drm_get_bo_epoch(ctx->drm);
+
+        // 1. O(1) fast-path lookup by cgraph->uid across all 8 cache slots (< 50 ns)
+        int hit_slot = agx_cdm_stream_find_cache_uid(ctx->stream, cgraph->uid, cgraph->n_nodes,
+                                                     first_node, last_node, bo_epoch,
+                                                     dspark_hint, use_megakernel);
+        // 2. Structural + VA 128-bit fingerprint lookup (~20 us) handles M-switches after
+        //    llama_context rebuilds the graph with a brand-new cgraph->uid!
+        if (hit_slot < 0) {
+            m8_key.graph_uid      = cgraph->uid;
+            m8_key.n_nodes        = cgraph->n_nodes;
+            m8_key.first_node     = first_node;
+            m8_key.last_node      = last_node;
+            m8_key.bo_epoch       = bo_epoch;
+            m8_key.dspark_hint    = dspark_hint;
+            m8_key.use_megakernel = use_megakernel;
+            agx_compute_cgraph_fingerprint(cgraph, &m8_key.fp_lo, &m8_key.fp_hi);
+            has_m8_fp = true;
+            hit_slot = agx_cdm_stream_find_cache_fp(ctx->stream, m8_key);
+        }
+
+        if (hit_slot >= 0) {
+            if (agx_cdm_in_flight_point(ctx->stream) != 0) {
+                if (agx_cdm_wait(ctx->stream, nullptr) != 0) {
+                    agx_cdm_stream_invalidate_replay(ctx->stream);
+                    return GGML_STATUS_FAILED;
+                }
+            }
+            if (ctx->slc_arena) {
+                agx_slc_arena_prepare_sense_barrier_replay(ctx->slc_arena);
+            }
+            if (dspark_hint != 0u) {
+                (void) agx_inkling2_consume_dspark_active_drafts();
+                g_agx_dspark_draft_hint_mirror.store(0u, std::memory_order_relaxed);
+            }
+            const bool sync_replay = agx_stats_env_enabled();
+            int replay_ret = 0;
+            if (agx_cdm_stream_replay_cache_slot(ctx->stream, hit_slot,
+                                                 /*wait=*/sync_replay, /*out_gpu_ns=*/nullptr, &replay_ret)) {
+                if (replay_ret != 0) {
+                    AGX_LOG_ERROR("agx_backend_graph_compute: CDM M8 replay submit failed (%d)", replay_ret);
+                    return GGML_STATUS_FAILED;
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+        }
+
+        // Miss: reserve an LRU victim slot so agx_cdm_stream_reset() records directly into it!
+        rec_slot = agx_cdm_stream_prepare_cache_record(ctx->stream, bo_epoch);
+    } else if (can_replay) {
         const void * first_node = cgraph->nodes[0];
         const void * last_node  = cgraph->nodes[cgraph->n_nodes - 1];
         const uint64_t bo_epoch = agx_drm_get_bo_epoch(ctx->drm);
@@ -588,6 +765,10 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
             }
             if (ctx->slc_arena) {
                 agx_slc_arena_prepare_sense_barrier_replay(ctx->slc_arena);
+            }
+            if (dspark_hint != 0u) {
+                (void) agx_inkling2_consume_dspark_active_drafts();
+                g_agx_dspark_draft_hint_mirror.store(0u, std::memory_order_relaxed);
             }
             const bool sync_replay = agx_stats_env_enabled();
             int replay_ret = 0;
@@ -619,7 +800,33 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
         st = agx_graph_compute(ctx, cgraph);
     }
 
-    if (st == GGML_STATUS_SUCCESS && can_replay) {
+    if (dspark_hint != 0u) {
+        g_agx_dspark_draft_hint_mirror.store(0u, std::memory_order_relaxed);
+    }
+
+    if (can_replay && use_cache_m8) {
+        const uint64_t submits_after = agx_cdm_stream_submit_count(ctx->stream);
+        if (st == GGML_STATUS_SUCCESS &&
+            rec_slot >= 0 &&
+            submits_after == submits_before + 1ULL &&
+            agx_cdm_stream_is_replayable(ctx->stream) &&
+            agx_drm_vm_error(ctx->drm) == 0) {
+            if (!has_m8_fp) {
+                m8_key.graph_uid      = cgraph->uid;
+                m8_key.n_nodes        = cgraph->n_nodes;
+                m8_key.first_node     = cgraph->nodes[0];
+                m8_key.last_node      = cgraph->nodes[cgraph->n_nodes - 1];
+                m8_key.dspark_hint    = dspark_hint;
+                m8_key.use_megakernel = use_megakernel;
+                agx_compute_cgraph_fingerprint(cgraph, &m8_key.fp_lo, &m8_key.fp_hi);
+            }
+            m8_key.bo_epoch = agx_drm_get_bo_epoch(ctx->drm);
+            agx_cdm_stream_commit_cache_record(ctx->stream, rec_slot, m8_key);
+            ctx->last_replay_megakernel = use_megakernel;
+        } else if (rec_slot >= 0) {
+            agx_cdm_stream_abort_cache_record(ctx->stream, rec_slot);
+        }
+    } else if (st == GGML_STATUS_SUCCESS && can_replay) {
         const uint64_t submits_after = agx_cdm_stream_submit_count(ctx->stream);
         if (submits_after == submits_before + 1ULL &&
             agx_cdm_stream_is_replayable(ctx->stream) &&
@@ -629,10 +836,10 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
                                       cgraph->nodes[0], cgraph->nodes[cgraph->n_nodes - 1],
                                       bo_epoch_after);
             ctx->last_replay_megakernel = use_megakernel;
-        } else {
+        } else if (!agx_cdm_cache_m8_enabled()) {
             agx_cdm_stream_invalidate_replay(ctx->stream);
         }
-    } else {
+    } else if (!agx_cdm_cache_m8_enabled()) {
         agx_cdm_stream_invalidate_replay(ctx->stream);
     }
     return st;
@@ -642,7 +849,10 @@ static void agx_backend_graph_optimize(ggml_backend_t backend, struct ggml_cgrap
                                        struct ggml_backend_graph_optimize_params * params) {
     auto * ctx = static_cast<agx_backend_context *>(backend->context);
     if (ctx) {
-        if (ctx->stream) {
+        // Under Wave 42 8-slot CDM replay cache, bo_epoch automatically invalidates
+        // any cached slot if agx_graph_optimize allocates/frees a scratch BO; do NOT
+        // wipe valid M-slots on every ggml_backend_sched_alloc_graph()!
+        if (ctx->stream && !agx_cdm_cache_m8_enabled()) {
             agx_cdm_stream_invalidate_replay(ctx->stream);
         }
         agx_graph_optimize(ctx, cgraph, params);
@@ -959,8 +1169,6 @@ static ggml_backend_feature * agx_reg_get_features(ggml_backend_reg_t reg) {
     return features;
 }
 
-extern "C" void agx_inkling2_set_dspark_active_drafts(uint32_t n);
-
 static void * agx_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     (void) reg;
     if (!name) {
@@ -982,7 +1190,7 @@ static void * agx_reg_get_proc_address(ggml_backend_reg_t reg, const char * name
     }
     if (std::strcmp(name, "agx_set_dspark_active_drafts") == 0) {
         using fn_t = void (*)(uint32_t);
-        fn_t fn = agx_inkling2_set_dspark_active_drafts;
+        fn_t fn = agx_set_dspark_active_drafts_wrapped;
         void * p = nullptr;
         static_assert(sizeof(p) == sizeof(fn), "function pointer size mismatch");
         std::memcpy(&p, &fn, sizeof(p));

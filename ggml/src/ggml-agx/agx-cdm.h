@@ -138,10 +138,26 @@ void             agx_cdm_reset_stats(agx_cdm_stream * stream);
 bool             agx_cdm_is_empty(const agx_cdm_stream * stream);
 
 // Steady-state CDM graph replay (toggleable via GGML_AGX_NO_REPLAY=1).
-// When a ggml_cgraph repeats with identical uid, topology, and device BO epoch,
-// `agx_cdm_stream_try_replay` re-submits the already-recorded CDM/Ioto/Arg BOs
-// in place with zero CPU re-encoding.
+// Wave 42: 8-slot multi-M CDM replay cache (toggleable via GGML_AGX_CDM_CACHE_M8=0, default 1).
+// When a ggml_cgraph repeats with identical uid OR identical structural+VA fingerprint and
+// device BO epoch, `agx_cdm_stream_replay_cache_slot` re-submits the pre-recorded slot
+// directly with 0.0 ms CPU re-encoding — even across dynamic DSpark M switches!
+static constexpr uint32_t AGX_CDM_REPLAY_SLOTS = 8u;
+
+struct agx_cdm_replay_key {
+    uint64_t     graph_uid      = 0;
+    int          n_nodes        = 0;
+    const void * first_node     = nullptr;
+    const void * last_node      = nullptr;
+    uint64_t     bo_epoch       = 0;
+    uint64_t     fp_lo          = 0;
+    uint64_t     fp_hi          = 0;
+    uint32_t     dspark_hint    = 0;
+    bool         use_megakernel = true;
+};
+
 bool             agx_cdm_replay_enabled();
+bool             agx_cdm_cache_m8_enabled();
 uint64_t         agx_cdm_stream_record_gen(const agx_cdm_stream * stream);
 uint64_t         agx_cdm_stream_submit_count(const agx_cdm_stream * stream);
 bool             agx_cdm_stream_is_replayable(const agx_cdm_stream * stream);
@@ -168,6 +184,30 @@ void             agx_cdm_stream_tag_replay(agx_cdm_stream * stream,
                                            const void *     last_node,
                                            uint64_t         bo_epoch);
 void             agx_cdm_stream_invalidate_replay(agx_cdm_stream * stream);
+
+// Wave 42 8-slot CDM replay cache API (returns slot index 0..7 on hit, -1 on miss)
+int              agx_cdm_stream_find_cache_uid(const agx_cdm_stream * stream,
+                                               uint64_t               graph_uid,
+                                               int                    n_nodes,
+                                               const void *           first_node,
+                                               const void *           last_node,
+                                               uint64_t               bo_epoch,
+                                               uint32_t               dspark_hint,
+                                               bool                   use_megakernel);
+int              agx_cdm_stream_find_cache_fp(agx_cdm_stream *           stream,
+                                              const agx_cdm_replay_key & key);
+bool             agx_cdm_stream_replay_cache_slot(agx_cdm_stream * stream,
+                                                  int              slot_idx,
+                                                  bool             wait,
+                                                  uint64_t *       out_gpu_ns,
+                                                  int *            out_ret);
+int              agx_cdm_stream_prepare_cache_record(agx_cdm_stream * stream,
+                                                     uint64_t         bo_epoch);
+bool             agx_cdm_stream_commit_cache_record(agx_cdm_stream *           stream,
+                                                    int                        slot_idx,
+                                                    const agx_cdm_replay_key & key);
+void             agx_cdm_stream_abort_cache_record(agx_cdm_stream * stream,
+                                                   int              slot_idx);
 
 // Low-level HAL200/G17P CDM packet encoders (also callable from unit tests)
 uint32_t         agx_cdm_encode_barrier_word(agx_barrier_mode mode);

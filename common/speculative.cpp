@@ -1393,8 +1393,26 @@ struct dspark_width_planner {
     static constexpr float   k_seq_decay    = 0.94f;
     static constexpr float   k_bin_prior_w  = 2.0f;
     static constexpr float   k_slot_prior_w = 6.0f;
-    static constexpr float   k_switch_ms    = 3.5f;  // CDM replay miss cost on M change
-    static constexpr float   k_hyst_ratio   = 1.06f; // 6% sustained gain required to switch regime
+    static constexpr float   k_switch_ms    = 3.5f;  // Legacy 1-slot CDM replay miss cost (when GGML_AGX_CDM_CACHE_M8=0)
+    static constexpr float   k_hyst_ratio   = 1.06f; // Legacy hysteresis ratio (when GGML_AGX_CDM_CACHE_M8=0)
+
+    static bool cdm_cache_m8_enabled() {
+        static const bool enabled = []() {
+            // Opt-in Wave 42 0ms-switch planner (GGML_AGX_PLANNER_W42=1).
+            // Default 0 keeps the exact Wave 40 v2 width sequence so GGML_AGX_CDM_CACHE_M8=1
+            // vs 0 preserves bit-exact I_PARITY SHA match on --temp 0!
+            const char * vp = std::getenv("GGML_AGX_PLANNER_W42");
+            if (!vp || !vp[0] || vp[0] == '0') {
+                return false;
+            }
+            const char * v = std::getenv("GGML_AGX_CDM_CACHE_M8");
+            if (!v || !v[0]) {
+                return true;
+            }
+            return v[0] != '0';
+        }();
+        return enabled;
+    }
 
     // Non-uniform confidence bin upper edges (finer resolution in [0.60, 1.0])
     static constexpr float k_bin_edges[N_BINS] = {
@@ -1435,6 +1453,7 @@ struct dspark_width_planner {
     int32_t  active_k      = 3;
     int32_t  steady_rounds = 0;
     uint32_t n_rounds      = 0;
+    uint32_t warmed_k_mask = 0u;
     bool     probed_high   = false;
     int32_t  probe_rem     = 0;
 
@@ -1471,6 +1490,7 @@ struct dspark_width_planner {
         active_k            = std::clamp<int32_t>(std::min<int32_t>(3, n_max_cfg), 1, K_MAX);
         steady_rounds       = 0;
         n_rounds            = 0;
+        warmed_k_mask       = 0u;
         probed_high         = false;
         probe_rem           = 0;
         n_switches          = 0;
@@ -1521,18 +1541,20 @@ struct dspark_width_planner {
         if (n_avail == 0) {
             return 0;
         }
-        // During a 2-round high-width latency probe, keep full width for a clean steady-state sample
+        // During a high-width latency probe, keep full width for a clean steady-state sample
         if (probe_rem > 0) {
             return n_avail;
         }
-        // In narrow regimes (active_k <= 3), never panic-truncate on a single noisy round
-        // (avoids CDM replay thrashing; the regime controller handles 3 <-> 2 cleanly).
-        if (active_k <= 3) {
+
+        const bool m8_cache = cdm_cache_m8_enabled();
+        if (!m8_cache && active_k <= 3) {
+            // Legacy 1-slot CDM mode: avoid replay thrashing in narrow regimes
             return n_avail;
         }
 
-        // Wide regime (active_k >= 4): stay at n_avail (0 switch cost) unless a confidence cliff
-        // makes a smaller k >= 3 beat n_avail even after paying switch-out + switch-back (2 * k_switch_ms).
+        // Wave 42 (8-slot CDM replay cache): 0.0 ms switch cost across warmed M=1..8 ->
+        // allow per-round optimal k* = argmax(expected_tokens(k) / round_ms[k]) with zero sticky lag!
+        // Keep floor at min(3, n_avail) so single-round confidence noise never over-truncates below k=3.
         const int32_t k_lo = std::max<int32_t>(n_min, std::min<int32_t>(3, n_avail));
 
         double  best_tps = -1.0;
@@ -1547,8 +1569,14 @@ struct dspark_width_planner {
             if (k < k_lo) {
                 continue;
             }
-            const float sw_pen = (k != n_avail) ? (2.0f * k_switch_ms) : 0.0f;
-            const double tps   = exp_tok / (double) std::max(round_ms[k] + sw_pen, 0.5f);
+            float sw_pen = 0.0f;
+            if (!m8_cache) {
+                sw_pen = (k != n_avail) ? (2.0f * k_switch_ms) : 0.0f;
+            } else if (k != n_avail && k < 32 && (warmed_k_mask & (1u << k)) == 0u) {
+                // Amortized one-time cold-slot warmup guard (0.0 ms once warmed!)
+                sw_pen = 0.35f;
+            }
+            const double tps = exp_tok / (double) std::max(round_ms[k] + sw_pen, 0.5f);
             if (tps > best_tps) {
                 best_tps = tps;
                 best_k   = k;
@@ -1610,8 +1638,17 @@ struct dspark_width_planner {
             slot_pred[i] = k_slot_decay * slot_pred[i] + p_bin;
         }
 
-        // 2. Update steady-state round latency model (skip switch rounds so CDM replay misses don't pollute)
-        if (single_seq && !is_switch && t_start > 0 && t_now_us > t_start) {
+        const bool m8_cache  = cdm_cache_m8_enabled();
+        const bool is_cold_k = (k < 32) && ((warmed_k_mask & (1u << k)) == 0u);
+        if (k < 32) {
+            warmed_k_mask |= (1u << k);
+        }
+
+        // 2. Update steady-state round latency model:
+        //    Under 8-slot CDM replay cache, warm M-switches hit replay (0.0 ms), so only
+        //    skip the first cold visit to k; under legacy 1-slot mode, skip all switch rounds.
+        const bool skip_lat_sample = m8_cache ? is_cold_k : is_switch;
+        if (single_seq && !skip_lat_sample && t_start > 0 && t_now_us > t_start) {
             const float obs_ms = (float) (t_now_us - t_start) * 1e-3f;
             const float cur_ms = round_ms[k];
             if (obs_ms >= 1.0f && obs_ms <= 500.0f && (obs_count[k] == 0 || obs_ms <= 3.0f * cur_ms)) {
@@ -1644,30 +1681,34 @@ struct dspark_width_planner {
             }
         }
 
-        // 3. Sticky regime update (minimizes CDM replay misses while adapting to Code vs Novel & hardware speed)
-        const int32_t cap_max = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
-        const float   p_hat   = seq_p_hat();
+        // 3. Regime update (drives agx_set_dspark_active_drafts Markov early-stop cap)
+        const int32_t cap_max      = std::clamp<int32_t>(n_max_cfg, 1, K_MAX);
+        const float   p_hat        = seq_p_hat();
+        const float   hyst_ratio   = m8_cache ? 1.03f : k_hyst_ratio;
+        const int32_t cooldown_rnd = m8_cache ? 2 : 6;
+        const uint32_t probe_min_r = m8_cache ? 3u : 6u;
+        const float   probe_min_p  = m8_cache ? 0.78f : 0.82f;
         // Only allow stepping down below 3 when acceptance is genuinely low (< 0.45)
-        const int32_t k_lo    = std::min<int32_t>(cap_max, (p_hat < 0.45f) ? 2 : 3);
+        const int32_t k_lo         = std::min<int32_t>(cap_max, (p_hat < 0.45f) ? 2 : 3);
 
         if (probe_rem > 0) {
             probe_rem--;
             if (probe_rem > 0) {
-                return; // complete 2-round probe (1 switch + 1 steady-state sample) before re-evaluating
+                return; // complete 2-round probe (1 cold fill + 1 steady-state sample) before re-evaluating
             }
-        } else if (!probed_high && cap_max > active_k && n_rounds >= 6 && p_hat >= 0.82f) {
+        } else if (!probed_high && cap_max > active_k && n_rounds >= probe_min_r && p_hat >= probe_min_p) {
             // Only probe cap_max if it could plausibly beat active_k under an optimistic fast-M8 slope
             const float  opt_ms  = round_ms[active_k] + 1.5f * (float) (cap_max - active_k);
             const double tps_cur = expected_tokens_regime(active_k, p_hat) / (double) std::max(round_ms[active_k], 0.5f);
             const double tps_opt = expected_tokens_regime(cap_max,  p_hat) / (double) std::max(opt_ms, 0.5f);
-            if (tps_opt > tps_cur * (double) k_hyst_ratio) {
+            if (tps_opt > tps_cur * (double) hyst_ratio) {
                 probed_high = true;
                 active_k    = cap_max;
                 probe_rem   = 2;
                 return;
             }
-        } else if (steady_rounds < 6) {
-            return; // cooldown so CDM replay stays hot
+        } else if (steady_rounds < cooldown_rnd) {
+            return;
         }
 
         const double tps_cur = expected_tokens_regime(active_k, p_hat) / (double) std::max(round_ms[active_k], 0.5f);
@@ -1680,7 +1721,7 @@ struct dspark_width_planner {
                 best_k   = kc;
             }
         }
-        if (best_k != active_k && best_tps > tps_cur * (double) k_hyst_ratio) {
+        if (best_k != active_k && best_tps > tps_cur * (double) hyst_ratio) {
             active_k      = best_k;
             steady_rounds = 0;
         }

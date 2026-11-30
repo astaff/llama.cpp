@@ -345,6 +345,7 @@ struct agx_graph_exec_state {
     size_t                      ctrl_gate_cap_B = 0;
     agx_graph_exec_stats        stats          = {};
     int64_t                     max_batch_tokens = 0;
+    int64_t                     opt_max_tokens = 0;
     bool                        initialized    = false;
     bool                        precompiled_llm = false;
 };
@@ -672,38 +673,68 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
         return;
     }
 
+    auto * st_fast = static_cast<agx_graph_exec_state *>(ctx->graph_exec_state);
+    if (st_fast && st_fast->precompiled_llm) {
+        if (cgraph->n_nodes < 256) {
+            return;
+        }
+        // Wave 42: Fast O(1)-amortized check — if precompiled and peak scratch BOs are
+        // already sized for >= this graph's batch size, skip redundant per-rebuild scans.
+        if (st_fast->fa_bounds_bo && st_fast->opt_max_tokens > 0) {
+            int64_t cur_max_tok = 0;
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const struct ggml_tensor * nd = cgraph->nodes[i];
+                if (nd && (nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_FLASH_ATTN_EXT)) {
+                    const int64_t t = (nd->op == GGML_OP_MUL_MAT && nd->src[1]) ? nd->src[1]->ne[1]
+                                    : (nd->src[0] ? nd->src[0]->ne[1] : 0);
+                    if (t > cur_max_tok) {
+                        cur_max_tok = t;
+                        if (cur_max_tok > st_fast->opt_max_tokens) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (cur_max_tok <= st_fast->opt_max_tokens) {
+                return;
+            }
+        }
+    }
+
     // Wave 11: Detect Inkling-2 target and DSpark draft/inject graphs even when n_nodes < 256
     // (e.g. 3-layer DSpark draft context has ~90-150 nodes during graph_reserve()), so BOTH
     // ctx_tgt and ctx_dft precompile Inkling-2 + W4/DSpark shaders at load time with ZERO
     // cold-compile tax during the first timed prompt (eliminating Novel 1k cli -270 t/s tax!).
     bool has_inkling2 = false;
     bool has_dspark   = false;
-    auto check_arch_name = [&](const struct ggml_tensor * t) {
-        if (!t || !t->name[0]) return;
-        const char * nm = t->name;
-        if (std::strcmp(nm, "output_res_query.weight") == 0 ||
-            std::strcmp(nm, "blk.0.attn_res_query.weight") == 0 ||
-            std::strcmp(nm, "blk.0.attn_rel_bias.weight") == 0) {
-            has_inkling2 = true;
-        } else if (std::strcmp(nm, "markov_w1.weight") == 0 ||
-                   std::strcmp(nm, "markov_w2.weight") == 0 ||
-                   std::strcmp(nm, "markov_ctx_mix.weight") == 0 ||
-                   std::strcmp(nm, "blk.0.ctx_mix.weight") == 0 ||
-                   std::strcmp(nm, "blk.0.attn_k_ctx.weight") == 0 ||
-                   std::strcmp(nm, "mask_embd.weight") == 0 ||
-                   std::strcmp(nm, "dspark_mask_embd.weight") == 0) {
-            has_dspark = true;
+    if (!st_fast || !st_fast->precompiled_llm) {
+        auto check_arch_name = [&](const struct ggml_tensor * t) {
+            if (!t || !t->name[0]) return;
+            const char * nm = t->name;
+            if (std::strcmp(nm, "output_res_query.weight") == 0 ||
+                std::strcmp(nm, "blk.0.attn_res_query.weight") == 0 ||
+                std::strcmp(nm, "blk.0.attn_rel_bias.weight") == 0) {
+                has_inkling2 = true;
+            } else if (std::strcmp(nm, "markov_w1.weight") == 0 ||
+                       std::strcmp(nm, "markov_w2.weight") == 0 ||
+                       std::strcmp(nm, "markov_ctx_mix.weight") == 0 ||
+                       std::strcmp(nm, "blk.0.ctx_mix.weight") == 0 ||
+                       std::strcmp(nm, "blk.0.attn_k_ctx.weight") == 0 ||
+                       std::strcmp(nm, "mask_embd.weight") == 0 ||
+                       std::strcmp(nm, "dspark_mask_embd.weight") == 0) {
+                has_dspark = true;
+            }
+        };
+        for (int i = 0; i < cgraph->n_leafs && (!has_inkling2 || !has_dspark); ++i) {
+            check_arch_name(cgraph->leafs[i]);
         }
-    };
-    for (int i = 0; i < cgraph->n_leafs && (!has_inkling2 || !has_dspark); ++i) {
-        check_arch_name(cgraph->leafs[i]);
-    }
-    for (int i = 0; i < cgraph->n_nodes && (!has_inkling2 || !has_dspark); ++i) {
-        const struct ggml_tensor * nd = cgraph->nodes[i];
-        if (!nd) continue;
-        check_arch_name(nd);
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (nd->src[s]) check_arch_name(nd->src[s]);
+        for (int i = 0; i < cgraph->n_nodes && (!has_inkling2 || !has_dspark); ++i) {
+            const struct ggml_tensor * nd = cgraph->nodes[i];
+            if (!nd) continue;
+            check_arch_name(nd);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (nd->src[s]) check_arch_name(nd->src[s]);
+            }
         }
     }
 
@@ -904,6 +935,18 @@ void agx_graph_optimize(agx_backend_context *                       ctx,
                     : (AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK);
                 st->ctrl_pipe_bo    = agx_bo_alloc(ctx->drm, total_B, cflags, "ge-ctrl-pipe");
                 st->ctrl_pipe_cap_B = st->ctrl_pipe_bo ? total_B : 0u;
+            }
+        }
+    }
+
+    // Record the max token count this graph was pre-sized for
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * nd = cgraph->nodes[i];
+        if (nd && (nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_FLASH_ATTN_EXT)) {
+            const int64_t t = (nd->op == GGML_OP_MUL_MAT && nd->src[1]) ? nd->src[1]->ne[1]
+                            : (nd->src[0] ? nd->src[0]->ne[1] : 0);
+            if (t > st->opt_max_tokens) {
+                st->opt_max_tokens = t;
             }
         }
     }
