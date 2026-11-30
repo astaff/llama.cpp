@@ -102,6 +102,9 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
+// print per-position DSpark acceptance stats ([DSPARK_POS]) when LLAMA_DSPARK_POS_STATS=1 or LLAMA_DSPARK_PLANNER_DEBUG=1
+void common_speculative_print_pos_stats(const common_speculative * spec, llama_seq_id seq_id = -1);
+
 // Wave 50: opt-in per-round speculative phase timer (GGML_AGX_SPEC_TIMER=1)
 struct common_speculative_round_timing {
     int64_t dft_prep_us   = 0;

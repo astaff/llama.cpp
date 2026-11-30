@@ -822,6 +822,7 @@ struct server_slot {
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
 
+        common_speculative_print_pos_stats(spec, id);
         common_speculative_print_stats(spec);
     }
 

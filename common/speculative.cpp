@@ -11,8 +11,10 @@
 #include "sampling.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -228,6 +230,9 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) emit per-position acceptance stats ([DSPARK_POS]) on request completion
+    virtual void print_pos_stats(llama_seq_id /*seq_id*/) const {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1478,15 +1483,7 @@ struct dspark_width_planner {
             if (v && v[0] == '0') {
                 return false;
             }
-            if (planner_v3_enabled()) {
-                return true;
-            }
-            // Legacy Wave 42 opt-in (GGML_AGX_PLANNER_W42=1) when W46 Planner v3 is disabled
-            const char * vp = std::getenv("GGML_AGX_PLANNER_W42");
-            if (!vp || !vp[0] || vp[0] == '0') {
-                return false;
-            }
-            return true;
+            return planner_v3_enabled();
         }();
         return enabled;
     }
@@ -2149,6 +2146,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<int32_t> adapt_cur_n_max;
     std::vector<int32_t> adapt_n_draft_last;
 
+    // Wave 60: per-request per-position acceptance stats (acc_pos[1..7])
+    bool                                 pos_stats_enabled = false;
+    std::vector<uint32_t>                pos_rounds;
+    mutable std::vector<uint32_t>        pos_printed_rounds;
+    std::vector<std::array<uint32_t, 7>> pos_acc;
+
     using agx_set_active_drafts_fn = void (*)(uint32_t);
     agx_set_active_drafts_fn agx_set_active_drafts = nullptr;
 
@@ -2177,6 +2180,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         }
         if (const char * env = getenv("LLAMA_DSPARK_PLANNER_DEBUG")) {
             planner_debug = atoi(env) != 0;
+        }
+        if (const char * env = getenv("LLAMA_DSPARK_POS_STATS")) {
+            pos_stats_enabled = atoi(env) != 0;
+        }
+        if (planner_debug) {
+            pos_stats_enabled = true;
         }
         if (const char * env = getenv("LLAMA_DSPARK_FIXED_N")) {
             fixed_n = std::max(0, atoi(env));
@@ -2230,6 +2239,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         adapt_cur_n_max   .assign(n_seq, this->params.n_max);
         adapt_n_draft_last.assign(n_seq, 0);
 
+        pos_rounds        .assign(n_seq, 0u);
+        pos_printed_rounds.assign(n_seq, 0u);
+        pos_acc           .assign(n_seq, {});
+
         planners.resize(n_seq);
         for (uint32_t s = 0; s < n_seq; ++s) {
             planners[s].reset(this->params.n_max);
@@ -2243,6 +2256,9 @@ protected:
         adapt_n_rounds    [seq_id] = 0;
         adapt_cur_n_max   [seq_id] = params.n_max;
         adapt_n_draft_last[seq_id] = 0;
+        pos_rounds        [seq_id] = 0u;
+        pos_printed_rounds[seq_id] = 0u;
+        pos_acc           [seq_id].fill(0u);
         if (seq_id >= 0 && seq_id < (llama_seq_id) planners.size()) {
             planners[seq_id].reset(params.n_max);
         }
@@ -2582,6 +2598,11 @@ public:
             return;
         }
 
+        pos_rounds[seq_id]++;
+        for (uint32_t i = 0; i < 7u && i < (uint32_t) n_accepted; ++i) {
+            pos_acc[seq_id][i]++;
+        }
+
         if (fixed_n > 0) {
             adapt_n_draft_last[seq_id] = 0;
             return;
@@ -2627,6 +2648,30 @@ public:
                     cur = next;
                 }
             }
+        }
+    }
+
+    void print_pos_stats(llama_seq_id seq_id) const override {
+        if (!pos_stats_enabled) {
+            return;
+        }
+        const llama_seq_id s_beg = (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) ? seq_id : 0;
+        const llama_seq_id s_end = (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) ? (seq_id + 1) : (llama_seq_id) n_seq;
+        for (llama_seq_id s = s_beg; s < s_end; ++s) {
+            const uint32_t r = pos_rounds[s];
+            if (r == 0u || r == pos_printed_rounds[s]) {
+                continue;
+            }
+            pos_printed_rounds[s] = r;
+            const auto & c = pos_acc[s];
+            const double inv_r = 1.0 / (double) r;
+            std::fprintf(stderr,
+                "[DSPARK_POS] rounds=%u pos_acc=[%u,%u,%u,%u,%u,%u,%u] "
+                "p=[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]\n",
+                r, c[0], c[1], c[2], c[3], c[4], c[5], c[6],
+                c[0] * inv_r, c[1] * inv_r, c[2] * inv_r, c[3] * inv_r,
+                c[4] * inv_r, c[5] * inv_r, c[6] * inv_r);
+            std::fflush(stderr);
         }
     }
 };
@@ -4772,5 +4817,15 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 impl->n_acc_tokens,
                 str_stats.c_str(),
                 str_perf.c_str());
+    }
+    common_speculative_print_pos_stats(spec, -1);
+}
+
+void common_speculative_print_pos_stats(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (const auto & impl : spec->impls) {
+        impl->print_pos_stats(seq_id);
     }
 }
