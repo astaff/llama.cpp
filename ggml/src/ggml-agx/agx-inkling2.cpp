@@ -3073,6 +3073,13 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w51_dspark_lm_nvfp4_m4      = nullptr;
     const agx_kernel * k_w51_dspark_w2_q4            = nullptr;
     bool               w51_dspark_compiled           = false;
+    const agx_kernel * k_w53_dspark_w2_q4            = nullptr;
+    const agx_kernel * k_w53_dspark_gate_up_m4       = nullptr;
+    const agx_kernel * k_w53_dspark_gate_up_m8       = nullptr;
+    const agx_kernel * k_w53_dspark_gemv_res_norm_m4 = nullptr;
+    const agx_kernel * k_w53_dspark_gemv_res_norm_m8 = nullptr;
+    const agx_kernel * k_w53_dspark_qkv_rope_m4      = nullptr;
+    bool               w53_dspark_compiled           = false;
     const agx_kernel * k_w4_gather_f32               = nullptr;
     const agx_kernel * k_w4_fill_f32                 = nullptr;
     const agx_kernel * k_w4_scatter_rows_f32         = nullptr;
@@ -4242,7 +4249,9 @@ static bool agx_dspark_dispatch_markov_head_w7(agx_inkling2_engine *            
         }
 
         const uint32_t w51_mask = agx_w51_dspark_mask();
-        const agx_kernel * k_w2_opt = (use_w9_q4_mk && ((w51_mask & 0x02u) != 0u)) ? eng->k_w51_dspark_w2_q4 : nullptr;
+        const uint32_t w53_mask = agx_w53_dspark_mask();
+        const agx_kernel * k_w2_w53 = (use_w9_q4_mk && ((w53_mask & 0x01u) != 0u) && (i >= 4u)) ? eng->k_w53_dspark_w2_q4 : nullptr;
+        const agx_kernel * k_w2_opt = k_w2_w53 ? k_w2_w53 : ((use_w9_q4_mk && ((w51_mask & 0x02u) != 0u)) ? eng->k_w51_dspark_w2_q4 : nullptr);
         const agx_kernel * k_w2 = k_w2_opt ? k_w2_opt : (use_w9_q4_mk ? eng->k_w9_dspark_w2_q4 : eng->k_w4_dspark_w2);
         const bool last_dispatch_of_head = is_last && !pending_slot0_merge && (!need_draw || fuse_w15_merge);
         const agx_barrier_mode w2_bar = last_dispatch_of_head ? post_barrier : AGX_BARRIER_STRONG_USC;
@@ -6231,6 +6240,37 @@ static void ensure_w51_dspark_kernels(agx_inkling2_engine * eng) {
     }
 }
 
+static void ensure_w53_dspark_kernels(agx_inkling2_engine * eng) {
+    if (!eng || !eng->ctx || !eng->ctx->compiler || eng->w53_dspark_compiled) return;
+    eng->w53_dspark_compiled = true;
+    const uint32_t mask = agx_w53_dspark_mask();
+    if (mask == 0u) return;
+
+    agx_compiler * comp = eng->ctx->compiler;
+    auto compile_glsl = [&](const char * name, const char * src, const char * def) -> const agx_kernel * {
+        agx_compile_opts opts;
+        opts.is_hot_kernel     = true;
+        opts.strict_zero_spill = true;
+        if (def && def[0]) opts.defines.emplace_back(def);
+        return agx_compiler_compile_glsl(comp, name, src, opts);
+    };
+
+    if (mask & 0x01u) {
+        eng->k_w53_dspark_w2_q4 = compile_glsl("agx_w53_dspark_w2_q4", k_glsl_w53_dspark_w2_q4, nullptr);
+    }
+    if (mask & 0x02u) {
+        eng->k_w53_dspark_gate_up_m4 = compile_glsl("agx_w53_dspark_gate_up_m4", k_glsl_w53_dspark_gate_up, "BATCH_CAP=4");
+        eng->k_w53_dspark_gate_up_m8 = compile_glsl("agx_w53_dspark_gate_up_m8", k_glsl_w53_dspark_gate_up, "BATCH_CAP=8");
+    }
+    if (mask & 0x04u) {
+        eng->k_w53_dspark_gemv_res_norm_m4 = compile_glsl("agx_w53_dspark_gemv_res_norm_m4", k_glsl_w53_dspark_gemv_res_norm, "BATCH_CAP=4");
+        eng->k_w53_dspark_gemv_res_norm_m8 = compile_glsl("agx_w53_dspark_gemv_res_norm_m8", k_glsl_w53_dspark_gemv_res_norm, "BATCH_CAP=8");
+    }
+    if (mask & 0x08u) {
+        eng->k_w53_dspark_qkv_rope_m4 = compile_glsl("agx_w53_dspark_qkv_rope_m4", k_glsl_w53_dspark_qkv_rope_fused, "BATCH_CAP=4");
+    }
+}
+
 static void ensure_w8_dspark_draft_bound(agx_backend_context *         ctx,
                                          agx_inkling2_engine *         eng,
                                          const w7_dspark_draft_graph & G) {
@@ -7048,6 +7088,10 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
     if (w51_mask != 0u) {
         ensure_w51_dspark_kernels(eng);
     }
+    const uint32_t w53_mask  = agx_w53_dspark_mask();
+    if (w53_mask != 0u) {
+        ensure_w53_dspark_kernels(eng);
+    }
 
     const size_t sz_inter    = agx_align_up((size_t) M_cap * F * sizeof(float), AGX_CACHE_LINE_BYTES);
     const size_t sz_inter_f16= agx_align_up((size_t) M_cap * F * sizeof(uint16_t), AGX_CACHE_LINE_BYTES);
@@ -7151,13 +7195,20 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         return agx_cdm_dispatch(stream, k, (N + 7u) / 8u, 1u, 1u, &pc, sizeof(pc), bar);
     };
 
-    const agx_kernel * k_gemv_rn = (M <= 4u) ? eng->k_w14_dspark_gemv_res_norm_m4
-                                 : ((M == 5u) ? eng->k_w14_dspark_gemv_res_norm_m5
-                                 : ((M <= 8u) ? eng->k_w14_dspark_gemv_res_norm_m8 : nullptr));
+    const bool w53_use_rn  = ((w53_mask & 0x04u) != 0u);
+    const bool w53_use_qkv = ((w53_mask & 0x08u) != 0u);
+    const bool w53_use_gu  = ((w53_mask & 0x02u) != 0u);
+
+    const agx_kernel * k_gemv_rn = (M <= 4u)
+        ? ((w53_use_rn && eng->k_w53_dspark_gemv_res_norm_m4) ? eng->k_w53_dspark_gemv_res_norm_m4 : eng->k_w14_dspark_gemv_res_norm_m4)
+        : ((M <= 8u && w53_use_rn && eng->k_w53_dspark_gemv_res_norm_m8) ? eng->k_w53_dspark_gemv_res_norm_m8
+        : ((M == 5u) ? eng->k_w14_dspark_gemv_res_norm_m5
+        : ((M <= 8u) ? eng->k_w14_dspark_gemv_res_norm_m8 : nullptr)));
     const uint32_t gemv_rn_gx = D / 8u;
-    const agx_kernel * k_qkv_rf  = (M <= 4u) ? eng->k_w14_dspark_qkv_rope_fused_m4
-                                 : ((M == 5u) ? eng->k_w14_dspark_qkv_rope_fused_m5
-                                 : ((M <= 8u) ? eng->k_w14_dspark_qkv_rope_fused_m8 : nullptr));
+    const agx_kernel * k_qkv_rf  = (M <= 4u)
+        ? ((w53_use_qkv && eng->k_w53_dspark_qkv_rope_m4) ? eng->k_w53_dspark_qkv_rope_m4 : eng->k_w14_dspark_qkv_rope_fused_m4)
+        : ((M == 5u) ? eng->k_w14_dspark_qkv_rope_fused_m5
+        : ((M <= 8u) ? eng->k_w14_dspark_qkv_rope_fused_m8 : nullptr));
     uint32_t n_q16_hits = 0u, n_w15_hits = 0u, n_d15_hits = 0u;
 
     const auto t_enc_beg = std::chrono::steady_clock::now();
@@ -7380,11 +7431,29 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         }
         if (!dprof_flush(dprof.fa_ns)) return false;
 
-        // 1d+1e. Wave 15 Fused 32-ActSG W_o + [post_attn_norm] + ResAdd + FFN RMSNorm + FP16-Mirror (Mode 15!)
+        // 1d+1e. Wave 15 / Wave 53 Fused 32-ActSG W_o + [post_attn_norm] + ResAdd + FFN RMSNorm + FP16-Mirror
+        const agx_kernel * k_gu = (M <= 4u)
+            ? ((w53_use_gu && eng->k_w53_dspark_gate_up_m4) ? eng->k_w53_dspark_gate_up_m4 : eng->k_w12_dspark_gate_up_f16)
+            : ((M <= 8u && w53_use_gu && eng->k_w53_dspark_gate_up_m8) ? eng->k_w53_dspark_gate_up_m8
+            : ((M == 5u && eng->k_w14_dspark_gate_up_m5_f16)
+                ? eng->k_w14_dspark_gate_up_m5_f16
+                : eng->k_w12_dspark_gate_up_m8_f16));
+        const bool use_w12_gu_f16 = (M <= 8u) && ((D % 256u) == 0u) && (k_gu != nullptr) &&
+                                    L.ffn_gate->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_gate) &&
+                                    L.ffn_up->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_up);
+        const bool is_last_layer = (il + 1u == G.n_layers);
+        const bool use_fused_dn_rn = use_w12_gu_f16 && (M >= 1u && M <= 8u) && (k_gemv_rn != nullptr) &&
+                                     (L.ffn_down->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(L.ffn_down) &&
+                                     (((uint32_t) L.ffn_down->ne[0] % 256u) == 0u) &&
+                                     ((uint32_t) L.ffn_down->ne[1] == D) &&
+                                     (!L.ffn_post_norm || L.ffn_post_norm->type == GGML_TYPE_F32) &&
+                                     ((D % 8u) == 0u);
+
         const bool use_fused_wo_rn = use_dspark_wo_f16 && (k_gemv_rn != nullptr) &&
                                      (!L.attn_post_norm || L.attn_post_norm->type == GGML_TYPE_F32) &&
                                      ((D % 8u) == 0u) && ((uint32_t) L.wo->ne[1] == D);
         if (use_fused_wo_rn) {
+            const bool skip_wo_norm_f32 = w53_use_rn && use_w12_gu_f16;
             agx_w14_dspark_gemv_res_norm_push wpc{};
             wpc.w_va            = agx_tensor_gpu_va(L.wo);
             wpc.x_f16_va        = va_attn_out;
@@ -7392,7 +7461,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             wpc.out_sc_va       = 0ull;
             wpc.next_nw_va      = agx_tensor_gpu_va(L.ffn_norm);
             wpc.out_cur_va      = alt_l_va; // ffn_inp
-            wpc.out_norm_va     = va_norm;  // ffn_norm_out
+            wpc.out_norm_va     = skip_wo_norm_f32 ? 0ull : va_norm;  // ffn_norm_out (skip dead F32 if gu reads F16!)
             wpc.export_norm_va  = 0ull;
             wpc.out_norm_f16_va = va_norm_f16;
             wpc.ss_va           = va_ss;
@@ -7437,19 +7506,13 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         if (!dprof_flush(dprof.wo_ns)) return false;
 
         // 1f+1g. Zero-SRAM Zero-Barrier Direct-L1 FP16 Gate+Up+GLU (or generic fallback for non-Q8_0)
-        const agx_kernel * k_gu = (M <= 4u) ? eng->k_w12_dspark_gate_up_f16
-                                : ((M == 5u && eng->k_w14_dspark_gate_up_m5_f16)
-                                    ? eng->k_w14_dspark_gate_up_m5_f16
-                                    : eng->k_w12_dspark_gate_up_m8_f16);
-        const bool use_w12_gu_f16 = (M <= 8u) && ((D % 256u) == 0u) && (k_gu != nullptr) &&
-                                    L.ffn_gate->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_gate) &&
-                                    L.ffn_up->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(L.ffn_up);
         if (use_w12_gu_f16) {
+            const bool skip_gu_y_f32 = w53_use_gu && use_fused_dn_rn;
             agx_w7_dspark_gate_up_glu_push gupc{};
             gupc.wg_va     = agx_tensor_gpu_va(L.ffn_gate);
             gupc.wu_va     = agx_tensor_gpu_va(L.ffn_up);
             gupc.x_va      = va_norm_f16;
-            gupc.y_va      = va_inter;
+            gupc.y_va      = skip_gu_y_f32 ? 0ull : va_inter;
             gupc.y_f16_va  = va_inter_f16;
             gupc.M         = M;
             gupc.N         = F;
@@ -7487,15 +7550,16 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
         }
         if (!dprof_flush(dprof.gu_ns)) return false;
 
-        // 1h+1i. Wave 15 Fused 32-ActSG FFN Down + [post_ffw_norm] + ResAdd + [out_scale] + Next Attn/Output RMSNorm + FP16 (Mode 15!)
-        const bool is_last_layer = (il + 1u == G.n_layers);
-        const bool use_fused_dn_rn = use_w12_gu_f16 && (M >= 1u && M <= 8u) && (k_gemv_rn != nullptr) &&
-                                     (L.ffn_down->type == GGML_TYPE_Q8_0) && agx_tensor_is_repacked(L.ffn_down) &&
-                                     (((uint32_t) L.ffn_down->ne[0] % 256u) == 0u) &&
-                                     ((uint32_t) L.ffn_down->ne[1] == D) &&
-                                     (!L.ffn_post_norm || L.ffn_post_norm->type == GGML_TYPE_F32) &&
-                                     ((D % 8u) == 0u);
+        // 1h+1i. Wave 15 / Wave 53 Fused 32-ActSG FFN Down + [post_ffw_norm] + ResAdd + [out_scale] + Next Attn/Output RMSNorm + FP16
         if (use_fused_dn_rn) {
+            const bool next_uses_qkv_f16 = !is_last_layer &&
+                                           (D % 256u) == 0u && (hd == 128u) && (M >= 1u && M <= 8u) &&
+                                           (k_qkv_rf != nullptr) && ((il + 1u) < AGX_W7_DSPARK_MAX_LAYERS) &&
+                                           (eng->dspark_bound.w_qkv_bo[il + 1u] != nullptr) &&
+                                           (eng->dspark_bound.wq_src_va[il + 1u] == agx_tensor_gpu_va(G.layers[il + 1u].wq)) &&
+                                           ((Hq + (G.layers[il + 1u].wv ? 2u * Hkv : Hkv)) <= 64u) &&
+                                           (eng->dspark_bound.w_qkv_rows[il + 1u] == (Hq + (G.layers[il + 1u].wv ? 2u * Hkv : Hkv)) * 128u);
+            const bool skip_dn_norm_f32 = w53_use_rn && next_uses_qkv_f16;
             agx_w14_dspark_gemv_res_norm_push dpc{};
             dpc.w_va            = agx_tensor_gpu_va(L.ffn_down);
             dpc.x_f16_va        = va_inter_f16;
@@ -7504,7 +7568,7 @@ static bool execute_dspark_draft_cgraph(agx_backend_context *         ctx,
             dpc.next_nw_va      = is_last_layer ? agx_tensor_gpu_va(G.output_norm)
                                                 : agx_tensor_gpu_va(G.layers[il + 1u].attn_norm);
             dpc.out_cur_va      = inp_l_va; // l_out -> next layer's inpL
-            dpc.out_norm_va     = va_norm;  // next layer's attn_norm OR result_norm
+            dpc.out_norm_va     = skip_dn_norm_f32 ? 0ull : va_norm;  // next layer's attn_norm OR result_norm
             dpc.export_norm_va  = is_last_layer ? G.result_norm_va : 0ull;
             dpc.out_norm_f16_va = va_norm_f16;
             dpc.ss_va           = va_ss;
