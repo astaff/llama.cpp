@@ -997,8 +997,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
         const uint32_t w61_attnin_mode = agx_w61_attnin_mma_mode();
         const agx_w61_attnin_state * w61_st = (w61_attnin_mode != 0u) ? agx_w61_attnin_get_state(eng) : nullptr;
         const bool w61_attnin_m_ok = (w61_st != nullptr && w61_st->compiled) &&
-                                     ((w61_attnin_mode == 1u && M >= 2u && M <= 8u) ||
-                                      (w61_attnin_mode >= 2u && M >= 1u && M <= 8u));
+                                     ((w61_attnin_mode == 1u && M >= 4u && M <= 8u) ||
+                                      (w61_attnin_mode == 3u && M >= 2u && M <= 8u) ||
+                                      (w61_attnin_mode == 2u && M >= 1u && M <= 8u));
         for (uint32_t v = 0u; v < 48u; ++v) {
             const auto & P     = G.passes[v];
             const auto & layer = W.layers[P.ip];
@@ -1038,28 +1039,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     const auto & T = w61_st->layers[P.ip];
                     const uint32_t tail_rows = (!C.in_coal[3] ? 24u : 0u) + (!P.is_swa ? 64u : 0u);
 
-                    agx_w61_attnin_mma_push mpc{};
-                    mpc.w_tile_va     = T.gpu_va;
-                    mpc.x_q_f16_va    = L.x_q_f16;
-                    mpc.x_k_f16_va    = same_qkv_inp ? L.x_q_f16 : L.x_k_f16;
-                    mpc.x_v_f16_va    = same_qkv_inp ? L.x_q_f16 : L.x_v_f16;
-                    mpc.qkv_buf_va    = slc->qkv_buf;
-                    mpc.k_raw_va      = k_va_out;
-                    mpc.v_raw_va      = v_va_out;
-                    mpc.q_prefix_rows = C.q_prefix_rows;
-                    mpc.wk_rows       = C.row_cnt[4];
-                    mpc.wv_rows       = C.row_cnt[5];
-                    mpc.n_tiles_q     = T.n_tiles_q;
-                    mpc.n_tiles_k     = T.n_tiles_k;
-                    mpc.total_tiles   = T.total_tiles;
-                    mpc.M             = M;
-                    mpc.pad0          = 0u;
-
-                    const agx_barrier_mode mma_barr = (tail_rows > 0u) ? AGX_BARRIER_NONE : AGX_BARRIER_STRONG_USC;
-                    if (!agx_cdm_dispatch(stream, w61_st->k_w61_attnin_mma_f16, T.total_tiles, 1u, 1u,
-                                          &mpc, sizeof(mpc), mma_barr)) {
-                        return false;
-                    }
+                    // Dispatch tiny 3..11-WG tail FIRST with AGX_BARRIER_NONE so it overlaps 100% with the ~280 MMA WGs!
                     if (tail_rows > 0u) {
                         agx_w61_attnin_tail_push tpc{};
                         tpc.x_q_va         = L.x_q;
@@ -1080,9 +1060,31 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                         tpc.n_tokens       = M;
                         tpc.pad0           = 0u;
                         if (!agx_cdm_dispatch(stream, w61_st->k_w61_attnin_tail, (tail_rows + 7u) / 8u, 1u, 1u,
-                                              &tpc, sizeof(tpc), AGX_BARRIER_STRONG_USC)) {
+                                              &tpc, sizeof(tpc), AGX_BARRIER_NONE)) {
                             return false;
                         }
+                    }
+
+                    agx_w61_attnin_mma_push mpc{};
+                    mpc.w_tile_va     = T.gpu_va;
+                    mpc.x_q_f16_va    = L.x_q_f16;
+                    mpc.x_k_f16_va    = same_qkv_inp ? L.x_q_f16 : L.x_k_f16;
+                    mpc.x_v_f16_va    = same_qkv_inp ? L.x_q_f16 : L.x_v_f16;
+                    mpc.qkv_buf_va    = slc->qkv_buf;
+                    mpc.k_raw_va      = k_va_out;
+                    mpc.v_raw_va      = v_va_out;
+                    mpc.q_prefix_rows = C.q_prefix_rows;
+                    mpc.wk_rows       = C.row_cnt[4];
+                    mpc.wv_rows       = C.row_cnt[5];
+                    mpc.n_tiles_q     = T.n_tiles_q;
+                    mpc.n_tiles_k     = T.n_tiles_k;
+                    mpc.total_tiles   = T.total_tiles;
+                    mpc.M             = M;
+                    mpc.pad0          = 0u;
+
+                    if (!agx_cdm_dispatch(stream, w61_st->k_w61_attnin_mma_f16, T.total_tiles, 1u, 1u,
+                                          &mpc, sizeof(mpc), AGX_BARRIER_STRONG_USC)) {
+                        return false;
                     }
                 } else {
                     agx_w5_attn_in_push apc{};

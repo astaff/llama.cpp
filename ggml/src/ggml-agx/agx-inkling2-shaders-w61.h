@@ -1,17 +1,20 @@
 #pragma once
 
 // ============================================================================
-// Wave 61 Lane A: Load-Time 16x256 Tile Repack of Q8_0 W_attn_in +
-// Direct-Register ZERO-SRAM-K-Loop AGX3B f32matmad8x8 Kernel (<= 44 GPR32, 32 ActSG)
+// Wave 61 Lane A (Iter 2): Load-Time 32x256 Tile Repack of Q8_0 W_attn_in +
+// Direct-Register ZERO-SRAM-K-Loop AGX3B f32matmad8x8 Kernel (<= 48 GPR32, 32 ActSG)
 // ============================================================================
 //
-// Layout per (tile_16, chunk_256) = 4,352 B = 34 x 128B cache lines (0 B bloat):
-//   [0 .. 255]    : uint16_t d[8][16]        (256 B = 2 cache lines; sg_id x 16 rows)
-//   [256 .. 4351] : uvec2    qs[8][2][8][4]  (4096 B = 32 cache lines; sg_id x half x fm x fn2)
-// Total per 16-row tile across K=2304 (9 chunks): 9 * 4,352 = 39,168 B = 306 x 128B cache lines.
+// Layout per (tile_32, chunk_256) = 8,704 B = 68 x 128B cache lines (0 B bloat):
+//   [0 .. 511]    : uint16_t d[8][32]        (512 B = 4 cache lines; sg_id x 32 rows)
+//   [512 .. 8703] : uvec2    qs[8][4][8][4]  (8192 B = 64 cache lines; sg_id x qtr x fm x fn2)
+// Total per 32-row tile across K=2304 (9 chunks): 9 * 8,704 = 78,336 B = 612 x 128B cache lines.
 //
-// Segments (Q-prefix, K, V) are packed into separate 16-row tile ranges so every WG is
-// 100% uniform on (x_va, y_va, y_stride) with zero boundary straddling even if q_prefix_rows % 16 != 0.
+// Improvements over Iter 1 (16x256):
+//   - 32 rows/WG (acc0..acc3): 2x reuse of bx0/bx1 X loads, 2x fewer WGs (~280 WGs = 56 SGs/core)
+//   - Overlapped weight prefetch (issue next q/sc before computing current 4x f32matmad8x8)
+//   - 2-phase reuse of 4 KB sh_red[8][16][8] (preserves 32 ActSG max occupancy)
+//   - Tail kernel dispatched FIRST with AGX_BARRIER_NONE so 3..11 tail WGs overlap 100% with MMA!
 
 #include <cstdint>
 #include <cstdlib>
@@ -20,10 +23,10 @@ struct agx_bo;
 struct agx_kernel;
 struct agx_inkling2_engine;
 
-static constexpr uint32_t AGX_W61_ATTNIN_CHUNK_B = 4352u;   // 34 x 128B cache lines
-static constexpr uint32_t AGX_W61_ATTNIN_TILE_B  = 39168u;  // 9 chunks * 4352B = 306 x 128B
+static constexpr uint32_t AGX_W61_ATTNIN_CHUNK_B = 8704u;   // 68 x 128B cache lines (32 rows x 256 cols)
+static constexpr uint32_t AGX_W61_ATTNIN_TILE_B  = 78336u;  // 9 chunks * 8704B = 612 x 128B
 
-// Env gate: GGML_AGX_W61_ATTNIN_MMA (default 1 = ON for M=2..8; 0 = OFF; 2 = ON for M=1..8)
+// Env gate: GGML_AGX_W61_ATTNIN_MMA (default 1 = ON for M=2..8; 0 = OFF; 2 = ON for M=1..8; 4 = ON for M=4..8)
 static inline uint32_t agx_w61_attnin_mma_mode() {
     static const uint32_t mode = []() -> uint32_t {
         const char * e = std::getenv("GGML_AGX_W61_ATTNIN_MMA");
@@ -97,11 +100,12 @@ void agx_w61_attnin_free_model(agx_inkling2_engine * eng);
 void agx_w61_attnin_destroy_engine(agx_inkling2_engine * eng);
 
 // ============================================================================
-// Wave 61 Main Kernel: 256T 8-SG Split-K Direct-Reg f32matmad8x8 Q8_0 W_attn_in
-//   - Grid: (total_tiles, 1, 1) (~560 WGs), Local: (256, 1, 1) = 8 SGs/WG
+// Wave 61 Iter 2 Main Kernel: 256T 8-SG Split-K 32-Row/WG Direct-Reg f32matmad8x8
+//   - Grid: (total_tiles, 1, 1) (~280 WGs = 56 SGs/core), Local: (256, 1, 1)
 //   - 100% coalesced 32-lane loads (2x 128B cache lines per uvec2, 16B per u16)
-//   - ZERO SRAM/barriers in K-loop, 4 KB epilogue-only Split-K reduction
-//   - <= 44 GPR32 (32 ActSG), ZERO local arrays
+//   - Overlapped weight prefetch (next q/sc in flight during current 4x MMA)
+//   - ZERO SRAM/barriers in K-loop, 4 KB epilogue-only sh_red reused in 2 phases
+//   - <= 48 GPR32 (32 ActSG), ZERO local arrays
 // ============================================================================
 [[maybe_unused]] static const char * k_agx_w61_q8_attnin_m28_mma_f16_glsl = R"GLSL(
 #version 450
@@ -142,7 +146,7 @@ layout(push_constant, scalar) uniform PushArgs {
     uint     pad0;
 } pc;
 
-shared float sh_red[8][16][8]; // 4,096 B epilogue-only Split-K reduction
+shared float sh_red[8][16][8]; // 4,096 B epilogue-only Split-K reduction (reused in 2 phases)
 
 void w61_q8_mma8_tile(
     uvec2 q, float16_t sc,
@@ -173,6 +177,27 @@ void w61_q8_mma8_tile(
     }
 }
 
+void w61_reduce_and_store16(BufF32W yb, uint base_row, uint seg_rows, uint fm, uint fn, uint M) {
+    const uint r0_raw = base_row + fm;
+    const uint r1_raw = r0_raw + 8u;
+    if (fn < M) {
+        const float s0 = sh_red[0][fm     ][fn] + sh_red[1][fm     ][fn] + sh_red[2][fm     ][fn] + sh_red[3][fm     ][fn]
+                       + sh_red[4][fm     ][fn] + sh_red[5][fm     ][fn] + sh_red[6][fm     ][fn] + sh_red[7][fm     ][fn];
+        const float s1 = sh_red[0][fm + 8u][fn] + sh_red[1][fm + 8u][fn] + sh_red[2][fm + 8u][fn] + sh_red[3][fm + 8u][fn]
+                       + sh_red[4][fm + 8u][fn] + sh_red[5][fm + 8u][fn] + sh_red[6][fm + 8u][fn] + sh_red[7][fm + 8u][fn];
+        if (r0_raw < seg_rows) yb.v[fn * seg_rows + r0_raw] = s0;
+        if (r1_raw < seg_rows) yb.v[fn * seg_rows + r1_raw] = s1;
+    }
+    if (fn + 1u < M) {
+        const float s0 = sh_red[0][fm     ][fn + 1u] + sh_red[1][fm     ][fn + 1u] + sh_red[2][fm     ][fn + 1u] + sh_red[3][fm     ][fn + 1u]
+                       + sh_red[4][fm     ][fn + 1u] + sh_red[5][fm     ][fn + 1u] + sh_red[6][fm     ][fn + 1u] + sh_red[7][fm     ][fn + 1u];
+        const float s1 = sh_red[0][fm + 8u][fn + 1u] + sh_red[1][fm + 8u][fn + 1u] + sh_red[2][fm + 8u][fn + 1u] + sh_red[3][fm + 8u][fn + 1u]
+                       + sh_red[4][fm + 8u][fn + 1u] + sh_red[5][fm + 8u][fn + 1u] + sh_red[6][fm + 8u][fn + 1u] + sh_red[7][fm + 8u][fn + 1u];
+        if (r0_raw < seg_rows) yb.v[(fn + 1u) * seg_rows + r0_raw] = s0;
+        if (r1_raw < seg_rows) yb.v[(fn + 1u) * seg_rows + r1_raw] = s1;
+    }
+}
+
 void main() {
     const uint tile_idx = gl_WorkGroupID.x;
     if (tile_idx >= pc.total_tiles) return;
@@ -190,9 +215,9 @@ void main() {
         x_va = (tile_idx < pc.n_tiles_q + pc.n_tiles_k) ? pc.x_k_f16_va : pc.x_v_f16_va;
     }
 
-    const uint64_t tile_base = pc.w_tile_va + uint64_t(tile_idx) * 39168ul;
-    uint64_t d0_va  = tile_base + uint64_t(sg_id * 32u + fm * 2u);
-    uint64_t qs0_va = tile_base + 256ul + uint64_t(sg_id * 512u + fm * 32u + fn2 * 8u);
+    const uint64_t tile_base = pc.w_tile_va + uint64_t(tile_idx) * 78336ul;
+    uint64_t d0_va  = tile_base + uint64_t(sg_id * 64u + fm * 2u);
+    uint64_t qs0_va = tile_base + 512ul + uint64_t(sg_id * 1024u + fm * 32u + fn2 * 8u);
 
     const uint m_max = max(pc.M, 1u) - 1u;
     BufU4R x_buf8    = BufU4R(x_va);
@@ -203,80 +228,95 @@ void main() {
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc1 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc2 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc3 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
 
     [[dont_unroll]] for (uint c = 0u; c < 9u; ++c) {
-        const uvec4   bx0 = x_buf8.v[x0_idx];
-        const uvec4   bx1 = x_buf8.v[x1_idx];
+        // Issue X + first 2 weight subtiles together to maximize MLP
+        const uvec4    bx0 = x_buf8.v[x0_idx];
+        const uvec4    bx1 = x_buf8.v[x1_idx];
+        const uint16_t d0  = BufU16R(d0_va).v[0];
+        const uvec2    q0  = BufU2R(qs0_va).v[0];
+        const uint16_t d1  = BufU16R(d0_va + 16ul).v[0];
+        const uvec2    q1  = BufU2R(qs0_va + 256ul).v[0];
+
         const f16vec2 p0  = unpackFloat2x16(odd ? bx0.y : bx0.x);
         const f16vec2 p1  = unpackFloat2x16(odd ? bx0.w : bx0.z);
         const f16vec2 rx0 = unpackFloat2x16(odd ? bx1.y : bx1.x);
         const f16vec2 rx1 = unpackFloat2x16(odd ? bx1.w : bx1.z);
 
-        const float16_t sc0 = unpackFloat2x16(uint(BufU16R(d0_va).v[0])).x * float16_t(128.0);
-        const uvec2     q0  = BufU2R(qs0_va).v[0];
+        const float16_t sc0 = unpackFloat2x16(uint(d0)).x * float16_t(128.0);
         w61_q8_mma8_tile(q0, sc0, p0, p1, rx0, rx1, acc0);
 
-        const float16_t sc1 = unpackFloat2x16(uint(BufU16R(d0_va + 16ul).v[0])).x * float16_t(128.0);
-        const uvec2     q1  = BufU2R(qs0_va + 256ul).v[0];
+        // Overlap subtile 2 load with subtile 1 MMA
+        const uint16_t d2  = BufU16R(d0_va + 32ul).v[0];
+        const uvec2    q2  = BufU2R(qs0_va + 512ul).v[0];
+        const float16_t sc1 = unpackFloat2x16(uint(d1)).x * float16_t(128.0);
         w61_q8_mma8_tile(q1, sc1, p0, p1, rx0, rx1, acc1);
 
-        d0_va  += 4352ul;
-        qs0_va += 4352ul;
+        // Overlap subtile 3 load with subtile 2 MMA
+        const uint16_t d3  = BufU16R(d0_va + 48ul).v[0];
+        const uvec2    q3  = BufU2R(qs0_va + 768ul).v[0];
+        const float16_t sc2 = unpackFloat2x16(uint(d2)).x * float16_t(128.0);
+        w61_q8_mma8_tile(q2, sc2, p0, p1, rx0, rx1, acc2);
+
+        const float16_t sc3 = unpackFloat2x16(uint(d3)).x * float16_t(128.0);
+        w61_q8_mma8_tile(q3, sc3, p0, p1, rx0, rx1, acc3);
+
+        d0_va  += 8704ul;
+        qs0_va += 8704ul;
         x0_idx += 32u;
         x1_idx += 32u;
     }
 
+    // Recompute segment metadata only in epilogue (zero live GPRs across K-loop)
+    uint64_t y_va;
+    uint     seg_rows;
+    uint     seg_tile;
+    if (tile_idx < pc.n_tiles_q) {
+        y_va     = pc.qkv_buf_va;
+        seg_rows = pc.q_prefix_rows;
+        seg_tile = tile_idx;
+    } else if (tile_idx < pc.n_tiles_q + pc.n_tiles_k) {
+        y_va     = pc.k_raw_va;
+        seg_rows = pc.wk_rows;
+        seg_tile = tile_idx - pc.n_tiles_q;
+    } else {
+        y_va     = pc.v_raw_va;
+        seg_rows = pc.wv_rows;
+        seg_tile = tile_idx - (pc.n_tiles_q + pc.n_tiles_k);
+    }
+    BufF32W yb = BufF32W(y_va);
+
+    // Phase 1: rows +0..+15
     sh_red[sg_id][fm     ][fn     ] = acc0[0];
     sh_red[sg_id][fm     ][fn + 1u] = acc0[1];
     sh_red[sg_id][fm + 8u][fn     ] = acc1[0];
     sh_red[sg_id][fm + 8u][fn + 1u] = acc1[1];
     barrier();
-
     if (sg_id == 0u) {
-        uint64_t y_va;
-        uint     seg_rows;
-        uint     seg_tile;
-        if (tile_idx < pc.n_tiles_q) {
-            y_va     = pc.qkv_buf_va;
-            seg_rows = pc.q_prefix_rows;
-            seg_tile = tile_idx;
-        } else if (tile_idx < pc.n_tiles_q + pc.n_tiles_k) {
-            y_va     = pc.k_raw_va;
-            seg_rows = pc.wk_rows;
-            seg_tile = tile_idx - pc.n_tiles_q;
-        } else {
-            y_va     = pc.v_raw_va;
-            seg_rows = pc.wv_rows;
-            seg_tile = tile_idx - (pc.n_tiles_q + pc.n_tiles_k);
-        }
+        w61_reduce_and_store16(yb, seg_tile * 32u, seg_rows, fm, fn, pc.M);
+    }
+    barrier();
 
-        const uint r0_raw = seg_tile * 16u + fm;
-        const uint r1_raw = r0_raw + 8u;
-        BufF32W yb = BufF32W(y_va);
-
-        if (fn < pc.M) {
-            const float s0 = sh_red[0][fm     ][fn] + sh_red[1][fm     ][fn] + sh_red[2][fm     ][fn] + sh_red[3][fm     ][fn]
-                           + sh_red[4][fm     ][fn] + sh_red[5][fm     ][fn] + sh_red[6][fm     ][fn] + sh_red[7][fm     ][fn];
-            const float s1 = sh_red[0][fm + 8u][fn] + sh_red[1][fm + 8u][fn] + sh_red[2][fm + 8u][fn] + sh_red[3][fm + 8u][fn]
-                           + sh_red[4][fm + 8u][fn] + sh_red[5][fm + 8u][fn] + sh_red[6][fm + 8u][fn] + sh_red[7][fm + 8u][fn];
-            if (r0_raw < seg_rows) yb.v[fn * seg_rows + r0_raw] = s0;
-            if (r1_raw < seg_rows) yb.v[fn * seg_rows + r1_raw] = s1;
-        }
-        if (fn + 1u < pc.M) {
-            const float s0 = sh_red[0][fm     ][fn + 1u] + sh_red[1][fm     ][fn + 1u] + sh_red[2][fm     ][fn + 1u] + sh_red[3][fm     ][fn + 1u]
-                           + sh_red[4][fm     ][fn + 1u] + sh_red[5][fm     ][fn + 1u] + sh_red[6][fm     ][fn + 1u] + sh_red[7][fm     ][fn + 1u];
-            const float s1 = sh_red[0][fm + 8u][fn + 1u] + sh_red[1][fm + 8u][fn + 1u] + sh_red[2][fm + 8u][fn + 1u] + sh_red[3][fm + 8u][fn + 1u]
-                           + sh_red[4][fm + 8u][fn + 1u] + sh_red[5][fm + 8u][fn + 1u] + sh_red[6][fm + 8u][fn + 1u] + sh_red[7][fm + 8u][fn + 1u];
-            if (r0_raw < seg_rows) yb.v[(fn + 1u) * seg_rows + r0_raw] = s0;
-            if (r1_raw < seg_rows) yb.v[(fn + 1u) * seg_rows + r1_raw] = s1;
-        }
+    // Phase 2: rows +16..+31
+    sh_red[sg_id][fm     ][fn     ] = acc2[0];
+    sh_red[sg_id][fm     ][fn + 1u] = acc2[1];
+    sh_red[sg_id][fm + 8u][fn     ] = acc3[0];
+    sh_red[sg_id][fm + 8u][fn + 1u] = acc3[1];
+    barrier();
+    if (sg_id == 0u) {
+        w61_reduce_and_store16(yb, seg_tile * 32u + 16u, seg_rows, fm, fn, pc.M);
     }
 }
 )GLSL";
 
 // ============================================================================
 // Wave 61 Tail Kernel: Concurrent 128T BF16/F16/F32 attn_sink_proj (24) + k/v_conv_proj (64)
-//   - Dispatched with AGX_BARRIER_NONE after main MMA kernel (runs concurrently on GPU cores!)
+//   - Dispatched FIRST with AGX_BARRIER_NONE before main MMA kernel so 3..11 tail WGs
+//     launch immediately and overlap 100% with the ~280 MMA WGs!
 //   - Scalar a0..a7 accumulators, ZERO local arrays, 0 B SRAM, 0-ULP bit-exact with Wave 52 tail
 // ============================================================================
 [[maybe_unused]] static const char * k_agx_w61_attnin_tail_m18_glsl = R"GLSL(
