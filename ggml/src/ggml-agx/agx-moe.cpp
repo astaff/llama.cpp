@@ -1209,6 +1209,14 @@ static uint32_t agx_w48_pp_moe_mask() {
     return mask;
 }
 
+static bool agx_deterministic_mode() {
+    static const bool enabled = []() -> bool {
+        const char * v = std::getenv("GGML_AGX_DETERMINISTIC");
+        return v && *v && std::strtoul(v, nullptr, 0) != 0;
+    }();
+    return enabled;
+}
+
 static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
                                               uint32_t          stage,
                                               agx_weight_layout layout,
@@ -2255,7 +2263,7 @@ static bool agx_moe_dispatch_internal(agx_moe_runner *           r,
     // accumulate weighted s3 directly into an 18.9 MB SLC-pinned [M, n_embd] F32 buffer!
     const size_t   down_bf16_B     = total_assigns * static_cast<size_t>(args.n_embd) * sizeof(uint16_t);
     const size_t   down_f32_B      = static_cast<size_t>(args.n_tokens) * static_cast<size_t>(args.n_embd) * sizeof(float);
-    const bool     use_slc_f32_acc = can_gemm_init && !use_m8_mma && is_repacked_dn && want_down_bf16 &&
+    const bool     use_slc_f32_acc = !agx_deterministic_mode() && can_gemm_init && !use_m8_mma && is_repacked_dn && want_down_bf16 &&
                                      (down_bf16_B > 40u * 1024u * 1024u) &&
                                      (down_f32_B  <= 40u * 1024u * 1024u) &&
                                      (!skip_down_reduce || ensure_down_bo(r, args.n_tokens, args.n_embd, false));

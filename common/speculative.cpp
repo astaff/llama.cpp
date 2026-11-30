@@ -1993,6 +1993,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     bool has_confidence_head = false;
     bool planner_enabled     = true;
     bool planner_debug       = false;
+    int32_t fixed_n          = 0;
     size_t ctx_rows = 0;
     std::vector<float>     ctx_embd;
     std::vector<llama_pos> ctx_pos;
@@ -2052,6 +2053,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         if (const char * env = getenv("LLAMA_DSPARK_PLANNER_DEBUG")) {
             planner_debug = atoi(env) != 0;
         }
+        if (const char * env = getenv("LLAMA_DSPARK_FIXED_N")) {
+            fixed_n = std::max(0, atoi(env));
+        }
 
         if (has_markov_context) {
             ctx_rows = (size_t) block_size + 1;
@@ -2072,11 +2076,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
         }
 
-        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, has_confidence_head=%s, planner=%s\n", __func__,
+        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, has_confidence_head=%s, planner=%s, fixed_n=%d\n", __func__,
                 sample_from_anchor ? "true" : "false",
                 has_markov_context ? "true" : "false",
                 has_confidence_head ? "true" : "false",
-                planner_enabled ? "true" : "false");
+                planner_enabled ? "true" : "false",
+                fixed_n);
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
@@ -2183,7 +2188,7 @@ public:
 
         block_state.clear();
 
-        const bool use_planner = planner_enabled && params.n_max >= 2;
+        const bool use_planner = (fixed_n <= 0) && planner_enabled && params.n_max >= 2;
         int32_t n_drafting_req = 0;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (dparams[seq_id].drafting) {
@@ -2275,9 +2280,11 @@ public:
                 if (i_block_beg[seq_id] < 0) {
                     continue;
                 }
-                const int32_t req_cap = use_planner
-                    ? planners[seq_id].get_draft_cap(params.n_max)
-                    : adapt_cur_n_max[seq_id];
+                const int32_t req_cap = (fixed_n > 0)
+                    ? fixed_n
+                    : (use_planner
+                        ? planners[seq_id].get_draft_cap(params.n_max)
+                        : adapt_cur_n_max[seq_id]);
                 const int32_t n_draft_cur = std::clamp<int32_t>(req_cap, 0, n_block[seq_id] - i_draft_beg);
                 max_draft_end = std::max<uint32_t>(max_draft_end, (uint32_t) (i_draft_beg + n_draft_cur));
             }
@@ -2326,9 +2333,11 @@ public:
             auto & result = *dp.result;
 
             // bonus-anchor drafts read the mask positions only, like DFlash
-            const int32_t req_cap = use_planner
-                ? planners[seq_id].get_draft_cap(params.n_max)
-                : adapt_cur_n_max[seq_id];
+            const int32_t req_cap = (fixed_n > 0)
+                ? fixed_n
+                : (use_planner
+                    ? planners[seq_id].get_draft_cap(params.n_max)
+                    : adapt_cur_n_max[seq_id]);
             const int32_t n_draft_cur = std::clamp<int32_t>(req_cap, 0, n_block_tokens - i_draft_beg);
             const int32_t i_draft_end = i_draft_beg + n_draft_cur;
 
@@ -2365,7 +2374,7 @@ public:
                 }
             } else {
                 // DSpark: read from the first draft slot, truncate below the confidence threshold
-                const float * conf = (has_confidence_head && (use_planner || params.p_min > 0.0f))
+                const float * conf = (fixed_n <= 0 && has_confidence_head && (use_planner || params.p_min > 0.0f))
                     ? llama_get_embeddings_nextn(ctx_dft)
                     : nullptr;
                 for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
@@ -2427,7 +2436,7 @@ public:
                             pl.k_hist[4], pl.k_hist[5], pl.k_hist[6], pl.k_hist[7]);
                 }
             } else {
-                if (result.size() < (size_t) params.n_min) {
+                if (fixed_n <= 0 && result.size() < (size_t) params.n_min) {
                     result.clear();
                     if (sampled[seq_id] && dp.result_q) {
                         dp.result_q->clear();
@@ -2445,6 +2454,11 @@ public:
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        if (fixed_n > 0) {
+            adapt_n_draft_last[seq_id] = 0;
             return;
         }
 
