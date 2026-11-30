@@ -1489,9 +1489,11 @@ struct dspark_width_planner {
         return enabled;
     }
 
-    // Wave 62: Additive context-length latency shift (fixes 32k round_ms[7] inflation & 4k/16k round_ms[0]
-    // underestimation) + Beta-prior smoothed survival + hardened k=0 bypass guard + stabilized wide-tier
-    // probe/demotion hysteresis (default ON when W61_PLANNER=1; set 0 for exact W61 A/B).
+    // Wave 62: Surgical fixes on top of W61 planner (default ON when W61_PLANNER=1; set 0 for exact W61 A/B):
+    //   1. Additive context-length latency shift for delta > 0 (j >= 1) + round_ms[0] >= priors[0] floor
+    //      (prevents 32k round_ms[7] inflation and 1k round_ms[0] underflow).
+    //   2. Sustained-low bypass gate (n_rounds >= 8 fast / >= 12 std, p_hat < 0.36) + n_acc >= 1 probe grace
+    //      (stops novel_4096 & code_16384 hard-opening false k=0 lock-in while unseen_prose_1 still bypasses).
     static bool w62_planner_enabled() {
         static const bool enabled = []() {
             const char * v = std::getenv("GGML_AGX_W62_PLANNER");
@@ -1778,57 +1780,6 @@ struct dspark_width_planner {
         return exp_tok;
     }
 
-    // Wave 62: Beta-prior smoothed empirical survival curve + confidence-weighted conditional tail.
-    // Eliminates 2-sample probe variance collapse (which kicked code_32k out of k=7 and caused
-    // false k=0 bypass on novel_4k/code_16k) while preserving Jensen-bias elimination on bursty code.
-    double expected_tokens_w62(int32_t k, float p_hat) const {
-        k = std::clamp<int32_t>(k, 0, K_MAX);
-        if (k == 0) {
-            return 1.0;
-        }
-        constexpr double k_surv_prior_w = 3.0;
-        int32_t last_obs = -1;
-        for (int32_t j = 0; j < K_MAX; ++j) {
-            if (surv_obs_ema[j] >= 2.0f) {
-                last_obs = j;
-            } else {
-                break;
-            }
-        }
-        if (last_obs < 1) {
-            return expected_tokens_regime(k, p_hat);
-        }
-        auto smooth_surv = [&](int32_t j, double geom_p) -> double {
-            const double obs = (double) surv_obs_ema[j];
-            if (obs <= 0.0) {
-                return geom_p;
-            }
-            return std::clamp(((double) surv_ema[j] + k_surv_prior_w * geom_p) / (obs + k_surv_prior_w), 0.0, 0.99);
-        };
-
-        double s_cur   = 1.0;
-        double s_prev  = 1.0;
-        double geom    = 1.0;
-        double exp_tok = 1.0;
-        double p_tail  = (double) p_hat;
-        for (int32_t j = 0; j < k; ++j) {
-            geom *= (double) p_hat;
-            if (j <= last_obs) {
-                s_prev = s_cur;
-                s_cur  = std::min(s_prev, smooth_surv(j, geom));
-            } else {
-                if (j == last_obs + 1) {
-                    const double p_cond = (s_prev > 0.08) ? std::clamp(s_cur / s_prev, 0.20, 0.94) : (double) p_hat;
-                    const double w_obs  = (double) surv_obs_ema[last_obs] / ((double) surv_obs_ema[last_obs] + 4.0);
-                    p_tail = w_obs * (0.65 * p_cond + 0.35 * (double) p_hat) + (1.0 - w_obs) * (double) p_hat;
-                }
-                s_cur *= p_tail;
-            }
-            exp_tok += s_cur;
-        }
-        return exp_tok;
-    }
-
     int32_t select_width(const float * raw_conf, int32_t n_avail, int32_t n_min) const {
         n_avail = std::clamp<int32_t>(n_avail, 0, K_MAX);
         if (n_avail == 0) {
@@ -1998,9 +1949,10 @@ struct dspark_width_planner {
                 obs_count[k]++;
 
                 // Coupled shift for unvisited widths:
-                //   - W62: additive context-length KV scaling (ratio=1.0 for j>=1, 0.80 for j==0)
-                //     because FA amortizes long-ctx KV reads across M=2..8 (fixes 32k round_ms[7]
-                //     overestimation and 4k/16k round_ms[0] underestimation).
+                //   - W62: for long-context positive delta > 0, use additive KV scaling (ratio=1.0 for j>=1,
+                //     0.75 for j==0) so 8k/16k/32k don't inflate round_ms[7] or under-shift round_ms[0];
+                //     for delta <= 0 (1k fast path), keep proportional scaling and never push unvisited
+                //     round_ms[0] below its 1k silicon prior floor.
                 //   - W55 bit 3: legacy proportional scaling.
                 const bool  w62_lat = w61_planner_enabled() && w62_planner_enabled();
                 const float pk = std::max(prior_val(k), 1.0f);
@@ -2008,14 +1960,15 @@ struct dspark_width_planner {
                     if (j == k) {
                         continue;
                     }
-                    if (w62_lat) {
-                        const float ratio   = (j == 0) ? 0.80f : 1.00f;
+                    if (w62_lat && delta > 0.0f) {
+                        const float ratio   = (j == 0) ? 0.75f : 1.00f;
                         const float c_alpha = (obs_count[j] == 0) ? std::min(alpha, 0.55f) : 0.02f;
                         round_ms[j] = std::max(prior_floor(j), round_ms[j] + c_alpha * delta * ratio);
                     } else if (w55_prop_lat_scale()) {
                         const float ratio   = std::clamp(prior_val(j) / pk, 0.45f, 1.65f);
                         const float c_alpha = (obs_count[j] == 0) ? std::min(alpha, 0.55f) : 0.02f;
-                        round_ms[j] = std::max(prior_floor(j), round_ms[j] + c_alpha * delta * ratio);
+                        const float floor_j = (w62_lat && j == 0 && obs_count[0] == 0) ? prior_val(0) : prior_floor(j);
+                        round_ms[j] = std::max(floor_j, round_ms[j] + c_alpha * delta * ratio);
                     } else {
                         const float dist    = (float) std::abs(j - k);
                         const float c_alpha = (obs_count[j] == 0) ? (std::min(alpha, 0.35f) / (1.0f + 0.50f * dist)) : 0.02f;
@@ -2048,9 +2001,6 @@ struct dspark_width_planner {
             const int32_t k_mid = std::min<int32_t>(3, cap_max);
             const double  tps_0 = 1.0 / (double) std::max(round_ms[0], 0.5f);
             auto exp_tok_fn = [&](int32_t kc) -> double {
-                if (w62) {
-                    return expected_tokens_w62(kc, p_hat);
-                }
                 return w61 ? expected_tokens_w61(kc, p_hat) : expected_tokens_regime(kc, p_hat);
             };
             double best_draft_tps = -1.0;
@@ -2064,35 +2014,30 @@ struct dspark_width_planner {
             //   - W55 Bit 2 (w55_bypass_guard): adds recovery grace window (4 rounds on n_acc>=2,
             //     1 confirmation round on n_acc==1) so short hard prefixes on Code 1k/16k never
             //     lock into exponential bypass while true prose (unseen_prose_1) still hits bypass.
-            //   - W62: raises bypass margin to 1.08 (covers round-trip M-switch cost), tightens
-            //     p_hat/n_rounds thresholds, and caps bypass_len at 24 so novel_4k & code_16k never
-            //     get trapped in k=0 for an entire 128-token generation.
+            //   - W62: requires sustained low acceptance (n_rounds>=8 fast, n_rounds>=12 std, p_hat<0.36)
+            //     and grants 2-round probe grace on any n_acc>=1 so novel_4096 (p_hat=0.195 at rnd=4,
+            //     recovering to 0.336 at rnd=8 and 0.635 steady-state) & code_16384 never lock into k=0,
+            //     while genuine low-acc prose (unseen_prose_1) still hits full 16->32->64 bypass!
             if (w55_bypass_guard()) {
                 const bool from_probe = probe_after_bypass;
                 probe_after_bypass = false;
                 if (from_probe && (n_acc >= 2 || n_acc >= active_k)) {
                     bypass_grace = 4;
-                    bypass_len   = w62 ? 8 : 10;
-                } else if (from_probe && n_acc == 1 && p_hat >= 0.35f) {
-                    bypass_grace = 1;
-                    bypass_len   = std::min<int32_t>(bypass_len, w62 ? 10 : 12);
+                    bypass_len   = 10;
+                } else if (from_probe && n_acc == 1 && (w62 || p_hat >= 0.35f)) {
+                    bypass_grace = w62 ? 2 : 1;
+                    bypass_len   = std::min<int32_t>(bypass_len, 12);
                 } else if (bypass_grace > 0) {
                     bypass_grace--;
                 }
-                const bool   fast_prose_byp = w62 ? (n_rounds >= 6u && p_hat < 0.25f) : (n_rounds >= 5u && p_hat < 0.28f);
-                const bool   std_prose_byp  = w62 ? (n_rounds >= 10u && p_hat < 0.38f) : (n_rounds >= 8u && p_hat < 0.44f);
-                const double byp_margin     = w62 ? 1.08 : 1.04;
-                if (bypass_grace == 0 && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * byp_margin) {
-                    if (w62) {
-                        bypass_rem = fast_prose_byp ? std::max<int32_t>(bypass_len, 12) : std::max<int32_t>(bypass_len, 8);
-                        bypass_len = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 24 : 16);
+                const bool fast_prose_byp = w62 ? (n_rounds >= 8u && p_hat < 0.28f) : (n_rounds >= 5u && p_hat < 0.28f);
+                const bool std_prose_byp  = w62 ? (n_rounds >= 12u && p_hat < 0.36f) : (n_rounds >= 8u && p_hat < 0.44f);
+                if (bypass_grace == 0 && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * 1.04) {
+                    bypass_rem         = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : std::max<int32_t>(bypass_len, 10);
+                    if ((w49_host_mask & 0x08u) != 0u) {
+                        bypass_len     = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 64 : 32);
                     } else {
-                        bypass_rem = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : std::max<int32_t>(bypass_len, 10);
-                        if ((w49_host_mask & 0x08u) != 0u) {
-                            bypass_len = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 64 : 32);
-                        } else {
-                            bypass_len = std::min<int32_t>(bypass_rem + 4, fast_prose_byp ? 24 : 18);
-                        }
+                        bypass_len     = std::min<int32_t>(bypass_rem + 4, fast_prose_byp ? 24 : 18);
                     }
                     probe_after_bypass = true;
                     active_k           = k_mid;
@@ -2100,7 +2045,7 @@ struct dspark_width_planner {
                     return;
                 }
                 if (bypass_grace == 0) {
-                    bypass_len = w62 ? 8 : 10;
+                    bypass_len = 10;
                 }
             } else {
                 const bool probe_recovered = probe_after_bypass && (n_acc >= 2);
@@ -2123,14 +2068,14 @@ struct dspark_width_planner {
             }
 
             if (w61) {
-                // Wave 61/62: 3-tier silicon-calibrated sticky regime selector {k_mid=3, k_wide=5, cap_max=7}
+                // Wave 61: 3-tier silicon-calibrated sticky regime selector {k_mid=3, k_wide=5, cap_max=7}
                 // using non-parametric empirical survival + conditional tail extrapolation.
                 if (probe_rem > 0) {
                     probe_rem--;
                     if (probe_rem > 0) {
                         return;
                     }
-                } else if (n_rounds < 4u || steady_rounds < ((active_k > k_mid) ? (w62 ? 3 : 2) : 3)) {
+                } else if (n_rounds < 4u || steady_rounds < ((active_k > k_mid) ? 2 : 3)) {
                     return;
                 }
 
@@ -2148,7 +2093,7 @@ struct dspark_width_planner {
                     if (kc > active_k && active_k > k_mid && steady_rounds < 4) {
                         continue; // Avoid double-promoting k=5 -> k=7 immediately after entering k=5
                     }
-                    const double hyst  = (kc < active_k) ? (w62 ? 1.04 : 1.02) : 1.03;
+                    const double hyst  = (kc < active_k) ? 1.02 : 1.03;
                     if (tps_c > tps_cur * hyst && tps_c > best_tps) {
                         best_tps = tps_c;
                         best_k   = kc;
@@ -2158,7 +2103,7 @@ struct dspark_width_planner {
                     active_k      = best_k;
                     steady_rounds = 0;
                     if (best_k > k_mid && obs_count[best_k] == 0) {
-                        probe_rem = w62 ? 3 : 2;
+                        probe_rem = 2;
                     }
                 }
                 return;
