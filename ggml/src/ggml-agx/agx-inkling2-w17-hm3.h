@@ -23,6 +23,7 @@ struct agx_w17_hm3_kernels {
     const agx_kernel * k_stage0[2]     = {};      // [has_loop]: stage_post_attn + res + depth_mix + (ffn_norm | norm_cat)
     const agx_kernel * k_stage0_m1[2]  = {};      // Wave 41 v2: M=1 single-dispatch 9-WG (+1) x 256T parallel s0
     const agx_kernel * k_stage0_m1_w45[2] = {};   // Wave 45:    M=1 4-SG-pair parallel Phase 1 + in-reg Phase 2 s0
+    const agx_kernel * k_stage0_m28_w52[2] = {};  // Wave 52:    M=2..8 (9|10, M, 1) x 256T W45-style parallel s0
     const agx_kernel * k_stage1[6]     = {};      // [m_bkt]:    FFN ctrl_down[3] (64 WGs x 256T, 1-pass M<=8)
     const agx_kernel * k_stage1_m1_w43 = nullptr; // Wave 43:    M=1 64-WG x 512T uvec4 FFN ctrl_down[3]
     const agx_kernel * k_stage1_m1_w46 = nullptr; // Wave 46:    M=1 64-WG x 256T uvec4 FFN ctrl_down[3] (single wave!)
@@ -73,6 +74,18 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     k->k_stage0_m1[1]  = compile_hm3("agx_w41_hm3_s0_m1_lp",   6, 1, 1);
     k->k_stage0_m1_w45[0] = compile_hm3("agx_w45_hm3_s0_m1_nl", 10, 0, 1);
     k->k_stage0_m1_w45[1] = compile_hm3("agx_w45_hm3_s0_m1_lp", 10, 1, 1);
+    {
+        agx_compile_opts o0;
+        o0.is_hot_kernel     = true;
+        o0.strict_zero_spill = true;
+        o0.defines.emplace_back("HAS_LOOP=0");
+        k->k_stage0_m28_w52[0] = agx_compiler_compile_glsl(comp, "agx_w52_hm3_s0_m28_nl", k_agx_w52_hm3_s0_m28_glsl, o0);
+        agx_compile_opts o1;
+        o1.is_hot_kernel     = true;
+        o1.strict_zero_spill = true;
+        o1.defines.emplace_back("HAS_LOOP=1");
+        k->k_stage0_m28_w52[1] = agx_compiler_compile_glsl(comp, "agx_w52_hm3_s0_m28_lp", k_agx_w52_hm3_s0_m28_glsl, o1);
+    }
     k->k_stage1[0]     = compile_hm3("agx_w35_hm3_s1_m1",      1, 1, 1);
     k->k_stage1[1]     = compile_hm3("agx_w17_hm3_s1_m2",      1, 1, 2);
     k->k_stage1[2]     = compile_hm3("agx_w37_hm3_s1_m3",      1, 1, 3);
@@ -181,6 +194,16 @@ static inline bool agx_w17_hm3_dispatch(
                               s0_wg, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
+    } else if (!fuse_m1 && M >= 2u && sync_va != 0ull && ((agx_w52_nonmoe_mask() & 0x04u) != 0u) &&
+               kernels->k_stage0_m28_w52[has_loop ? 1u : 0u] != nullptr) {
+        const uint32_t s0_wg = has_loop ? 10u : 9u;
+        ppc.barrier_va = sync_va;
+        ppc.n_wg       = s0_wg * M;
+        if (!agx_cdm_dispatch(stream, kernels->k_stage0_m28_w52[has_loop ? 1u : 0u],
+                              s0_wg, M, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+            return false;
+        }
+        ppc.barrier_va = 0ull;
     } else {
         const uint32_t s0_wg = has_loop ? (2u * M) : M;
         ppc.n_wg = s0_wg;

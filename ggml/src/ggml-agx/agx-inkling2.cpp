@@ -3078,6 +3078,8 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w4_scatter_rows_f32         = nullptr;
     const agx_kernel * k_w12_qkv_prep                = nullptr;
     const agx_kernel * k_w43_qkv_prep_m1             = nullptr;
+    const agx_kernel * k_w52_qkv_prep_m4             = nullptr;
+    const agx_kernel * k_w52_qkv_prep_m8             = nullptr;
     const agx_kernel * k_w12_swa_rel_mask            = nullptr;
     const agx_kernel * k_w43_swa_rel_mask_m1         = nullptr;
     const agx_kernel * k_w12_rel_bias_table_m        = nullptr;
@@ -3085,6 +3087,8 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w50_rel_bias_table_m28      = nullptr;
     const agx_kernel * k_w50_swa_rel_mask_m28        = nullptr;
     const agx_kernel * k_w50_nvfp4_wo_m58_mma_f16    = nullptr;
+    const agx_kernel * k_w52_nvfp4_wo_m4_f16         = nullptr;
+    const agx_kernel * k_w52_nvfp4_wo_m8_f16         = nullptr;
     const agx_kernel * k_w50_nvfp4_lm_softcap_m28_mma_f16 = nullptr;
     const agx_kernel * k_w15_greedy_argmax           = nullptr;
     const agx_kernel * k_w39_nvfp4_wo_m1_f16         = nullptr;
@@ -3097,6 +3101,8 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w46_attn_in_m1_f16           = nullptr;
     const agx_kernel * k_w46_attn_in_m1_512t          = nullptr;
     const agx_kernel * k_w48_attn_in_m1_1024t         = nullptr;
+    const agx_kernel * k_w52_attn_in_m4_f16           = nullptr;
+    const agx_kernel * k_w52_attn_in_m8_f16           = nullptr;
     bool               w4_compiled                   = false;
 
     // 40-WG SENSE_BARRIER Hybrid Megakernel kernels (B=1 512T & M=2..8 256T)
@@ -3239,7 +3245,7 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
     const size_t part_B = agx_align_up(M * 64u * sizeof(float), AGX_CACHE_LINE_BYTES);
     const size_t tok_B  = agx_align_up(M * sizeof(int32_t), AGX_CACHE_LINE_BYTES);
     const size_t cnt_B     = M * AGX_CACHE_LINE_BYTES;
-    const size_t hm_sync_B = 128u * AGX_CACHE_LINE_BYTES; // Wave 38B/41: 16 KB SLC sync (counters + 18-WG/72-WG partials)
+    const size_t hm_sync_B = 256u * AGX_CACHE_LINE_BYTES; // Wave 38B/41/52: 32 KB SLC sync (M<=8 per-tok counters + partials)
     const size_t o_part_val   = 0u;
     const size_t o_part_idx   = o_part_val + part_B;
     const size_t o_greedy_tok = o_part_idx + part_B;
@@ -3476,6 +3482,21 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
     eng->k_w4_scatter_rows_f32       = compile_inline("agx_w4_scatter_rows_f32",     k_glsl_w4_scatter_rows_f32);
     eng->k_w12_qkv_prep              = compile_inline("agx_w15_qkv_prep",            k_glsl_w12_qkv_prep);
     eng->k_w43_qkv_prep_m1           = compile_inline("agx_w43_qkv_prep_m1",         k_glsl_w43_qkv_prep_m1);
+    {
+        agx_compile_opts o_q4;
+        o_q4.is_hot_kernel     = true;
+        o_q4.strict_zero_spill = true;
+        o_q4.defines.emplace_back("N_SG=4");
+        eng->k_w52_qkv_prep_m4 = agx_compiler_compile_glsl(
+            comp, "agx_w52_qkv_prep_m4", k_agx_w52_qkv_prep_m28_glsl, o_q4);
+
+        agx_compile_opts o_q8;
+        o_q8.is_hot_kernel     = true;
+        o_q8.strict_zero_spill = true;
+        o_q8.defines.emplace_back("N_SG=8");
+        eng->k_w52_qkv_prep_m8 = agx_compiler_compile_glsl(
+            comp, "agx_w52_qkv_prep_m8", k_agx_w52_qkv_prep_m28_glsl, o_q8);
+    }
     eng->k_w12_swa_rel_mask          = compile_inline("agx_w15_swa_rel_mask",        k_glsl_w12_swa_rel_mask);
     eng->k_w43_swa_rel_mask_m1       = compile_inline("agx_w43_swa_rel_mask_m1",     k_glsl_w43_swa_rel_mask_m1);
     eng->k_w12_rel_bias_table_m      = compile_inline("agx_w12_rel_bias_table_m",    k_glsl_w12_rel_bias_table_m);
@@ -3490,6 +3511,20 @@ bool agx_inkling2_precompile_w4(agx_inkling2_engine * eng) {
         o_wo.defines.emplace_back("SOFTCAP_EPILOGUE=0");
         eng->k_w50_nvfp4_wo_m58_mma_f16 = agx_compiler_compile_glsl(
             comp, "agx_w50_nvfp4_wo_m58_mma_f16", k_agx_w50_nvfp4_m8_mma_f16_glsl, o_wo);
+
+        agx_compile_opts o_w52_wo4;
+        o_w52_wo4.is_hot_kernel     = true;
+        o_w52_wo4.strict_zero_spill = true;
+        o_w52_wo4.defines.emplace_back("BATCH_M=4");
+        eng->k_w52_nvfp4_wo_m4_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w52_nvfp4_wo_m4_f16", k_agx_w52_nvfp4_wo_m28_f16_glsl, o_w52_wo4);
+
+        agx_compile_opts o_w52_wo8;
+        o_w52_wo8.is_hot_kernel     = true;
+        o_w52_wo8.strict_zero_spill = true;
+        o_w52_wo8.defines.emplace_back("BATCH_M=8");
+        eng->k_w52_nvfp4_wo_m8_f16 = agx_compiler_compile_glsl(
+            comp, "agx_w52_nvfp4_wo_m8_f16", k_agx_w52_nvfp4_wo_m28_f16_glsl, o_w52_wo8);
 
         agx_compile_opts o_lm;
         o_lm.is_hot_kernel     = true;
@@ -3598,6 +3633,8 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
         eng->k_w46_attn_in_m1_f16 = compile_ain_m("agx_w46_attn_in_m1_256t", { "BATCH_M=1", "USE_F16_X=1", "W46_WG256=1" });
         eng->k_w46_attn_in_m1_512t  = compile_ain_m("agx_w46_attn_in_m1_512t",  { "BATCH_M=1", "USE_F16_X=1", "W46_WG512=1" });
         eng->k_w48_attn_in_m1_1024t = compile_ain_m("agx_w48_attn_in_m1_1024t", { "BATCH_M=1", "USE_F16_X=1", "W48_WG1024=1" });
+        eng->k_w52_attn_in_m4_f16   = compile_ain_m("agx_w52_attn_in_m4_f16",   { "BATCH_M=4", "W52_M48=1" });
+        eng->k_w52_attn_in_m8_f16   = compile_ain_m("agx_w52_attn_in_m8_f16",   { "BATCH_M=8", "W52_M48=1" });
         eng->k_w9_attn_in_m3_f16 = compile_ain_m("agx_w34_attn_in_m3_f16", { "BATCH_M=3" });
         eng->k_w9_attn_in_m4_f16 = compile_ain_m("agx_w15_attn_in_m4_f16", { "BATCH_M=4" });
         eng->k_w9_attn_in_m5_f16 = compile_ain_m("agx_w15_attn_in_m5_f16", { "BATCH_M=5" });
@@ -8868,10 +8905,15 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             if (!e || !*e) return 0x04u;
             return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
         }();
+        const uint32_t w52_nonmoe     = agx_w52_nonmoe_mask();
+        const agx_kernel * k_w52_attn = (M <= 4u) ? eng->k_w52_attn_in_m4_f16 : eng->k_w52_attn_in_m8_f16;
+        const bool use_w52_attn_m48   = (M >= 2u && M <= 8u && ((w52_nonmoe & 0x01u) != 0u) && k_w52_attn != nullptr);
         const bool use_w48_attn_1024t = (M == 1u && ((w48_m1_mask & 0x04u) != 0u) && eng->k_w48_attn_in_m1_1024t != nullptr);
         const bool use_w46_attn_512t  = !use_w48_attn_1024t && (M == 1u && ((w46_m1_mask & 0x10u) != 0u) && eng->k_w46_attn_in_m1_512t != nullptr);
         const bool use_w46_attn_256t  = !use_w48_attn_1024t && !use_w46_attn_512t && (M == 1u && ((w46_m1_mask & 4u) != 0u) && eng->k_w46_attn_in_m1_f16 != nullptr);
-        const agx_kernel * k_attn_m = use_w48_attn_1024t
+        const agx_kernel * k_attn_m = use_w52_attn_m48
+                                    ? k_w52_attn
+                                    : (use_w48_attn_1024t
                                     ? eng->k_w48_attn_in_m1_1024t
                                     : (use_w46_attn_512t
                                     ? eng->k_w46_attn_in_m1_512t
@@ -8883,7 +8925,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                     : ((M == 5u) ? eng->k_w9_attn_in_m5_f16
                                     : ((M == 6u && eng->k_w9_attn_in_m6_f16) ? eng->k_w9_attn_in_m6_f16
                                     : ((M == 7u && eng->k_w9_attn_in_m7_f16) ? eng->k_w9_attn_in_m7_f16
-                                                                             : eng->k_w9_attn_in_m8_f16))))))));
+                                                                             : eng->k_w9_attn_in_m8_f16)))))))));
         const uint32_t     m_bkt    = (M <= 4u) ? 0u : ((M == 5u) ? 1u : 2u);
 
         for (uint32_t v = 0u; v < 48u; ++v) {
@@ -8951,7 +8993,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 apc.x_v_f16_va      = same_qkv_inp ? L.x_q_f16 : L.x_v_f16;
                 const uint32_t tot_rows = C.total_coal_rows + (!C.in_coal[3] ? 24u : 0u) + (!P.is_swa ? 64u : 0u);
                 const uint32_t attn_gx  = use_w48_attn_1024t ? ((tot_rows + 63u) / 64u)
-                                        : (use_w46_attn_512t ? ((tot_rows + 31u) / 32u)
+                                        : ((use_w46_attn_512t || use_w52_attn_m48) ? ((tot_rows + 31u) / 32u)
                                         : (use_w46_attn_256t ? ((tot_rows + 15u) / 16u) : ((tot_rows + 7u) / 8u)));
                 if (!agx_cdm_dispatch(stream, k_attn_m, attn_gx, 1u, 1u,
                                       &apc, sizeof(apc), AGX_BARRIER_STRONG_USC)) {
@@ -9077,7 +9119,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 }();
                 const agx_kernel * k_qkv_prep = (M == 1u && ((w43_m1_ctrl_mask & 4u) != 0u) && eng->k_w43_qkv_prep_m1)
                                               ? eng->k_w43_qkv_prep_m1
-                                              : eng->k_w12_qkv_prep;
+                                              : ((M >= 5u && M <= 8u && ((w52_nonmoe & 0x08u) != 0u) && eng->k_w52_qkv_prep_m8)
+                                              ? eng->k_w52_qkv_prep_m8
+                                              : eng->k_w12_qkv_prep);
                 if (!agx_cdm_dispatch(stream, k_qkv_prep, 40u, 1u, 1u,
                                       &pc, sizeof(pc),
                                       use_inline_swa_m1 ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_NONE)) {
@@ -9146,7 +9190,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                                 agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D) &&
                                                 (eng->k_w39_nvfp4_wo_m1_f16 != nullptr);
-            const bool         wo_nvfp4_m58   = (M >= 5u && M <= 8u) && ((agx_w50_m48_mask() & 0x01u) != 0u) &&
+            const agx_kernel * k_w52_wo_fp4   = (M <= 4u) ? eng->k_w52_nvfp4_wo_m4_f16 : eng->k_w52_nvfp4_wo_m8_f16;
+            const bool         wo_nvfp4_w52   = (M >= 2u && M <= 8u) && ((w52_nonmoe & 0x02u) != 0u) &&
+                                                (layer.wo->type == GGML_TYPE_NVFP4) &&
+                                                agx_tensor_is_repacked(layer.wo) &&
+                                                (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D) &&
+                                                (k_w52_wo_fp4 != nullptr);
+            const bool         wo_nvfp4_m58   = !wo_nvfp4_w52 && (M >= 5u && M <= 8u) && ((agx_w50_m48_mask() & 0x01u) != 0u) &&
                                                 (layer.wo->type == GGML_TYPE_NVFP4) &&
                                                 agx_tensor_is_repacked(layer.wo) &&
                                                 (layer.wo->ne[0] == 3072) && (layer.wo->ne[1] == (int64_t) D) &&
@@ -9154,8 +9204,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             const bool         use_w10_wo_f16 = !use_ctrl_bf16 && wo_q8_3072;
             const bool         use_w31_wo_f16 =  use_ctrl_bf16 && wo_q8_3072 && (k_w31_wo_f16 != nullptr);
             const bool         use_w39_wo_fp4 =  use_ctrl_bf16 && wo_nvfp4_3072;
+            const bool         use_w52_wo_fp4 =  use_ctrl_bf16 && wo_nvfp4_w52;
             const bool         use_w50_wo_fp4 =  use_ctrl_bf16 && wo_nvfp4_m58;
-            const bool         use_wo_out_f16 = use_w10_wo_f16 || use_w31_wo_f16 || use_w39_wo_fp4 || use_w50_wo_fp4;
+            const bool         use_wo_out_f16 = use_w10_wo_f16 || use_w31_wo_f16 || use_w39_wo_fp4 || use_w52_wo_fp4 || use_w50_wo_fp4;
             {
                 const uint32_t n_str = G.n_stream;
                 const uint64_t sinks_base_va = need_pack_sinks ? L.sinks_compact : raw_va[3];
@@ -9329,6 +9380,20 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                       &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
                     return false;
                 }
+            } else if (use_w52_wo_fp4) {
+                agx_w50_nvfp4_mma_push wpc{};
+                wpc.w_va     = agx_tensor_gpu_va(layer.wo);
+                wpc.x_va     = slc->attn_out;
+                wpc.y_va     = L.x_k;
+                wpc.M        = M;
+                wpc.N        = D;
+                wpc.K        = 3072u;
+                wpc.x_stride = 3072u;
+                wpc.y_stride = D;
+                if (!agx_cdm_dispatch(stream, k_w52_wo_fp4, (D + 15u) / 16u, 1u, 1u,
+                                      &wpc, sizeof(wpc), AGX_BARRIER_STRONG_USC)) {
+                    return false;
+                }
             } else if (use_w50_wo_fp4) {
                 agx_w50_nvfp4_mma_push wpc{};
                 wpc.w_va     = agx_tensor_gpu_va(layer.wo);
@@ -9353,7 +9418,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             // Stage 1c (Fused W_o) + Stage 2a + FFN Loop Ctrl + Stage 2b (Router):
             // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=3)
             if (use_ctrl_bf16) {
-                const uint64_t hm3_sync_va = (M == 1u && hp.n_expert <= 128u) ? eng->va_hm_sync : 0ull;
+                const uint64_t hm3_sync_va = ((M == 1u && hp.n_expert <= 128u) ||
+                                              (M >= 2u && M <= 8u && ((w52_nonmoe & 0x04u) != 0u)))
+                                           ? eng->va_hm_sync : 0ull;
                 if (!agx_w17_hm3_dispatch(stream, &eng->w17_hm3, w5m_descs_gpu_va, v, M, P.has_loop,
                                           AGX_BARRIER_STRONG_USC, hm3_sync_va,
                                           mk_profile ? &prof_hm3 : nullptr)) {
@@ -9450,7 +9517,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             // Wave 17: Zero-SENSE_BARRIER, 32-ActSG hardware-scheduled pipeline (replaces 256T HM=4)
             const bool next_has_loop = (v < 47u && G.passes[v + 1u].has_loop);
             if (use_ctrl_bf16) {
-                const uint64_t hm4_sync_va = (M == 1u) ? eng->va_hm_sync : 0ull;
+                const uint64_t hm4_sync_va = ((M == 1u) ||
+                                              (M >= 2u && M <= 8u && ((w52_nonmoe & 0x04u) != 0u)))
+                                           ? eng->va_hm_sync : 0ull;
                 if (!agx_w17_hm4_dispatch(stream, &eng->w17_hm4, w5m_descs_gpu_va, v, M, next_has_loop,
                                           hm4_sync_va, s6_post_conv_v[v],
                                           mk_profile ? &prof_hm4 : nullptr)) {

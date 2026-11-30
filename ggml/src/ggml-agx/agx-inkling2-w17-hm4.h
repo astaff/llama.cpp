@@ -36,6 +36,7 @@ struct agx_w17_hm4_kernels {
     const agx_kernel * k_stage01_lp   = nullptr; // HM4_STAGE=0, HAS_LOOP=1 (Wave 19 fused S0+S1)
     const agx_kernel * k_stage0_m1[2] = {};      // Wave 41 v2: M=1 single-dispatch 9-WG x 256T parallel s0
     const agx_kernel * k_stage0_m1_w45[2] = {};  // Wave 45:    M=1 4-SG-pair parallel Phase 1 + fused-Q/in-reg Phase 2 s0
+    const agx_kernel * k_stage0_m28_w52[2] = {}; // Wave 52:    M=2..8 (9, M, 1) x 256T W45-style parallel s0
     const agx_kernel * k_stage2[5]    = {};      // HM4_STAGE=2, HAS_LOOP=1, [0:M==1, 1:M<=3, 2:M==4, 3:M==5, 4:M=6..8]
     const agx_kernel * k_stage2_m1_w43 = nullptr; // Wave 43: HM4_STAGE=7 192-WG x 256T uvec4 zero-loop 3x ctrl_down
     const agx_kernel * k_stage2_m1_w46 = nullptr; // Wave 46: HM4_STAGE=12 96-WG x 256T 2-row single-wave 3x ctrl_down
@@ -76,6 +77,18 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
     k->k_stage0_m1[1] = compile_variant("agx_w41_hm4_s0_m1_lp",   { "HM4_STAGE=6", "HAS_LOOP=1", "BATCH_M=1" });
     k->k_stage0_m1_w45[0] = compile_variant("agx_w45_hm4_s0_m1_nl", { "HM4_STAGE=10", "HAS_LOOP=0", "BATCH_M=1" });
     k->k_stage0_m1_w45[1] = compile_variant("agx_w45_hm4_s0_m1_lp", { "HM4_STAGE=10", "HAS_LOOP=1", "BATCH_M=1" });
+    {
+        agx_compile_opts o0;
+        o0.is_hot_kernel     = true;
+        o0.strict_zero_spill = true;
+        o0.defines.emplace_back("HAS_LOOP=0");
+        k->k_stage0_m28_w52[0] = agx_compiler_compile_glsl(comp, "agx_w52_hm4_s0_m28_nl", k_agx_w52_hm4_s0_m28_glsl, o0);
+        agx_compile_opts o1;
+        o1.is_hot_kernel     = true;
+        o1.strict_zero_spill = true;
+        o1.defines.emplace_back("HAS_LOOP=1");
+        k->k_stage0_m28_w52[1] = agx_compiler_compile_glsl(comp, "agx_w52_hm4_s0_m28_lp", k_agx_w52_hm4_s0_m28_glsl, o1);
+    }
     k->k_stage2[0]  = compile_variant("agx_w35_hm4_s2_m1",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=1" });
     k->k_stage2[1]  = compile_variant("agx_w37_hm4_s2_m3",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=3" });
     k->k_stage2[2]  = compile_variant("agx_w17_hm4_s2_m4",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=4" });
@@ -181,6 +194,15 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
                                   &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
+        } else if (!fuse_m1 && M >= 2u && sync_va != 0ull && ((agx_w52_nonmoe_mask() & 0x04u) != 0u) &&
+                   k->k_stage0_m28_w52[0] != nullptr) {
+            ppc.barrier_va = sync_va;
+            ppc.n_wg       = 9u * M;
+            if (!agx_cdm_dispatch(stream, k->k_stage0_m28_w52[0], 9u, M, 1u,
+                                  &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                return false;
+            }
+            ppc.barrier_va = 0ull;
         } else {
             ppc.n_wg = M;
             if (!agx_cdm_dispatch(stream, k->k_stage0_nl, M, 1u, 1u,
@@ -212,6 +234,15 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
                               &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
+    } else if (!fuse_m1 && M >= 2u && sync_va != 0ull && ((agx_w52_nonmoe_mask() & 0x04u) != 0u) &&
+               k->k_stage0_m28_w52[1] != nullptr) {
+        ppc.barrier_va = sync_va;
+        ppc.n_wg       = 9u * M;
+        if (!agx_cdm_dispatch(stream, k->k_stage0_m28_w52[1], 9u, M, 1u,
+                              &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+            return false;
+        }
+        ppc.barrier_va = 0ull;
     } else {
         ppc.n_wg = M;
         if (!agx_cdm_dispatch(stream, k->k_stage01_lp, M, 1u, 1u,

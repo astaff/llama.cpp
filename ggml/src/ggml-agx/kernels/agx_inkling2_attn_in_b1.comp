@@ -31,7 +31,7 @@
 
 #if BATCH_M == 1 && defined(USE_F16_X) && defined(W48_WG1024)
 layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
-#elif BATCH_M == 1 && defined(USE_F16_X) && defined(W46_WG512)
+#elif (BATCH_M == 1 && defined(USE_F16_X) && defined(W46_WG512)) || defined(W52_M48)
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 #elif BATCH_M == 1 && defined(USE_F16_X) && defined(W46_WG256)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -415,6 +415,215 @@ void main() {
         }
     }
     dot_small_row_16_m(t_w_va, t_wt, t_x_va, lane16, 1u, t_o_va, t_row, t_str);
+}
+
+#elif defined(W52_M48)
+
+// Wave 52 Iter 2 Bit 0 (0x01): Ultra-lean <=44 GPR32 (ActSG=32!) 512T Q8_0_8BLK M=2..8 W_attn_in
+//   - Half-chunk streaming (uvec2 qs -> 4 GPR32 weights + 1 uvec4 X load at a time!)
+//   - Explicit scalar accumulators (a0..a3 / a0..a7), ZERO local arrays, ZERO qv_n prefetch bloat
+//   - Compact [[dont_unroll]] ptr-inc loop (qs_va += 272, d_va += 272), single-callsite lean tail
+void w52_q8_unpack_pairs(uint w, out f16vec2 p02, out f16vec2 p13) {
+    const uint u = w ^ 0x80808080u;
+    p02 = unpackFloat2x16((u & 0x00FF00FFu) | 0x48004800u) - f16vec2(float16_t(9.0));
+    p13 = unpackFloat2x16(((u >> 8) & 0x00FF00FFu) | 0x48004800u) - f16vec2(float16_t(9.0));
+}
+
+float w52_q8_dot8_u4(f16vec2 w0_02, f16vec2 w0_13, f16vec2 w1_02, f16vec2 w1_13, uvec4 xp) {
+    const f16vec2 a0 = unpackFloat2x16(xp.x), a1 = unpackFloat2x16(xp.y);
+    f16vec2 dp = w0_02 * f16vec2(a0.x, a1.x);
+    dp = fma(w0_13, f16vec2(a0.y, a1.y), dp);
+    const f16vec2 a2 = unpackFloat2x16(xp.z), a3 = unpackFloat2x16(xp.w);
+    dp = fma(w1_02, f16vec2(a2.x, a3.x), dp);
+    dp = fma(w1_13, f16vec2(a2.y, a3.y), dp);
+    return float(dp.x + dp.y);
+}
+
+void w52_dot_small_row_16(uint64_t row_va, uint wtype, uint64_t x_va, uint lane16,
+                          uint n_tok, uint64_t out_va, uint out_row, uint out_stride) {
+    const uint K4    = 576u; // 2304 / 4
+    const uint m_max = n_tok - 1u;
+    AgxBufVec4R xb   = AgxBufVec4R(x_va);
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+#if BATCH_M > 4
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+#endif
+    [[dont_unroll]] for (uint i4 = lane16; i4 < K4; i4 += 16u) {
+        vec4 w;
+        if (wtype == 2u) {
+            uvec2 p = AgxBufU32x2R(row_va).v[i4];
+            w = vec4(
+                uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.x & 0xFFFF0000u),
+                uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(p.y & 0xFFFF0000u));
+        } else if (wtype == 0u) {
+            w = AgxBufVec4R(row_va).v[i4];
+        } else {
+            uvec2 p = AgxBufU32x2R(row_va).v[i4];
+            w = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+        }
+        a0 += dot(w, xb.v[i4]);
+        a1 += dot(w, xb.v[min(1u, m_max) * K4 + i4]);
+        a2 += dot(w, xb.v[min(2u, m_max) * K4 + i4]);
+        a3 += dot(w, xb.v[min(3u, m_max) * K4 + i4]);
+#if BATCH_M > 4
+        a4 += dot(w, xb.v[min(4u, m_max) * K4 + i4]);
+        a5 += dot(w, xb.v[min(5u, m_max) * K4 + i4]);
+        a6 += dot(w, xb.v[min(6u, m_max) * K4 + i4]);
+        a7 += dot(w, xb.v[min(7u, m_max) * K4 + i4]);
+#endif
+    }
+    AgxBufF32RW ob = AgxBufF32RW(out_va);
+    a0 += subgroupShuffleXor(a0, 1u); a0 += subgroupShuffleXor(a0, 2u); a0 += subgroupShuffleXor(a0, 4u); a0 += subgroupShuffleXor(a0, 8u);
+    a1 += subgroupShuffleXor(a1, 1u); a1 += subgroupShuffleXor(a1, 2u); a1 += subgroupShuffleXor(a1, 4u); a1 += subgroupShuffleXor(a1, 8u);
+    a2 += subgroupShuffleXor(a2, 1u); a2 += subgroupShuffleXor(a2, 2u); a2 += subgroupShuffleXor(a2, 4u); a2 += subgroupShuffleXor(a2, 8u);
+    a3 += subgroupShuffleXor(a3, 1u); a3 += subgroupShuffleXor(a3, 2u); a3 += subgroupShuffleXor(a3, 4u); a3 += subgroupShuffleXor(a3, 8u);
+    if (lane16 == 0u) {
+        ob.v[out_row] = a0;
+        if (1u < n_tok) ob.v[1u * out_stride + out_row] = a1;
+        if (2u < n_tok) ob.v[2u * out_stride + out_row] = a2;
+        if (3u < n_tok) ob.v[3u * out_stride + out_row] = a3;
+    }
+#if BATCH_M > 4
+    a4 += subgroupShuffleXor(a4, 1u); a4 += subgroupShuffleXor(a4, 2u); a4 += subgroupShuffleXor(a4, 4u); a4 += subgroupShuffleXor(a4, 8u);
+    a5 += subgroupShuffleXor(a5, 1u); a5 += subgroupShuffleXor(a5, 2u); a5 += subgroupShuffleXor(a5, 4u); a5 += subgroupShuffleXor(a5, 8u);
+    a6 += subgroupShuffleXor(a6, 1u); a6 += subgroupShuffleXor(a6, 2u); a6 += subgroupShuffleXor(a6, 4u); a6 += subgroupShuffleXor(a6, 8u);
+    a7 += subgroupShuffleXor(a7, 1u); a7 += subgroupShuffleXor(a7, 2u); a7 += subgroupShuffleXor(a7, 4u); a7 += subgroupShuffleXor(a7, 8u);
+    if (lane16 == 0u) {
+        if (4u < n_tok) ob.v[4u * out_stride + out_row] = a4;
+        if (5u < n_tok) ob.v[5u * out_stride + out_row] = a5;
+        if (6u < n_tok) ob.v[6u * out_stride + out_row] = a6;
+        if (7u < n_tok) ob.v[7u * out_stride + out_row] = a7;
+    }
+#endif
+}
+
+void main() {
+    const uint lane   = gl_SubgroupInvocationID; // 0..31
+    const uint sg_id  = gl_SubgroupID;           // 0..15
+    const uint row    = (gl_WorkGroupID.x * 16u + sg_id) * 2u + (lane >> 4u);
+    const uint lane16 = lane & 15u;
+    const uint n_tok  = max(pc.n_tokens, 1u);
+    const uint m_max  = n_tok - 1u;
+
+    if (row < pc.total_coal_rows) {
+        uint64_t x_va = pc.x_q_f16_va;
+        if (row >= pc.q_prefix_rows) {
+            const uint rem = row - pc.q_prefix_rows;
+            x_va = (rem < pc.wk_rows) ? pc.x_k_f16_va : pc.x_v_f16_va;
+        }
+
+        AgxBufU32x4R   x_buf8   = AgxBufU32x4R(x_va);
+        const uint     d_slot   = lane16 >> 1u;
+        const uint64_t row_base = pc.w_attn_in_va + uint64_t(row) * 2448ul;
+        uint64_t       qs_va    = row_base + 16ul + uint64_t(lane16) * 16ul;
+        uint64_t       d_va     = row_base + uint64_t(d_slot) * 2ul;
+
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+#if BATCH_M > 4
+        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+#endif
+        uint xb8 = lane16 * 2u;
+
+        [[dont_unroll]] for (uint c = 0u; c < 9u; ++c) {
+            const float d = float(unpackFloat2x16(uint(AgxBufU16R(d_va).v[0])).x) * 128.0;
+            [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+                const uvec2 q2 = AgxBufU32x2R(qs_va + uint64_t(h) * 8ul).v[0];
+                f16vec2 w0_02, w0_13, w1_02, w1_13;
+                w52_q8_unpack_pairs(q2.x, w0_02, w0_13);
+                w52_q8_unpack_pairs(q2.y, w1_02, w1_13);
+                const uint xh = xb8 + h;
+                a0 = fma(w52_q8_dot8_u4(w0_02, w0_13, w1_02, w1_13, x_buf8.v[xh]), d, a0);
+                a1 = fma(w52_q8_dot8_u4(w0_02, w0_13, w1_02, w1_13, x_buf8.v[xh + min(1u, m_max) * 288u]), d, a1);
+                a2 = fma(w52_q8_dot8_u4(w0_02, w0_13, w1_02, w1_13, x_buf8.v[xh + min(2u, m_max) * 288u]), d, a2);
+                a3 = fma(w52_q8_dot8_u4(w0_02, w0_13, w1_02, w1_13, x_buf8.v[xh + min(3u, m_max) * 288u]), d, a3);
+#if BATCH_M > 4
+                a4 = fma(w52_q8_dot8_u4(w0_02, w0_13, w1_02, w1_13, x_buf8.v[xh + min(4u, m_max) * 288u]), d, a4);
+                a5 = fma(w52_q8_dot8_u4(w0_02, w0_13, w1_02, w1_13, x_buf8.v[xh + min(5u, m_max) * 288u]), d, a5);
+                a6 = fma(w52_q8_dot8_u4(w0_02, w0_13, w1_02, w1_13, x_buf8.v[xh + min(6u, m_max) * 288u]), d, a6);
+                a7 = fma(w52_q8_dot8_u4(w0_02, w0_13, w1_02, w1_13, x_buf8.v[xh + min(7u, m_max) * 288u]), d, a7);
+#endif
+            }
+            qs_va += 272ul;
+            d_va  += 272ul;
+            xb8   += 32u;
+        }
+
+        uint64_t y_va  = pc.qkv_buf_va;
+        uint     y_i   = row;
+        uint     y_str = pc.q_prefix_rows;
+        if (row >= pc.q_prefix_rows) {
+            const uint rem = row - pc.q_prefix_rows;
+            if (rem < pc.wk_rows) {
+                y_va  = pc.k_raw_va;
+                y_i   = rem;
+                y_str = pc.wk_rows;
+            } else {
+                y_va  = pc.v_raw_va;
+                y_i   = rem - pc.wk_rows;
+                y_str = pc.wv_rows;
+            }
+        }
+        AgxBufF32RW ob = AgxBufF32RW(y_va);
+        a0 += subgroupShuffleXor(a0, 1u); a0 += subgroupShuffleXor(a0, 2u); a0 += subgroupShuffleXor(a0, 4u); a0 += subgroupShuffleXor(a0, 8u);
+        a1 += subgroupShuffleXor(a1, 1u); a1 += subgroupShuffleXor(a1, 2u); a1 += subgroupShuffleXor(a1, 4u); a1 += subgroupShuffleXor(a1, 8u);
+        a2 += subgroupShuffleXor(a2, 1u); a2 += subgroupShuffleXor(a2, 2u); a2 += subgroupShuffleXor(a2, 4u); a2 += subgroupShuffleXor(a2, 8u);
+        a3 += subgroupShuffleXor(a3, 1u); a3 += subgroupShuffleXor(a3, 2u); a3 += subgroupShuffleXor(a3, 4u); a3 += subgroupShuffleXor(a3, 8u);
+        if (lane16 == 0u) {
+            ob.v[y_i] = a0;
+            if (1u < n_tok) ob.v[1u * y_str + y_i] = a1;
+            if (2u < n_tok) ob.v[2u * y_str + y_i] = a2;
+            if (3u < n_tok) ob.v[3u * y_str + y_i] = a3;
+        }
+#if BATCH_M > 4
+        a4 += subgroupShuffleXor(a4, 1u); a4 += subgroupShuffleXor(a4, 2u); a4 += subgroupShuffleXor(a4, 4u); a4 += subgroupShuffleXor(a4, 8u);
+        a5 += subgroupShuffleXor(a5, 1u); a5 += subgroupShuffleXor(a5, 2u); a5 += subgroupShuffleXor(a5, 4u); a5 += subgroupShuffleXor(a5, 8u);
+        a6 += subgroupShuffleXor(a6, 1u); a6 += subgroupShuffleXor(a6, 2u); a6 += subgroupShuffleXor(a6, 4u); a6 += subgroupShuffleXor(a6, 8u);
+        a7 += subgroupShuffleXor(a7, 1u); a7 += subgroupShuffleXor(a7, 2u); a7 += subgroupShuffleXor(a7, 4u); a7 += subgroupShuffleXor(a7, 8u);
+        if (lane16 == 0u) {
+            if (4u < n_tok) ob.v[4u * y_str + y_i] = a4;
+            if (5u < n_tok) ob.v[5u * y_str + y_i] = a5;
+            if (6u < n_tok) ob.v[6u * y_str + y_i] = a6;
+            if (7u < n_tok) ob.v[7u * y_str + y_i] = a7;
+        }
+#endif
+        return;
+    }
+
+    // 2. Single-callsite tail: BF16/F16/F32 attn_sink_proj (24) + full-attn k_dyn / v_dyn (64)
+    const uint tail    = row - pc.total_coal_rows;
+    const uint n_sinks = (pc.sink_proj_va != 0ul) ? 24u : 0u;
+    uint64_t t_w_va = 0ul, t_x_va = 0ul, t_o_va = 0ul;
+    uint t_wt = 0u, t_row = 0u, t_str = 0u;
+    if (tail < n_sinks) {
+        t_w_va = pc.sink_proj_va + uint64_t(tail) * uint64_t(pc.sink_row_B);
+        t_wt   = pc.sink_wtype;
+        t_x_va = pc.x_q_va;
+        t_o_va = pc.sinks_va;
+        t_row  = tail;
+        t_str  = 24u;
+    } else {
+        const uint d_idx = tail - n_sinks;
+        if (pc.k_conv_proj_va == 0ul || d_idx >= 64u) return;
+        if (d_idx < 32u) {
+            t_w_va = pc.k_conv_proj_va + uint64_t(d_idx) * uint64_t(pc.dyn_k_row_B);
+            t_wt   = pc.dyn_k_wtype;
+            t_x_va = pc.x_k_va;
+            t_o_va = pc.k_dyn_va;
+            t_row  = d_idx;
+            t_str  = 32u;
+        } else {
+            const uint vr = d_idx - 32u;
+            t_w_va = pc.v_conv_proj_va + uint64_t(vr) * uint64_t(pc.dyn_v_row_B);
+            t_wt   = pc.dyn_v_wtype;
+            t_x_va = pc.x_v_va;
+            t_o_va = pc.v_dyn_va;
+            t_row  = vr;
+            t_str  = 32u;
+        }
+    }
+    w52_dot_small_row_16(t_w_va, t_wt, t_x_va, lane16, n_tok, t_o_va, t_row, t_str);
 }
 
 #else // BATCH_M > 1
