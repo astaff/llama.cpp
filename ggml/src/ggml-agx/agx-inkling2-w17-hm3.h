@@ -829,26 +829,17 @@ static inline bool agx_w17_hm3_dispatch(
                 return false;
             }
         } else {
-            static const bool w61_fuse_ctrl_norm = []() {
-                const char * e = std::getenv("GGML_AGX_W61_FUSE_CTRL_NORM");
-                return !(e && e[0] == '0' && e[1] == '\0');
-            }();
-            const bool fuse_s2_norm = w61_fuse_ctrl_norm && (sync_va != 0ull);
-            // Stage 2a (Wave 30 / Wave 61 fused last-WG M-token RMSNorm when sync_va != 0)
-            ppc.barrier_va = fuse_s2_norm ? sync_va : 0ull;
-            ppc.n_wg       = 72u;
+            // Stage 2a (Wave 30): 40-core 72-WG x 256T FFN ctrl_up_mix (reads W once across M<=8 -> ctrl_gain[0])
+            ppc.n_wg = 72u;
             if (!agx_cdm_dispatch(stream, kernels->k_stage2,
                                   72u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
                 return false;
             }
-            ppc.barrier_va = 0ull;
-            if (!fuse_s2_norm) {
-                // Stage 2b (Wave 30): M-WG x 256T in-register FFN RMSNorm -> x_q + x_q_f16
-                ppc.n_wg = M;
-                if (!agx_cdm_dispatch(stream, kernels->k_stage2_norm,
-                                      M, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
-                    return false;
-                }
+            // Stage 2b (Wave 30): M-WG x 256T in-register FFN RMSNorm -> x_q + x_q_f16
+            ppc.n_wg = M;
+            if (!agx_cdm_dispatch(stream, kernels->k_stage2_norm,
+                                  M, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                return false;
             }
         }
         if (prof && !agx_w17_hm3_prof_flush(stream, &prof->ctrl_ns)) {

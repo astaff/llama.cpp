@@ -719,12 +719,9 @@ void main() {
     }
 }
 
-#else // BATCH_M != 1 (Wave 30 + Wave 61 fused lock-free last-WG M-token RMSNorm when pc.barrier_va != 0)
+#else // BATCH_M != 1 (untouched M=2..8 Wave 30 path)
 
-shared float sh_h[512];   // 2,048 B (up to M=8 x 64)
-shared float sh_red[8][8];//   256 B (Wave 61: per-tok x per-sg sum_sq)
-shared float sh_rms[8];   //    32 B (Wave 61: per-tok inv_rms)
-shared uint  sh_is_last;  //     4 B (Total: 2,340 B -> 32 ActSGs!)
+shared float sh_h[512]; // 2,048 B (up to M=8 x 64)
 
 void main() {
     const uint     wg      = gl_WorkGroupID.x;
@@ -736,7 +733,6 @@ void main() {
     const uint64_t desc_va = pc.descs_va;
     const uint     n_tok   = min(D_FLD(desc_va, n_tokens), 8u);
     const uint     D       = 2304u;
-    const bool     do_fuse = (pc.barrier_va != 0ul);
 
     const uint n_g = n_tok << 6u;
     BufF32R gb = BufF32R(D_FLD(desc_va, ctrl_gate_va)[0]);
@@ -759,9 +755,9 @@ void main() {
     const vec4    f0 = decode_bf16_uvec2(fw.v[l8]);
     const vec4    f1 = decode_bf16_uvec2(fw.v[l8 + 8u]);
 
-    BufF32R   cur_b = BufF32R(D_FLD(desc_va, qkv_in_va)[0]);
-    BufF32R   msg_b = BufF32R(D_FLD(desc_va, h_msg_va));
-    CohBufF32 out_b = CohBufF32(D_FLD(desc_va, ctrl_gain_va)[0]);
+    BufF32R cur_b = BufF32R(D_FLD(desc_va, qkv_in_va)[0]);
+    BufF32R msg_b = BufF32R(D_FLD(desc_va, h_msg_va));
+    BufF32W out_b = BufF32W(D_FLD(desc_va, ctrl_gain_va)[0]);
 
     [[dont_unroll]] for (uint t = 0u; t < n_tok; ++t) {
         const uint go = t << 6u;
@@ -775,92 +771,11 @@ void main() {
         df += subgroupShuffleXor(df, 1u);
         df += subgroupShuffleXor(df, 2u);
         df += subgroupShuffleXor(df, 4u);
-        float v2 = 0.0;
         if (l8 == 0u) {
             const uint idx_t = t * D + row;
-            float cv    = cur_b.v[idx_t];
-            float mv    = msg_b.v[(t * 4u + 3u) * D + row];
-            float out_v = (cv - tanh(df) * cv) + tanh(dg) * mv;
-            out_b.v[idx_t] = out_v;
-            v2 = out_v * out_v;
-        }
-        if (do_fuse) {
-            float s_sg = subgroupAdd(v2);
-            if (ln == 0u) sh_red[t][sg] = s_sg;
-        }
-    }
-
-    if (!do_fuse) return;
-
-    barrier();
-    if (sg < n_tok) {
-        float tot = subgroupAdd((ln < 8u) ? sh_red[sg][ln] : 0.0);
-        if (ln == 0u) {
-            const uint64_t p_va = pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_S2_PART_OFF)
-                                + uint64_t(sg) * uint64_t(AGX_HMSYNC_S2_TOK_STRIDE);
-            CohBufF32(p_va).v[wg] = tot;
-        }
-    }
-    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
-                  gl_SemanticsRelease | gl_SemanticsMakeAvailable);
-    barrier();
-
-    if (tid == 0u) {
-        const uint prev    = atomicAdd(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_S2_CNT_OFF)).v[0], 1u,
-                                       gl_ScopeDevice, gl_StorageSemanticsBuffer,
-                                       gl_SemanticsAcquireRelease);
-        const uint is_last = (prev + 1u == 72u) ? 1u : 0u;
-        if (is_last != 0u) {
-            atomicStore(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_S2_CNT_OFF)).v[0], 0u,
-                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
-                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
-        }
-        sh_is_last = is_last;
-    }
-    barrier();
-    if (sh_is_last == 0u) return;
-
-    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
-                  gl_SemanticsAcquire | gl_SemanticsMakeVisible);
-
-    // Last WG: M subgroups reduce 72 partials in parallel -> sh_rms[0..n_tok-1]
-    if (sg < n_tok) {
-        const uint64_t p_va = pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_S2_PART_OFF)
-                            + uint64_t(sg) * uint64_t(AGX_HMSYNC_S2_TOK_STRIDE);
-        CohBufF32 pb = CohBufF32(p_va);
-        float p_ss = pb.v[ln] + pb.v[ln + 32u] + ((ln < 8u) ? pb.v[ln + 64u] : 0.0);
-        float tot  = subgroupAdd(p_ss);
-        if (ln == 0u) {
-            sh_rms[sg] = inversesqrt(tot * (1.0 / 2304.0) + D_FLD(desc_va, rms_eps));
-        }
-    }
-    barrier();
-
-    CohBufVec4     sb       = CohBufVec4(D_FLD(desc_va, ctrl_gain_va)[0]);
-    ConstBufVec4   nw       = ConstBufVec4(D_FLD(desc_va, ffn_norm_w_va));
-    BufVec4W       db       = BufVec4W(D_FLD(desc_va, x_q_va));
-    const uint64_t f16_base = D_FLD(desc_va, next_mix_f16_va)[0];
-    BufF16Vec4W    fb       = BufF16Vec4W(f16_base);
-
-    const vec4 nw0 = nw.v[tid];
-    const vec4 nw1 = nw.v[tid + 256u];
-    const vec4 nw2 = (tid < 64u) ? nw.v[tid + 512u] : vec4(0.0);
-
-    [[dont_unroll]] for (uint t = 0u; t < n_tok; ++t) {
-        const float rms  = sh_rms[t];
-        const uint  base = t * 576u;
-        const vec4  o0   = (sb.v[base + tid] * rms) * nw0;
-        db.v[base + tid] = o0;
-        if (f16_base != 0ul) fb.v[base + tid] = f16vec4(o0);
-
-        const vec4  o1   = (sb.v[base + tid + 256u] * rms) * nw1;
-        db.v[base + tid + 256u] = o1;
-        if (f16_base != 0ul) fb.v[base + tid + 256u] = f16vec4(o1);
-
-        if (tid < 64u) {
-            const vec4 o2 = (sb.v[base + tid + 512u] * rms) * nw2;
-            db.v[base + tid + 512u] = o2;
-            if (f16_base != 0ul) fb.v[base + tid + 512u] = f16vec4(o2);
+            float cv = cur_b.v[idx_t];
+            float mv = msg_b.v[(t * 4u + 3u) * D + row];
+            out_b.v[idx_t] = (cv - tanh(df) * cv) + tanh(dg) * mv;
         }
     }
 }

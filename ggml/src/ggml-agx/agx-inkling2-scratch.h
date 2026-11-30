@@ -59,42 +59,39 @@ static constexpr bool agx_prove_pairwise_disjoint(const AgxMemRegion (&regs)[N],
 static constexpr uint32_t AGX_HMSYNC_MAX_TOKENS       = 8u;
 static constexpr uint32_t AGX_HMSYNC_CNT_STRIDE       = 128u;   // 32 x uint32_t (1 cache line)
 static constexpr uint32_t AGX_HMSYNC_PART_STRIDE      = 3072u;  // 768 x float (24 cache lines)
-static constexpr uint32_t AGX_HMSYNC_S2_TOK_STRIDE    = 384u;   // 96 x float  (3 cache lines, >= 72f per tok)
-static constexpr uint32_t AGX_HMSYNC_CH_PART_STRIDE   = 3072u;  // 8 x 384 B   (24 cache lines, 8 toks x 72f per ch)
+static constexpr uint32_t AGX_HMSYNC_CH_PART_STRIDE   = 384u;   // 96 x float  (3 cache lines, >= 72f)
 static constexpr uint32_t AGX_HMSYNC_HM4_PART_DM_CAP  = 2560u;  // max S=17: 17*4*9*4 = 2448 B <= 2560 B
 static constexpr uint32_t AGX_HMSYNC_HM4_PART_MM_REL  = 2560u;  // 2*5*9*4 = 360 B -> 2560+360 = 2920 B <= 3072 B
 static constexpr uint32_t AGX_HMSYNC_TOTAL_CAP        = 65536u; // 64 KB SLC-pinned sync scratch
 
 struct alignas(128) AgxHmSyncLayout {
-    alignas(128) uint32_t hm3_s0_cnt[AGX_HMSYNC_MAX_TOKENS][32];        // [0..1024)       M=1..8 per-tok atomic cnt
-    alignas(128) uint32_t hm3_s2_cnt[32];                               // [1024..1152)    M=1..8 s2 FFN ctrl_up_mix cnt
-    alignas(128) uint32_t hm3_rtr_cnt[32];                              // [1152..1280)    M=1..8 router top-8 cnt
-    alignas(128) uint32_t hm4_s0_cnt[AGX_HMSYNC_MAX_TOKENS][32];        // [1280..2304)    M=1..8 per-tok atomic cnt
-    alignas(128) uint32_t hm4_s3_cnt[3][32];                            // [2304..2688)    M=1..8 3-ch s3 ctrl_up_mix cnt
-    alignas(128) float    hm3_s0_part[AGX_HMSYNC_MAX_TOKENS][768];      // [2688..27264)   8 x 3072B partials
-    alignas(128) float    hm3_s2_part[AGX_HMSYNC_MAX_TOKENS][96];       // [27264..30336)  M=1..8 s2 8 x 384B partials
-    alignas(128) float    hm4_s0_part[AGX_HMSYNC_MAX_TOKENS][768];      // [30336..54912)  8 x 3072B partials
-    alignas(128) float    hm4_s3_part[3][AGX_HMSYNC_MAX_TOKENS][96];    // [54912..64128)  M=1..8 3-ch x 8 x 384B partials
+    alignas(128) uint32_t hm3_s0_cnt[AGX_HMSYNC_MAX_TOKENS][32]; // [0..1024)       M=1..8 per-tok atomic cnt
+    alignas(128) uint32_t hm3_s2_cnt[32];                        // [1024..1152)    M=1 s2 FFN ctrl_up_mix cnt
+    alignas(128) uint32_t hm3_rtr_cnt[32];                       // [1152..1280)    M=1 & M=2..8 router top-8 cnt
+    alignas(128) uint32_t hm4_s0_cnt[AGX_HMSYNC_MAX_TOKENS][32]; // [1280..2304)    M=1..8 per-tok atomic cnt
+    alignas(128) uint32_t hm4_s3_cnt[3][32];                     // [2304..2688)    M=1 3-ch s3 ctrl_up_mix cnt
+    alignas(128) float    hm3_s0_part[AGX_HMSYNC_MAX_TOKENS][768]; // [2688..27264) 8 x 3072B partials
+    alignas(128) float    hm3_s2_part[96];                       // [27264..27648)  M=1 s2 72f partials
+    alignas(128) float    hm4_s0_part[AGX_HMSYNC_MAX_TOKENS][768]; // [27648..52224) 8 x 3072B partials
+    alignas(128) float    hm4_s3_part[3][96];                    // [52224..53376)  M=1 3-ch 72f partials
 };
 
 static_assert(sizeof(AgxHmSyncLayout) <= AGX_HMSYNC_TOTAL_CAP,
               "AgxHmSyncLayout must fit within 64 KB SLC sync budget");
 static_assert((sizeof(AgxHmSyncLayout) % AGX_CACHE_LINE_BYTES) == 0u,
               "AgxHmSyncLayout must be 128B-aligned");
-static_assert(sizeof(AgxHmSyncLayout::hm3_s0_cnt[0])    == AGX_HMSYNC_CNT_STRIDE, "hm3_s0_cnt stride");
-static_assert(sizeof(AgxHmSyncLayout::hm4_s0_cnt[0])    == AGX_HMSYNC_CNT_STRIDE, "hm4_s0_cnt stride");
-static_assert(sizeof(AgxHmSyncLayout::hm4_s3_cnt[0])    == AGX_HMSYNC_CNT_STRIDE, "hm4_s3_cnt stride");
-static_assert(sizeof(AgxHmSyncLayout::hm3_s0_part[0])   == AGX_HMSYNC_PART_STRIDE, "hm3_s0_part stride");
-static_assert(sizeof(AgxHmSyncLayout::hm3_s2_part[0])   == AGX_HMSYNC_S2_TOK_STRIDE, "hm3_s2_part tok stride");
-static_assert(sizeof(AgxHmSyncLayout::hm4_s0_part[0])   == AGX_HMSYNC_PART_STRIDE, "hm4_s0_part stride");
-static_assert(sizeof(AgxHmSyncLayout::hm4_s3_part[0])   == AGX_HMSYNC_CH_PART_STRIDE, "hm4_s3_part ch stride");
-static_assert(sizeof(AgxHmSyncLayout::hm4_s3_part[0][0]) == AGX_HMSYNC_S2_TOK_STRIDE, "hm4_s3_part tok stride");
+static_assert(sizeof(AgxHmSyncLayout::hm3_s0_cnt[0])  == AGX_HMSYNC_CNT_STRIDE, "hm3_s0_cnt stride");
+static_assert(sizeof(AgxHmSyncLayout::hm4_s0_cnt[0])  == AGX_HMSYNC_CNT_STRIDE, "hm4_s0_cnt stride");
+static_assert(sizeof(AgxHmSyncLayout::hm4_s3_cnt[0])  == AGX_HMSYNC_CNT_STRIDE, "hm4_s3_cnt stride");
+static_assert(sizeof(AgxHmSyncLayout::hm3_s0_part[0]) == AGX_HMSYNC_PART_STRIDE, "hm3_s0_part stride");
+static_assert(sizeof(AgxHmSyncLayout::hm4_s0_part[0]) == AGX_HMSYNC_PART_STRIDE, "hm4_s0_part stride");
+static_assert(sizeof(AgxHmSyncLayout::hm4_s3_part[0]) == AGX_HMSYNC_CH_PART_STRIDE, "hm4_s3_part stride");
 // Bounds proofs for per-token partial-sum payloads (max S = 17, 9 WGs):
 static_assert(17u * 2u * 9u * sizeof(float) <= AGX_HMSYNC_PART_STRIDE, "hm3_s0_part fits S<=17");
 static_assert(17u * 4u * 9u * sizeof(float) <= AGX_HMSYNC_HM4_PART_DM_CAP, "hm4_s0 part_dm fits S<=17");
 static_assert(AGX_HMSYNC_HM4_PART_MM_REL + 2u * 5u * 9u * sizeof(float) <= AGX_HMSYNC_PART_STRIDE,
               "hm4_s0 part_mm fits disjointly after part_dm");
-static_assert(72u * sizeof(float) <= AGX_HMSYNC_S2_TOK_STRIDE, "s2/s3 72-WG per-tok partials fit");
+static_assert(72u * sizeof(float) <= AGX_HMSYNC_CH_PART_STRIDE, "s2/s3 72-WG partials fit");
 
 static constexpr bool agx_prove_hmsync_layout() {
     constexpr uint64_t o_h3s0c = offsetof(AgxHmSyncLayout, hm3_s0_cnt);
@@ -130,11 +127,8 @@ static constexpr bool agx_prove_hmsync_layout() {
         { o_h3s0p + 2u * 3072u, 3072u }, { o_h3s0p + 3u * 3072u, 3072u },
         { o_h3s0p + 4u * 3072u, 3072u }, { o_h3s0p + 5u * 3072u, 3072u },
         { o_h3s0p + 6u * 3072u, 3072u }, { o_h3s0p + 7u * 3072u, 3072u },
-        // 8x hm3_s2_part[tok] (M=1..8)
-        { o_h3s2p + 0u * 384u, 384u }, { o_h3s2p + 1u * 384u, 384u },
-        { o_h3s2p + 2u * 384u, 384u }, { o_h3s2p + 3u * 384u, 384u },
-        { o_h3s2p + 4u * 384u, 384u }, { o_h3s2p + 5u * 384u, 384u },
-        { o_h3s2p + 6u * 384u, 384u }, { o_h3s2p + 7u * 384u, 384u },
+        // hm3_s2_part
+        { o_h3s2p, 384u },
         // 8x hm4_s0_part[tok].dm (2560 B) + 8x hm4_s0_part[tok].mm (512 B)
         { o_h4s0p + 0u * 3072u, 2560u }, { o_h4s0p + 0u * 3072u + 2560u, 512u },
         { o_h4s0p + 1u * 3072u, 2560u }, { o_h4s0p + 1u * 3072u + 2560u, 512u },
@@ -144,24 +138,13 @@ static constexpr bool agx_prove_hmsync_layout() {
         { o_h4s0p + 5u * 3072u, 2560u }, { o_h4s0p + 5u * 3072u + 2560u, 512u },
         { o_h4s0p + 6u * 3072u, 2560u }, { o_h4s0p + 6u * 3072u + 2560u, 512u },
         { o_h4s0p + 7u * 3072u, 2560u }, { o_h4s0p + 7u * 3072u + 2560u, 512u },
-        // 3x8 hm4_s3_part[c][tok] (M=1..8)
-        { o_h4s3p + 0u * 3072u + 0u * 384u, 384u }, { o_h4s3p + 0u * 3072u + 1u * 384u, 384u },
-        { o_h4s3p + 0u * 3072u + 2u * 384u, 384u }, { o_h4s3p + 0u * 3072u + 3u * 384u, 384u },
-        { o_h4s3p + 0u * 3072u + 4u * 384u, 384u }, { o_h4s3p + 0u * 3072u + 5u * 384u, 384u },
-        { o_h4s3p + 0u * 3072u + 6u * 384u, 384u }, { o_h4s3p + 0u * 3072u + 7u * 384u, 384u },
-        { o_h4s3p + 1u * 3072u + 0u * 384u, 384u }, { o_h4s3p + 1u * 3072u + 1u * 384u, 384u },
-        { o_h4s3p + 1u * 3072u + 2u * 384u, 384u }, { o_h4s3p + 1u * 3072u + 3u * 384u, 384u },
-        { o_h4s3p + 1u * 3072u + 4u * 384u, 384u }, { o_h4s3p + 1u * 3072u + 5u * 384u, 384u },
-        { o_h4s3p + 1u * 3072u + 6u * 384u, 384u }, { o_h4s3p + 1u * 3072u + 7u * 384u, 384u },
-        { o_h4s3p + 2u * 3072u + 0u * 384u, 384u }, { o_h4s3p + 2u * 3072u + 1u * 384u, 384u },
-        { o_h4s3p + 2u * 3072u + 2u * 384u, 384u }, { o_h4s3p + 2u * 3072u + 3u * 384u, 384u },
-        { o_h4s3p + 2u * 3072u + 4u * 384u, 384u }, { o_h4s3p + 2u * 3072u + 5u * 384u, 384u },
-        { o_h4s3p + 2u * 3072u + 6u * 384u, 384u }, { o_h4s3p + 2u * 3072u + 7u * 384u, 384u },
+        // 3x hm4_s3_part[c]
+        { o_h4s3p + 0u * 384u, 384u }, { o_h4s3p + 1u * 384u, 384u }, { o_h4s3p + 2u * 384u, 384u },
     };
     return agx_prove_pairwise_disjoint(regs, sizeof(AgxHmSyncLayout), AGX_CACHE_LINE_BYTES);
 }
 static_assert(agx_prove_hmsync_layout(),
-              "Wave 61 Proof: ALL 76 regions of AgxHmSyncLayout (M=1..8) must be 128B-aligned and pairwise disjoint");
+              "Wave 60 Proof: ALL 48 regions of AgxHmSyncLayout (M=1..8) must be 128B-aligned and pairwise disjoint");
 
 // Inject exact offsetof(AgxHmSyncLayout, ...) byte offsets into GLSL shader compilation
 static inline void agx_hmsync_add_defines(agx_compile_opts & opts) {
@@ -177,7 +160,6 @@ static inline void agx_hmsync_add_defines(agx_compile_opts & opts) {
     opts.defines.emplace_back("AGX_HMSYNC_HM4_PART_MM_REL="   + std::to_string(AGX_HMSYNC_HM4_PART_MM_REL));
     opts.defines.emplace_back("AGX_HMSYNC_CNT_STRIDE="        + std::to_string(AGX_HMSYNC_CNT_STRIDE));
     opts.defines.emplace_back("AGX_HMSYNC_PART_STRIDE="       + std::to_string(AGX_HMSYNC_PART_STRIDE));
-    opts.defines.emplace_back("AGX_HMSYNC_S2_TOK_STRIDE="     + std::to_string(AGX_HMSYNC_S2_TOK_STRIDE));
     opts.defines.emplace_back("AGX_HMSYNC_CH_PART_STRIDE="    + std::to_string(AGX_HMSYNC_CH_PART_STRIDE));
 }
 

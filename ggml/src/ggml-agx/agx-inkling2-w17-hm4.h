@@ -271,22 +271,6 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
         return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
     }();
 
-    static const bool w61_fuse_ctrl_norm = []() {
-        const char * e = std::getenv("GGML_AGX_W61_FUSE_CTRL_NORM");
-        return !(e && e[0] == '0' && e[1] == '\0');
-    }();
-    const bool fuse_s3_norm = !fuse_m1 && w61_fuse_ctrl_norm && (sync_va != 0ull);
-    if (fuse_s3_norm && !s6_post_conv) {
-        // Wave 61: Launch 18-WG WAR-safe cell_va[3] rollback concurrently (AGX_BARRIER_NONE!)
-        // Overlaps 100% with Stage 2 (3x ctrl_down) so Stage 3 can fuse batch_rmsnorm & drop k_stage3_norm!
-        ppc.barrier_va = 0ull;
-        ppc.n_wg       = 18u;
-        if (!agx_cdm_dispatch(stream, k->k_rollback, 18u, 1u, 1u,
-                              &ppc, sizeof(ppc), AGX_BARRIER_NONE)) {
-            return false;
-        }
-    }
-
     // Stage 2: 3x ctrl_down (Wave 46 Bit 6 M=1 / Wave 50 Bit 3 M=2..8: 96-WG x 256T 2-row single wave!)
     const uint32_t m_bkt = (M <= 1u) ? 0u : ((M <= 3u) ? 1u : ((M == 4u) ? 2u : ((M == 5u) ? 3u : 4u)));
     const bool use_w46_s2 = fuse_m1 && ((w46_mask & 0x40u) != 0u) && (k->k_stage2_m1_w46 != nullptr);
@@ -313,23 +297,19 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
             return false;
         }
     } else {
-        // Stage 3a (Wave 30 / Wave 61 fused last-WG M-token RMSNorm when fuse_s3_norm)
-        ppc.barrier_va = fuse_s3_norm ? sync_va : 0ull;
-        ppc.n_wg       = 216u;
+        // Stage 3a (Wave 30): 40-core 216-WG x 256T 3x ctrl_up_mix (reads W once across M<=8 -> ctrl_gain[0..2])
+        ppc.n_wg = 216u;
         if (!agx_cdm_dispatch(stream, k->k_stage3, 216u, 1u, 1u,
                               &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
             return false;
         }
-        ppc.barrier_va = 0ull;
 
-        if (!fuse_s3_norm) {
-            // Stage 3b (Wave 30): (3*M+6)-WG x 512T in-register batch_rmsnorm -> x_{q,k,v} + FP16 (+ 6 concurrent rollback WGs)
-            const uint32_t s3_wgs = 3u * M + 6u;
-            ppc.n_wg = s3_wgs;
-            if (!agx_cdm_dispatch(stream, k->k_stage3_norm, s3_wgs, 1u, 1u,
-                                  &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
-                return false;
-            }
+        // Stage 3b (Wave 30): (3*M+6)-WG x 512T in-register batch_rmsnorm -> x_{q,k,v} + FP16 (+ 6 concurrent rollback WGs)
+        const uint32_t s3_wgs = 3u * M + 6u;
+        ppc.n_wg = s3_wgs;
+        if (!agx_cdm_dispatch(stream, k->k_stage3_norm, s3_wgs, 1u, 1u,
+                              &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+            return false;
         }
     }
     if (prof && !agx_w17_hm4_prof_flush(stream, &prof->ctrl_ns)) {
