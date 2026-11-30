@@ -1973,8 +1973,7 @@ struct dspark_width_planner {
                 return w61 ? expected_tokens_w61(kc, p_hat) : expected_tokens_regime(kc, p_hat);
             };
             double best_draft_tps = -1.0;
-            const int32_t kc_beg = w61 ? std::min<int32_t>(2, cap_max) : k_mid;
-            for (int32_t kc = kc_beg; kc <= cap_max; ++kc) {
+            for (int32_t kc = k_mid; kc <= cap_max; ++kc) {
                 const double tps = exp_tok_fn(kc) / (double) std::max(round_ms[kc], 0.5f);
                 if (tps > best_draft_tps) {
                     best_draft_tps = tps;
@@ -2035,7 +2034,7 @@ struct dspark_width_planner {
             }
 
             if (w61) {
-                // Wave 61: 4-tier silicon-calibrated sticky regime selector {k_lo=2 (low-acc), 3, 5, 7}
+                // Wave 61: 3-tier silicon-calibrated sticky regime selector {k_mid=3, k_wide=5, cap_max=7}
                 // using non-parametric empirical survival + conditional tail extrapolation.
                 if (probe_rem > 0) {
                     probe_rem--;
@@ -2046,13 +2045,12 @@ struct dspark_width_planner {
                     return;
                 }
 
-                const int32_t k_lo   = std::min<int32_t>((p_hat < 0.52f) ? 2 : 3, cap_max);
                 const int32_t k_wide = std::min<int32_t>(5, cap_max);
-                const int32_t cands[4] = { k_lo, k_mid, k_wide, cap_max };
+                const int32_t cands[3] = { k_mid, k_wide, cap_max };
                 const double  tps_cur  = exp_tok_fn(active_k) / (double) std::max(round_ms[active_k], 0.5f);
                 double        best_tps = tps_cur;
                 int32_t       best_k   = active_k;
-                for (int32_t ci = 0; ci < 4; ++ci) {
+                for (int32_t ci = 0; ci < 3; ++ci) {
                     const int32_t kc = cands[ci];
                     if (kc == active_k) {
                         continue;
@@ -2323,7 +2321,7 @@ struct dspark_copy_proposer {
     }
 
     bool propose(int32_t n_max, const llama_vocab * vocab, llama_tokens & out) {
-        if (!synced || n_max < 2 || history.size() < 6u) {
+        if (!synced || n_max < 2 || history.size() < 9u) {
             insert_cur();
             return false;
         }
@@ -2331,7 +2329,7 @@ struct dspark_copy_proposer {
         const uint32_t b   = hash4(history[cur - 3u], history[cur - 2u], history[cur - 1u], history[cur]);
         const auto & slot  = table[b];
 
-        const int32_t min_len  = in_copy_streak ? 4 : (copy_cooldown > 0 ? 7 : 5);
+        const int32_t min_len  = in_copy_streak ? 5 : (copy_cooldown > 0 ? 10 : 8);
         int32_t       best_len = 0;
         uint32_t      best_pos = EMPTY_POS;
 
@@ -2347,7 +2345,7 @@ struct dspark_copy_proposer {
                 continue;
             }
             int32_t mlen = 4;
-            const int32_t max_back = (int32_t) std::min<uint32_t>(12u, cand + 1u);
+            const int32_t max_back = (int32_t) std::min<uint32_t>(16u, cand + 1u);
             while (mlen < max_back && history[cand - (uint32_t) mlen] == history[cur - (uint32_t) mlen]) {
                 mlen++;
             }
