@@ -1073,7 +1073,7 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
         ((args.n_ff & 15u) == 0u);
 
     const bool accum_conflict = args.accumulate_out && args.res_va != 0 && args.res_va != args.moe_out_va;
-    if (args.n_tokens == 0u || args.n_tokens > 4u || accum_conflict || !nvfp4_merged_ok) {
+    if (args.n_tokens == 0u || args.n_tokens > 8u || accum_conflict || !nvfp4_merged_ok) {
         return false;
     }
 
@@ -1085,15 +1085,15 @@ static bool try_dispatch_direct_s56(agx_moe_runner *           r,
     const bool   pow2_k         = (args.top_k != 0u) && ((args.top_k & (args.top_k - 1u)) == 0u);
 
     const bool use_m24 =
-        (args.n_tokens >= 1u && args.n_tokens <= 4u) &&
+        (args.n_tokens >= 1u && args.n_tokens <= 8u) &&
         is_repacked_gu && is_repacked_dn &&
-        pow2_k && (args.top_k <= 8u) && (total_assigns <= 32u) &&
+        pow2_k && (args.top_k <= 8u) && (total_assigns <= 64u) &&
         ((args.n_embd & 15u) == 0u) && ((args.n_ff & 15u) == 0u) &&
         ((args.ffn_x_va & 15ull) == 0ull) &&
         (args.gate_up_layout != AGX_WEIGHT_NVFP4_REPACKED || (args.n_embd >= 64u && (args.n_embd & 63u) == 0u)) &&
         (args.down_layout    != AGX_WEIGHT_NVFP4_REPACKED || (args.n_ff   >= 64u && (args.n_ff   & 63u) == 0u));
 
-    if (!use_m24 && args.x_is_f16) {
+    if (!use_m24 && (args.n_tokens > 4u || args.x_is_f16)) {
         return false;
     }
 

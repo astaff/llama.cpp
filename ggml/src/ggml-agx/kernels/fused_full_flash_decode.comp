@@ -2912,25 +2912,36 @@ void main() {
 //     64-key aligned Split-K, double-buffered zero-extra-barrier empty-tile V skip,
 //     native tile64_minmax banded rel-bias, feeds PASS_MODE=1 when n_splits > 1!
 // ============================================================================
-#define PF4_BR       16u
-#define PF4_BC       64u
+#ifndef PF4_BR
+#define PF4_BR       16
+#endif
+#if PF4_BR == 24
+#define PF4_BR_U     24u
+#define PF4_Q_TILES  3u
+#define PF4_SM_ROWS  3u
+#define PF4_IS_BR24  1
+#else
+#define PF4_BR_U     16u
 #define PF4_Q_TILES  2u
 #define PF4_SM_ROWS  2u
+#define PF4_IS_BR24  0
+#endif
+#define PF4_BC       64u
 #define PF4_SF_STR   65u  // 64+1 f32 = 260 B (0 bank conflicts!)
 #define PF4_PF_STR   33u  // 32+1 u32 = 132 B (0 bank conflicts!)
 
-shared float16_t sh4_q[HEAD_DIM * PF4_BR];    // 4,096 B (XOR-swizzled by (d & 4) << 1)
-shared float     sh4_sf[PF4_BR * PF4_SF_STR]; // 4,160 B (FP32 scores + FWHT64 epilogue scratch)
-shared uint      sh4_pf[PF4_BR * PF4_PF_STR]; // 2,112 B (packed FP16x2 probabilities)
-shared float     sh4_eM[PF4_BR];              //    64 B (online rescale / final invL)
-shared int       sh4_q_pos[PF4_BR];           //    64 B (query positions for banded rel-bias)
+shared float16_t sh4_q[HEAD_DIM * PF4_BR_U];    // 4,096 B (BR=16) / 6,144 B (BR=24)
+shared float     sh4_sf[PF4_BR_U * PF4_SF_STR]; // 4,160 B (BR=16) / 6,240 B (BR=24)
+shared uint      sh4_pf[PF4_BR_U * PF4_PF_STR]; // 2,112 B (BR=16) / 3,168 B (BR=24)
+shared float     sh4_eM[PF4_BR_U];              //    64 B / 96 B (online rescale / final invL)
+shared int       sh4_q_pos[PF4_BR_U];           //    64 B / 96 B (query positions for banded rel-bias)
 shared uint      sh4_tile_ok[2];              //     8 B (double-buffered zero-barrier V-skip)
-// Total SRAM = 10,504 B <= 10,922 B -> 3 WGs/core = 24 ActSGs/core on AGX3B!
+// Total SRAM: BR=16 -> 10,504 B (3 WGs/core = 24 ActSGs); BR=24 -> 15,752 B (2 WGs/core = 16 ActSGs, 1x KV read M=6..8!)
 
 void main() {
     const uint h_kv  = gl_WorkGroupID.x;
     const uint gqa   = max(1u, pc.n_head_q / pc.n_head_kv);
-    const uint m_wg  = max(1u, PF4_BR / gqa); // gqa=3 -> 5 tokens/WG (15 Q rows/WG!)
+    const uint m_wg  = max(1u, PF4_BR_U / gqa); // gqa=3 -> 5 (BR=16) or 8 (BR=24) tokens/WG!
     const uint wg_t0 = gl_WorkGroupID.y * m_wg;
     const uint split = gl_WorkGroupID.z;
 
@@ -2939,7 +2950,7 @@ void main() {
     }
 
     const uint m_act  = min(m_wg, pc.n_tokens - wg_t0);
-    const uint n_q_wg = m_act * gqa; // <= 16 active (tok, h_q) rows sharing h_kv!
+    const uint n_q_wg = m_act * gqa; // <= 16 (BR=16) or <= 24 (BR=24) active (tok, h_q) rows sharing h_kv!
 
     const uint sg   = gl_LocalInvocationID.y; // 0..7
     const uint lane = gl_LocalInvocationID.x; // 0..31
@@ -2947,12 +2958,16 @@ void main() {
 
     const uint cm_r = agx_cmat8_row(lane);    // 0..7
     const uint cm_c = agx_cmat8_col0(lane);   // 0, 2, 4, 6
+#if PF4_IS_BR24 == 0
     const uint q_sw = (cm_r & 4u) << 1u;      // 0 for cm_r 0..3, 8 for cm_r 4..7
+#else
+    const uint q_sw = 0u;                     // BR=24: stride 24*2=48B (12 banks) -> 32/32 banks conflict-free!
+#endif
 
-    // 1. Load Q[wg_t0..+m_act, h_kv*gqa..+gqa, 0..127] * kq_scale -> XOR-swizzled sh4_q
+    // 1. Load Q[wg_t0..+m_act, h_kv*gqa..+gqa, 0..127] * kq_scale -> sh4_q
     const bool q_is_f16 = (pc.flags & FLAG_Q_F16) != 0u;
     const float q_sc    = pc.kq_scale;
-    for (uint idx = tid; idx < PF4_BR * 32u; idx += 256u) {
+    for (uint idx = tid; idx < PF4_BR_U * 32u; idx += 256u) {
         const uint ql = idx >> 5u;
         const uint d4 = (idx & 31u) << 2u;
         f16vec4 qv = f16vec4(float16_t(0.0));
@@ -2962,16 +2977,20 @@ void main() {
             uint64_t qva = pc.q_va + uint64_t(q_tok) * uint64_t(pc.q_nb1) + uint64_t(h_q) * uint64_t(pc.q_nb2);
             qv = pf_load_q_f16vec4(qva, d4, q_is_f16, q_sc);
         }
+#if PF4_IS_BR24 == 0
         const uint ql_sw = ql ^ ((d4 & 4u) << 1u);
-        sh4_q[(d4 + 0u) * PF4_BR + ql_sw] = qv.x;
-        sh4_q[(d4 + 1u) * PF4_BR + ql_sw] = qv.y;
-        sh4_q[(d4 + 2u) * PF4_BR + ql_sw] = qv.z;
-        sh4_q[(d4 + 3u) * PF4_BR + ql_sw] = qv.w;
+#else
+        const uint ql_sw = ql;
+#endif
+        sh4_q[(d4 + 0u) * PF4_BR_U + ql_sw] = qv.x;
+        sh4_q[(d4 + 1u) * PF4_BR_U + ql_sw] = qv.y;
+        sh4_q[(d4 + 2u) * PF4_BR_U + ql_sw] = qv.z;
+        sh4_q[(d4 + 3u) * PF4_BR_U + ql_sw] = qv.w;
     }
 
     const bool has_banded = (pc.flags & FLAG_BANDED_REL_BIAS) != 0u &&
                             (pc.rel_table_va != 0ul) && (pc.rel_pos_pack_va != 0ul);
-    if (has_banded && tid < PF4_BR) {
+    if (has_banded && tid < PF4_BR_U) {
         sh4_q_pos[tid] = (tid < n_q_wg)
             ? BufI32(pc.rel_pos_pack_va).d[pc.rel_qp_off + wg_t0 + (tid / gqa)]
             : -1073741824;
@@ -3019,6 +3038,9 @@ void main() {
     const uint d_sg_base    = sg * 16u;
     const uint q_c0         = (0u + cm_c) ^ q_sw;
     const uint q_c1         = (8u + cm_c) ^ q_sw;
+#if PF4_IS_BR24 != 0
+    const uint q_c2         = 16u + cm_c;
+#endif
 
     for (uint kv0 = k_start; kv0 < k_end; kv0 += PF4_BC) {
         const uint ping = ((kv0 - k_start) >> 6u) & 1u;
@@ -3028,6 +3050,10 @@ void main() {
             coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> SfMat1 =
             coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+#if PF4_IS_BR24 != 0
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> SfMat2 =
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+#endif
 
         const uint k_row = min(kv0 + sg * 8u + cm_r, kv_last);
         const uint64_t k_rva = pc.k_or_pt_va
@@ -3045,29 +3071,48 @@ void main() {
             Km3[0] = k3.x; Km3[1] = k3.y;
 
             coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Qm0, Qm1;
-            const uint qr0 = (d32 +  0u + cm_r) * PF4_BR;
+#if PF4_IS_BR24 != 0
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Qm2;
+#endif
+            const uint qr0 = (d32 +  0u + cm_r) * PF4_BR_U;
             Qm0[0] = sh4_q[qr0 + q_c0]; Qm0[1] = sh4_q[qr0 + q_c0 + 1u];
             Qm1[0] = sh4_q[qr0 + q_c1]; Qm1[1] = sh4_q[qr0 + q_c1 + 1u];
             SfMat0 = coopMatMulAdd(Km0, Qm0, SfMat0);
             SfMat1 = coopMatMulAdd(Km0, Qm1, SfMat1);
+#if PF4_IS_BR24 != 0
+            Qm2[0] = sh4_q[qr0 + q_c2]; Qm2[1] = sh4_q[qr0 + q_c2 + 1u];
+            SfMat2 = coopMatMulAdd(Km0, Qm2, SfMat2);
+#endif
 
-            const uint qr1 = (d32 +  8u + cm_r) * PF4_BR;
+            const uint qr1 = (d32 +  8u + cm_r) * PF4_BR_U;
             Qm0[0] = sh4_q[qr1 + q_c0]; Qm0[1] = sh4_q[qr1 + q_c0 + 1u];
             Qm1[0] = sh4_q[qr1 + q_c1]; Qm1[1] = sh4_q[qr1 + q_c1 + 1u];
             SfMat0 = coopMatMulAdd(Km1, Qm0, SfMat0);
             SfMat1 = coopMatMulAdd(Km1, Qm1, SfMat1);
+#if PF4_IS_BR24 != 0
+            Qm2[0] = sh4_q[qr1 + q_c2]; Qm2[1] = sh4_q[qr1 + q_c2 + 1u];
+            SfMat2 = coopMatMulAdd(Km1, Qm2, SfMat2);
+#endif
 
-            const uint qr2 = (d32 + 16u + cm_r) * PF4_BR;
+            const uint qr2 = (d32 + 16u + cm_r) * PF4_BR_U;
             Qm0[0] = sh4_q[qr2 + q_c0]; Qm0[1] = sh4_q[qr2 + q_c0 + 1u];
             Qm1[0] = sh4_q[qr2 + q_c1]; Qm1[1] = sh4_q[qr2 + q_c1 + 1u];
             SfMat0 = coopMatMulAdd(Km2, Qm0, SfMat0);
             SfMat1 = coopMatMulAdd(Km2, Qm1, SfMat1);
+#if PF4_IS_BR24 != 0
+            Qm2[0] = sh4_q[qr2 + q_c2]; Qm2[1] = sh4_q[qr2 + q_c2 + 1u];
+            SfMat2 = coopMatMulAdd(Km2, Qm2, SfMat2);
+#endif
 
-            const uint qr3 = (d32 + 24u + cm_r) * PF4_BR;
+            const uint qr3 = (d32 + 24u + cm_r) * PF4_BR_U;
             Qm0[0] = sh4_q[qr3 + q_c0]; Qm0[1] = sh4_q[qr3 + q_c0 + 1u];
             Qm1[0] = sh4_q[qr3 + q_c1]; Qm1[1] = sh4_q[qr3 + q_c1 + 1u];
             SfMat0 = coopMatMulAdd(Km3, Qm0, SfMat0);
             SfMat1 = coopMatMulAdd(Km3, Qm1, SfMat1);
+#if PF4_IS_BR24 != 0
+            Qm2[0] = sh4_q[qr3 + q_c2]; Qm2[1] = sh4_q[qr3 + q_c2 + 1u];
+            SfMat2 = coopMatMulAdd(Km3, Qm2, SfMat2);
+#endif
         }
 
         const uint kv_loc = sg * 8u + cm_r;
@@ -3075,6 +3120,10 @@ void main() {
         sh4_sf[(0u + cm_c + 1u) * PF4_SF_STR + kv_loc] = SfMat0[1];
         sh4_sf[(8u + cm_c + 0u) * PF4_SF_STR + kv_loc] = SfMat1[0];
         sh4_sf[(8u + cm_c + 1u) * PF4_SF_STR + kv_loc] = SfMat1[1];
+#if PF4_IS_BR24 != 0
+        sh4_sf[(16u + cm_c + 0u) * PF4_SF_STR + kv_loc] = SfMat2[0];
+        sh4_sf[(16u + cm_c + 1u) * PF4_SF_STR + kv_loc] = SfMat2[1];
+#endif
         if (tid == 0u) {
             sh4_tile_ok[ping ^ 1u] = 0u;
         }

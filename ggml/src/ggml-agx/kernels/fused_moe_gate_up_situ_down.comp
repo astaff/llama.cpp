@@ -636,15 +636,26 @@ void main() {
     const uint k_mask     = pc.top_k - 1u;
 
     BufI32R ids_b = BufI32R(pc.buckets_va);
-    int e_l = -1;
+    int e_lo = -1;
     if (lane < n_slots) {
         const uint idx = contig_ids ? lane : ((lane >> k_shift) * ids_stride + (lane & k_mask));
         const int  r0  = ids_b.d[idx];
         if (r0 >= 0 && uint(r0) < pc.n_ff) {
-            e_l = r0;
+            e_lo = r0;
         }
     }
-    const int raw_eid = subgroupBroadcast(e_l, slot_id);
+    int e_hi = -1;
+    const uint lane_hi = lane + 32u;
+    if (lane_hi < n_slots) {
+        const uint idx = contig_ids ? lane_hi : ((lane_hi >> k_shift) * ids_stride + (lane_hi & k_mask));
+        const int  r0  = ids_b.d[idx];
+        if (r0 >= 0 && uint(r0) < pc.n_ff) {
+            e_hi = r0;
+        }
+    }
+    const int raw_eid = (slot_id < 32u)
+        ? subgroupBroadcast(e_lo, slot_id)
+        : subgroupBroadcast(e_hi, slot_id - 32u);
 
 #if WEIGHT_MODE == 0
     if (raw_eid < 0) {
@@ -655,28 +666,37 @@ void main() {
         return;
     }
 
-    const uint match = subgroupBallot(e_l == raw_eid).x;
-    const uint prior = bitCount(match & ((1u << slot_id) - 1u));
+    const uint m_lo  = subgroupBallot(e_lo == raw_eid).x;
+    const uint m_hi  = (n_slots > 32u) ? subgroupBallot(e_hi == raw_eid).x : 0u;
+    const uint prior = (slot_id < 32u)
+        ? bitCount(m_lo & ((1u << slot_id) - 1u))
+        : (bitCount(m_lo) + bitCount(m_hi & ((1u << (slot_id - 32u)) - 1u)));
 #if MOE_X_F16 != 0
     if ((prior & 3u) != 0u) {
         return;
     }
-    const uint rem1    = match & ((~1u) << slot_id);
-    const bool has_p1  = (rem1 != 0u);
-    const uint sl1     = has_p1 ? uint(findLSB(rem1)) : slot_id;
-    const uint rem2    = rem1 & (rem1 - 1u);
-    const bool has_p2  = (rem2 != 0u);
-    const uint sl2     = has_p2 ? uint(findLSB(rem2)) : sl1;
-    const uint rem3    = rem2 & (rem2 - 1u);
-    const uint sl3     = (rem3 != 0u) ? uint(findLSB(rem3)) : sl2;
+    uint r_lo = (slot_id < 32u) ? (m_lo & ((~1u) << slot_id)) : 0u;
+    uint r_hi = (slot_id < 32u) ? m_hi : (m_hi & ((~1u) << (slot_id - 32u)));
+    const bool has_p1 = (r_lo != 0u || r_hi != 0u);
+    uint sl1 = slot_id;
+    if (r_lo != 0u) { sl1 = uint(findLSB(r_lo)); r_lo &= (r_lo - 1u); }
+    else if (r_hi != 0u) { sl1 = 32u + uint(findLSB(r_hi)); r_hi &= (r_hi - 1u); }
+    const bool has_p2 = (r_lo != 0u || r_hi != 0u);
+    uint sl2 = sl1;
+    if (r_lo != 0u) { sl2 = uint(findLSB(r_lo)); r_lo &= (r_lo - 1u); }
+    else if (r_hi != 0u) { sl2 = 32u + uint(findLSB(r_hi)); r_hi &= (r_hi - 1u); }
+    uint sl3 = sl2;
+    if (r_lo != 0u) { sl3 = uint(findLSB(r_lo)); }
+    else if (r_hi != 0u) { sl3 = 32u + uint(findLSB(r_hi)); }
     const uint sl_pack = (slot_id & 0xFFu) | ((sl1 & 0xFFu) << 8) | ((sl2 & 0xFFu) << 16) | ((sl3 & 0xFFu) << 24);
 #else
     if ((prior & 1u) != 0u) {
         return;
     }
-    const uint rem1   = match & ((~1u) << slot_id);
-    const bool has_p1 = (rem1 != 0u);
-    const uint sl1    = has_p1 ? uint(findLSB(rem1)) : slot_id;
+    const uint r_lo   = (slot_id < 32u) ? (m_lo & ((~1u) << slot_id)) : 0u;
+    const uint r_hi   = (slot_id < 32u) ? m_hi : (m_hi & ((~1u) << (slot_id - 32u)));
+    const bool has_p1 = (r_lo != 0u || r_hi != 0u);
+    const uint sl1    = (r_lo != 0u) ? uint(findLSB(r_lo)) : ((r_hi != 0u) ? (32u + uint(findLSB(r_hi))) : slot_id);
 #endif
 
     const uint     half_g   = wg_row;
@@ -929,28 +949,37 @@ void main() {
         return;
     }
 
-    const uint match = subgroupBallot(e_l == raw_eid).x;
-    const uint prior = bitCount(match & ((1u << slot_id) - 1u));
+    const uint m_lo  = subgroupBallot(e_lo == raw_eid).x;
+    const uint m_hi  = (n_slots > 32u) ? subgroupBallot(e_hi == raw_eid).x : 0u;
+    const uint prior = (slot_id < 32u)
+        ? bitCount(m_lo & ((1u << slot_id) - 1u))
+        : (bitCount(m_lo) + bitCount(m_hi & ((1u << (slot_id - 32u)) - 1u)));
 #if MOE_X_F16 != 0
     if ((prior & 3u) != 0u) {
         return;
     }
-    const uint rem1    = match & ((~1u) << slot_id);
-    const bool has_p1  = (rem1 != 0u);
-    const uint sl1     = has_p1 ? uint(findLSB(rem1)) : slot_id;
-    const uint rem2    = rem1 & (rem1 - 1u);
-    const bool has_p2  = (rem2 != 0u);
-    const uint sl2     = has_p2 ? uint(findLSB(rem2)) : sl1;
-    const uint rem3    = rem2 & (rem2 - 1u);
-    const uint sl3     = (rem3 != 0u) ? uint(findLSB(rem3)) : sl2;
+    uint r_lo = (slot_id < 32u) ? (m_lo & ((~1u) << slot_id)) : 0u;
+    uint r_hi = (slot_id < 32u) ? m_hi : (m_hi & ((~1u) << (slot_id - 32u)));
+    const bool has_p1 = (r_lo != 0u || r_hi != 0u);
+    uint sl1 = slot_id;
+    if (r_lo != 0u) { sl1 = uint(findLSB(r_lo)); r_lo &= (r_lo - 1u); }
+    else if (r_hi != 0u) { sl1 = 32u + uint(findLSB(r_hi)); r_hi &= (r_hi - 1u); }
+    const bool has_p2 = (r_lo != 0u || r_hi != 0u);
+    uint sl2 = sl1;
+    if (r_lo != 0u) { sl2 = uint(findLSB(r_lo)); r_lo &= (r_lo - 1u); }
+    else if (r_hi != 0u) { sl2 = 32u + uint(findLSB(r_hi)); r_hi &= (r_hi - 1u); }
+    uint sl3 = sl2;
+    if (r_lo != 0u) { sl3 = uint(findLSB(r_lo)); }
+    else if (r_hi != 0u) { sl3 = 32u + uint(findLSB(r_hi)); }
     const uint sl_pack = (slot_id & 0xFFu) | ((sl1 & 0xFFu) << 8) | ((sl2 & 0xFFu) << 16) | ((sl3 & 0xFFu) << 24);
 #else
     if ((prior & 1u) != 0u) {
         return;
     }
-    const uint rem1   = match & ((~1u) << slot_id);
-    const bool has_p1 = (rem1 != 0u);
-    const uint sl1    = has_p1 ? uint(findLSB(rem1)) : slot_id;
+    const uint r_lo   = (slot_id < 32u) ? (m_lo & ((~1u) << slot_id)) : 0u;
+    const uint r_hi   = (slot_id < 32u) ? m_hi : (m_hi & ((~1u) << (slot_id - 32u)));
+    const bool has_p1 = (r_lo != 0u || r_hi != 0u);
+    const uint sl1    = (r_lo != 0u) ? uint(findLSB(r_lo)) : ((r_hi != 0u) ? (32u + uint(findLSB(r_hi))) : slot_id);
 #endif
 
     const uint64_t w_g_base = pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B;
