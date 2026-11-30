@@ -2087,6 +2087,228 @@ struct ctrl_norm_down_push {
 };
 static_assert(sizeof(ctrl_norm_down_push) <= AGX_MAX_PUSH_BYTES, "ctrl_norm_down_push > 256B");
 
+// Wave 45 `k_glsl_ctrl_norm_down_w45` (WG_M=32, 1-Pass Linear RMSNorm):
+//   Preserves Wave 43's exact WG_M=32 (1x W_down traffic, 8.4 KB double-buffered sh_x)
+//   while eliminating Pass 1 via linearity: (x * inv_rms) @ W_down == (x @ W_down) * inv_rms!
+//   Cuts cur+msg DRAM reads in HALF (75.5 MB -> 37.75 MB per call) with 0 extra barriers!
+static const char * k_glsl_ctrl_norm_down_w45 = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly  buffer ConstBufF32  { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly  buffer ConstBufVec2 { vec2  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly  buffer ConstBufVec4 { vec4  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer BufF32W      { float v[]; };
+
+layout(push_constant, scalar) uniform PushArgs {
+    uint64_t cur_va;
+    uint64_t msg_va;
+    uint64_t w_down_va;
+    uint64_t gate_va;
+    uint     n_embd;
+    uint     rank;
+    uint     n_tokens;
+    float    eps;
+    uint     cur_nb0;
+    uint     cur_nb1;
+    uint     msg_nb0;
+    uint     msg_nb1;
+} pc;
+
+shared float sh_inv[32];
+shared float sh_x[2][32 * 33];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg  = tid >> 5u;
+    const uint ln  = tid & 31u;
+    const uint t0  = gl_WorkGroupID.x * 32u;
+    if (t0 >= pc.n_tokens) return;
+
+    const uint D     = pc.n_embd;
+    const uint R     = pc.rank;
+    const uint c_nb0 = (pc.cur_nb0 > 0u) ? pc.cur_nb0 : 1u;
+    const uint c_nb1 = (pc.cur_nb1 > 0u) ? pc.cur_nb1 : D;
+    const uint m_nb0 = (pc.msg_nb0 > 0u) ? pc.msg_nb0 : 1u;
+    const uint m_nb1 = (pc.msg_nb1 > 0u) ? pc.msg_nb1 : D;
+
+    const bool cur_v4 = (c_nb0 == 1u) && ((c_nb1 & 3u) == 0u) && ((D & 3u) == 0u) && ((pc.cur_va & 15ul) == 0ul);
+    const bool msg_v4 = (m_nb0 == 1u) && ((m_nb1 & 3u) == 0u) && ((D & 3u) == 0u) && ((pc.msg_va & 15ul) == 0ul);
+
+    const uint lr        = ((ln >> 1u) & 3u) | ((ln >> 2u) & 4u);
+    const uint lc0       = ((ln & 1u) << 1u) | ((ln >> 1u) & 4u);
+    const uint mt_ld     = tid >> 3u; // 0..31 (8 contiguous lanes per token in same SG)
+    const uint dk4       = tid & 7u;  // 0..7  (vec4 along K=32)
+    const uint tok_ld    = t0 + mt_ld;
+    const bool tok_ld_ok = (tok_ld < pc.n_tokens);
+
+    const uint r0       = sg * 8u + lr;
+    const bool r0_ok    = (r0 < R);
+    const uint w_row_v2 = D;
+    ConstBufVec2 wb     = ConstBufVec2(pc.w_down_va);
+
+    // Half 0: cur @ W_down_cur + on-the-fly RMSNorm sum-of-squares (1 DRAM pass!)
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C2 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> C3 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    float ss_c = 0.0;
+    uint buf = 0u;
+    {
+        const uint64_t row_va = pc.cur_va + uint64_t(tok_ld * c_nb1) * 4ul;
+        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
+            const uint dc = d0 + (dk4 << 2u);
+            vec4 xv = vec4(0.0);
+            if (tok_ld_ok && dc < D) {
+                if (cur_v4) {
+                    xv = ConstBufVec4(row_va).v[dc >> 2u];
+                } else {
+                    ConstBufF32 sf = ConstBufF32(row_va);
+                    xv = vec4(
+                        sf.v[(dc + 0u) * c_nb0],
+                        (dc + 1u < D) ? sf.v[(dc + 1u) * c_nb0] : 0.0,
+                        (dc + 2u < D) ? sf.v[(dc + 2u) * c_nb0] : 0.0,
+                        (dc + 3u < D) ? sf.v[(dc + 3u) * c_nb0] : 0.0);
+                }
+                ss_c += dot(xv, xv);
+            }
+            const uint sh_k = dk4 << 2u;
+            sh_x[buf][(sh_k + 0u) * 33u + mt_ld] = xv.x;
+            sh_x[buf][(sh_k + 1u) * 33u + mt_ld] = xv.y;
+            sh_x[buf][(sh_k + 2u) * 33u + mt_ld] = xv.z;
+            sh_x[buf][(sh_k + 3u) * 33u + mt_ld] = xv.w;
+            barrier();
+
+            const uint k_lim = min(32u, D - d0);
+            [[dont_unroll]] for (uint kk = 0u; kk < k_lim; kk += 8u) {
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1, B2, B3;
+                coopMatLoad(B0, sh_x[buf], kk * 33u +  0u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B1, sh_x[buf], kk * 33u +  8u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B2, sh_x[buf], kk * 33u + 16u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B3, sh_x[buf], kk * 33u + 24u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                if (r0_ok) {
+                    const uint col_v2 = (d0 + kk + lc0) >> 1u;
+                    vec2 wp = wb.v[r0 * w_row_v2 + col_v2];
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> A0;
+                    A0[0] = wp.x; A0[1] = wp.y;
+                    C0 = coopMatMulAdd(A0, B0, C0);
+                    C1 = coopMatMulAdd(A0, B1, C1);
+                    C2 = coopMatMulAdd(A0, B2, C2);
+                    C3 = coopMatMulAdd(A0, B3, C3);
+                }
+            }
+            buf ^= 1u;
+        }
+    }
+    ss_c += subgroupShuffleXor(ss_c, 1u);
+    ss_c += subgroupShuffleXor(ss_c, 2u);
+    ss_c += subgroupShuffleXor(ss_c, 4u);
+    if (dk4 == 0u) {
+        sh_inv[mt_ld] = tok_ld_ok ? inversesqrt(ss_c / float(D) + pc.eps) : 0.0;
+    }
+    barrier();
+
+    const float res0 = C0[0] * sh_inv[lc0];
+    const float res1 = C0[1] * sh_inv[lc0 + 1u];
+    const float res2 = C1[0] * sh_inv[8u + lc0];
+    const float res3 = C1[1] * sh_inv[9u + lc0];
+    const float res4 = C2[0] * sh_inv[16u + lc0];
+    const float res5 = C2[1] * sh_inv[17u + lc0];
+    const float res6 = C3[0] * sh_inv[24u + lc0];
+    const float res7 = C3[1] * sh_inv[25u + lc0];
+
+    // Half 1: msg @ W_down_msg + on-the-fly RMSNorm sum-of-squares (1 DRAM pass!)
+    C0 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    C1 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    C2 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    C3 = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    float ss_m = 0.0;
+    {
+        const uint     w_half = D >> 1u;
+        const uint64_t row_va = pc.msg_va + uint64_t(tok_ld * m_nb1) * 4ul;
+        [[dont_unroll]] for (uint d0 = 0u; d0 < D; d0 += 32u) {
+            const uint dc = d0 + (dk4 << 2u);
+            vec4 xv = vec4(0.0);
+            if (tok_ld_ok && dc < D) {
+                if (msg_v4) {
+                    xv = ConstBufVec4(row_va).v[dc >> 2u];
+                } else {
+                    ConstBufF32 sf = ConstBufF32(row_va);
+                    xv = vec4(
+                        sf.v[(dc + 0u) * m_nb0],
+                        (dc + 1u < D) ? sf.v[(dc + 1u) * m_nb0] : 0.0,
+                        (dc + 2u < D) ? sf.v[(dc + 2u) * m_nb0] : 0.0,
+                        (dc + 3u < D) ? sf.v[(dc + 3u) * m_nb0] : 0.0);
+                }
+                ss_m += dot(xv, xv);
+            }
+            const uint sh_k = dk4 << 2u;
+            sh_x[buf][(sh_k + 0u) * 33u + mt_ld] = xv.x;
+            sh_x[buf][(sh_k + 1u) * 33u + mt_ld] = xv.y;
+            sh_x[buf][(sh_k + 2u) * 33u + mt_ld] = xv.z;
+            sh_x[buf][(sh_k + 3u) * 33u + mt_ld] = xv.w;
+            barrier();
+
+            const uint k_lim = min(32u, D - d0);
+            [[dont_unroll]] for (uint kk = 0u; kk < k_lim; kk += 8u) {
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> B0, B1, B2, B3;
+                coopMatLoad(B0, sh_x[buf], kk * 33u +  0u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B1, sh_x[buf], kk * 33u +  8u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B2, sh_x[buf], kk * 33u + 16u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(B3, sh_x[buf], kk * 33u + 24u, 33u, gl_CooperativeMatrixLayoutRowMajor);
+                if (r0_ok) {
+                    const uint col_v2 = w_half + ((d0 + kk + lc0) >> 1u);
+                    vec2 wp = wb.v[r0 * w_row_v2 + col_v2];
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> A0;
+                    A0[0] = wp.x; A0[1] = wp.y;
+                    C0 = coopMatMulAdd(A0, B0, C0);
+                    C1 = coopMatMulAdd(A0, B1, C1);
+                    C2 = coopMatMulAdd(A0, B2, C2);
+                    C3 = coopMatMulAdd(A0, B3, C3);
+                }
+            }
+            buf ^= 1u;
+        }
+    }
+    ss_m += subgroupShuffleXor(ss_m, 1u);
+    ss_m += subgroupShuffleXor(ss_m, 2u);
+    ss_m += subgroupShuffleXor(ss_m, 4u);
+    if (dk4 == 0u) {
+        sh_inv[mt_ld] = tok_ld_ok ? inversesqrt(ss_m / float(D) + pc.eps) : 0.0;
+    }
+    barrier();
+
+    if (r0_ok) {
+        BufF32W gb = BufF32W(pc.gate_va);
+        const uint m0 = t0 + lc0;
+        const uint m1 = m0 + 1u;
+        const uint m2 = t0 + 8u + lc0;
+        const uint m3 = m2 + 1u;
+        const uint m4 = t0 + 16u + lc0;
+        const uint m5 = m4 + 1u;
+        const uint m6 = t0 + 24u + lc0;
+        const uint m7 = m6 + 1u;
+        if (m0 < pc.n_tokens) gb.v[m0 * R + r0] = res0 + C0[0] * sh_inv[lc0];
+        if (m1 < pc.n_tokens) gb.v[m1 * R + r0] = res1 + C0[1] * sh_inv[lc0 + 1u];
+        if (m2 < pc.n_tokens) gb.v[m2 * R + r0] = res2 + C1[0] * sh_inv[8u + lc0];
+        if (m3 < pc.n_tokens) gb.v[m3 * R + r0] = res3 + C1[1] * sh_inv[9u + lc0];
+        if (m4 < pc.n_tokens) gb.v[m4 * R + r0] = res4 + C2[0] * sh_inv[16u + lc0];
+        if (m5 < pc.n_tokens) gb.v[m5 * R + r0] = res5 + C2[1] * sh_inv[17u + lc0];
+        if (m6 < pc.n_tokens) gb.v[m6 * R + r0] = res6 + C3[0] * sh_inv[24u + lc0];
+        if (m7 < pc.n_tokens) gb.v[m7 * R + r0] = res7 + C3[1] * sh_inv[25u + lc0];
+    }
+}
+)GLSL";
+
 static const char * k_glsl_ctrl_up_mix = R"GLSL(
 #version 450
 #extension GL_EXT_buffer_reference : require

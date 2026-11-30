@@ -328,6 +328,7 @@ struct agx_graph_exec_state {
     const agx_kernel * k_ctrl_norm_cat       = nullptr;
     const agx_kernel * k_ctrl_norm_down      = nullptr;
     const agx_kernel * k_ctrl_up_mix         = nullptr;
+    const agx_kernel * k_ctrl_norm_down_w45  = nullptr;
     const agx_kernel * k_mix_attn[5]         = { nullptr, nullptr, nullptr, nullptr, nullptr };
     const agx_kernel * k_moe_wsum            = nullptr;
     const agx_kernel * k_prep_norm_fwht_store = nullptr;
@@ -415,6 +416,7 @@ static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
         st->k_ctrl_norm_cat        = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_cat",        k_glsl_ctrl_norm_cat,        opts);
         st->k_ctrl_norm_down       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_down_w43",   k_glsl_ctrl_norm_down,       opts);
         st->k_ctrl_up_mix          = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_up_mix_w43",      k_glsl_ctrl_up_mix,          opts);
+        st->k_ctrl_norm_down_w45   = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ctrl_norm_down_w45v2", k_glsl_ctrl_norm_down_w45,   opts);
         st->k_moe_wsum             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_moe_wsum",             k_glsl_moe_wsum,             opts);
         st->k_prep_norm_fwht_store = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_prep_norm_fwht_store", k_glsl_prep_norm_fwht_store, opts);
         st->k_full_shortconv       = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_full_shortconv_w12",   k_glsl_full_shortconv,       opts);
@@ -426,6 +428,7 @@ static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
                                       st->k_ssm_conv && st->k_rope && st->k_topk_argsort && st->k_glu &&
                                       st->k_add_id && st->k_ctrl_norm_cat &&
                                       st->k_ctrl_norm_down && st->k_ctrl_up_mix &&
+                                      st->k_ctrl_norm_down_w45 &&
                                       st->k_moe_wsum && st->k_prep_norm_fwht_store &&
                                       st->k_full_shortconv && st->k_sconv_prep_store &&
                                       st->k_router_topk_norm && st->k_fa_mask_bounds);
@@ -6533,10 +6536,12 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                            it.push, it.push_bytes, AGX_BARRIER_NONE);
             } break;
 
-            case ITEM_CTRL_NORM_DOWN:
-                ok = agx_cdm_dispatch(stream, st->k_ctrl_norm_down, it.gx, it.gy, it.gz,
+            case ITEM_CTRL_NORM_DOWN: {
+                extern uint32_t agx_w45_pp_mask(void);
+                const agx_kernel * k = ((agx_w45_pp_mask() & 2u) != 0u) ? st->k_ctrl_norm_down_w45 : st->k_ctrl_norm_down;
+                ok = agx_cdm_dispatch(stream, k, it.gx, it.gy, it.gz,
                                       it.push, it.push_bytes, AGX_BARRIER_NONE);
-                break;
+            } break;
 
             case ITEM_CTRL_UP_MIX:
                 ok = agx_cdm_dispatch(stream, st->k_ctrl_up_mix, it.gx, it.gy, it.gz,
@@ -7322,6 +7327,13 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         }
     } else if (has_dispatched) {
         // Single memory-scope host visibility barrier at end of entire graph!
+        // Wave 45: Flush any deferred set_tensor writes RIGHT BEFORE submit, after CPU
+        // graph-build + kq_mask generation + CDM encoding have overlapped with chunk i!
+        extern void agx_pp_flush_deferred_writes(agx_drm_device * dev);
+        extern void agx_pp_set_async_in_flight(uint32_t v);
+        extern uint32_t agx_w45_pp_mask(void);
+        agx_pp_flush_deferred_writes(ctx->drm);
+
         // Submit asynchronously by default so CPU graph-build + kq_mask prep for the
         // next chunk overlaps with GPU execution; host readbacks & next-chunk staging
         // copies synchronize cleanly via agx_backend_synchronize / agx_cdm_wait.
@@ -7330,6 +7342,11 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         if (agx_cdm_submit(stream, sync_submit, sync_submit ? &gpu_ns : nullptr) != 0) {
             AGX_LOG_ERROR("agx_graph_compute: CDM submit failed");
             return GGML_STATUS_FAILED;
+        }
+        if (!sync_submit && n_exec >= 64u && (agx_w45_pp_mask() & 1u) != 0u) {
+            agx_pp_set_async_in_flight(1u);
+        } else {
+            agx_pp_set_async_in_flight(0u);
         }
         if (sync_submit) {
             st->stats.total_gpu_ns += gpu_ns;

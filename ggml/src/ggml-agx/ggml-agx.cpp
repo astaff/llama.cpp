@@ -175,6 +175,88 @@ static ggml_guid_t agx_backend_guid() {
 }
 
 // ============================================================================
+// Wave 45 PP Multi-Chunk Async Overlap (Deferred set_tensor Staging)
+// ============================================================================
+
+extern "C" uint32_t agx_w45_pp_mask(void) {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * v = std::getenv("GGML_AGX_W45_PP");
+        if (!v || !*v) return 0x2u;
+        return static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+    }();
+    return mask;
+}
+
+namespace {
+
+struct agx_deferred_span {
+    agx_drm_device * dev;
+    uint8_t *        dst;
+    size_t           off;
+    size_t           size;
+};
+
+struct agx_deferred_queue {
+    std::mutex                     mu;
+    std::vector<agx_deferred_span> spans;
+    std::vector<uint8_t>           staging;
+};
+
+agx_deferred_queue & agx_get_deferred_queue() {
+    static agx_deferred_queue q;
+    return q;
+}
+
+std::atomic<uint32_t> g_agx_pp_async_in_flight{0u};
+std::atomic<uint32_t> g_agx_pp_has_deferred{0u};
+
+void agx_enqueue_deferred_write(agx_drm_device * dev, void * dst, const void * src, size_t size) {
+    auto & q = agx_get_deferred_queue();
+    std::lock_guard<std::mutex> lk(q.mu);
+    const size_t off = q.staging.size();
+    q.staging.resize(off + size);
+    std::memcpy(q.staging.data() + off, src, size);
+    q.spans.push_back({dev, static_cast<uint8_t *>(dst), off, size});
+    g_agx_pp_has_deferred.store(1u, std::memory_order_release);
+}
+
+} // namespace
+
+extern "C" void agx_pp_set_async_in_flight(uint32_t v) {
+    g_agx_pp_async_in_flight.store(v, std::memory_order_release);
+}
+
+extern "C" void agx_pp_flush_deferred_writes(agx_drm_device * dev) {
+    if (g_agx_pp_has_deferred.load(std::memory_order_acquire) == 0u) {
+        return;
+    }
+    auto & q = agx_get_deferred_queue();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (q.spans.empty()) {
+        g_agx_pp_has_deferred.store(0u, std::memory_order_release);
+        return;
+    }
+    agx_drm_device * synced_dev = nullptr;
+    for (const auto & sp : q.spans) {
+        agx_drm_device * target_dev = sp.dev ? sp.dev : dev;
+        if (target_dev && target_dev != synced_dev) {
+            agx_drm_sync_all(target_dev);
+            synced_dev = target_dev;
+        }
+    }
+    if (dev && dev != synced_dev) {
+        agx_drm_sync_all(dev);
+    }
+    for (const auto & sp : q.spans) {
+        std::memcpy(sp.dst, q.staging.data() + sp.off, sp.size);
+    }
+    q.spans.clear();
+    q.staging.clear();
+    g_agx_pp_has_deferred.store(0u, std::memory_order_release);
+    g_agx_pp_async_in_flight.store(0u, std::memory_order_release);
+}
+
+// ============================================================================
 // Buffer Interface (AGX0 / AGX0_Repack / AGX_Host)
 // ============================================================================
 
@@ -184,7 +266,9 @@ static void agx_buf_free(ggml_backend_buffer_t buffer) {
         if (bctx->bo) {
             // Drain any in-flight async GPU work before unbinding/freeing a device BO.
             if (bctx->dev) {
+                agx_pp_flush_deferred_writes(bctx->dev);
                 agx_drm_sync_all(bctx->dev);
+                agx_pp_set_async_in_flight(0u);
             }
             agx_bo_free(bctx->dev, bctx->bo);
         }
@@ -209,7 +293,9 @@ static void agx_buf_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tens
     auto * bctx = static_cast<agx_buffer_ctx *>(buffer->context);
     if (tensor && tensor->data && size > 0) {
         if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+            agx_pp_flush_deferred_writes(bctx->dev);
             agx_drm_sync_all(bctx->dev);
+            agx_pp_set_async_in_flight(0u);
         }
         std::memset(static_cast<uint8_t *>(tensor->data) + offset, value, size);
     }
@@ -230,10 +316,20 @@ static void agx_buf_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor 
         return;
     }
     // Keep AGX_Host staging writes (e.g. llama_context::process_ubatch set_inputs / kq_mask)
-    // completely non-blocking so they overlap with the in-flight GPU chunk. Only sync when
-    // writing directly into a device-side AGX0 buffer while GPU work may be in flight.
+    // completely non-blocking so they overlap with the in-flight GPU chunk. When writing into
+    // a device-side AGX0 buffer while a PP chunk is in flight, defer the memcpy into CPU
+    // staging so kq_mask generation + next-chunk CDM encoding overlap with the GPU, then
+    // flush right before agx_cdm_submit!
     if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+        if ((agx_w45_pp_mask() & 1u) != 0u &&
+            g_agx_pp_async_in_flight.load(std::memory_order_acquire) != 0u &&
+            size <= 64ULL * 1024ULL * 1024ULL) {
+            agx_enqueue_deferred_write(bctx->dev, static_cast<uint8_t *>(tensor->data) + offset, data, size);
+            return;
+        }
+        agx_pp_flush_deferred_writes(bctx->dev);
         agx_drm_sync_all(bctx->dev);
+        agx_pp_set_async_in_flight(0u);
     }
     if (bctx && !bctx->is_repacked && !bctx->is_host_import && offset == 0 &&
         bctx->size >= 256ULL * 1024ULL * 1024ULL &&
@@ -251,7 +347,9 @@ static void agx_buf_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_t
         return;
     }
     if (bctx && bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+        agx_pp_flush_deferred_writes(bctx->dev);
         agx_drm_sync_all(bctx->dev);
+        agx_pp_set_async_in_flight(0u);
     }
     if (bctx && bctx->is_repacked && agx_repack_supports_tensor(tensor)) {
         agx_repack_get_tensor(tensor, data, offset, size);
@@ -268,7 +366,9 @@ static bool agx_buf_cpy_tensor(ggml_backend_buffer_t buffer, const struct ggml_t
     if (dst_ctx && dst_ctx->dev &&
         (!ggml_backend_buffer_is_host(dst->buffer) ||
          (src->buffer && !ggml_backend_buffer_is_host(src->buffer)))) {
+        agx_pp_flush_deferred_writes(dst_ctx->dev);
         agx_drm_sync_all(dst_ctx->dev);
+        agx_pp_set_async_in_flight(0u);
     }
     const bool dst_repacked = dst_ctx && dst_ctx->is_repacked && agx_repack_supports_tensor(dst);
     const bool src_repacked = agx_tensor_is_repacked(src) && agx_repack_supports_tensor(src);
@@ -307,7 +407,9 @@ static void agx_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * bctx = static_cast<agx_buffer_ctx *>(buffer->context);
     if (bctx && bctx->cpu_ptr && bctx->size > 0) {
         if (bctx->dev && !ggml_backend_buffer_is_host(buffer)) {
+            agx_pp_flush_deferred_writes(bctx->dev);
             agx_drm_sync_all(bctx->dev);
+            agx_pp_set_async_in_flight(0u);
         }
         std::memset(bctx->cpu_ptr, value, bctx->size);
     }
@@ -490,13 +592,24 @@ static void agx_backend_free(ggml_backend_t backend) {
 
 static void agx_backend_synchronize(ggml_backend_t backend) {
     auto * ctx = static_cast<agx_backend_context *>(backend->context);
+    if (ctx && ctx->drm) {
+        agx_pp_flush_deferred_writes(ctx->drm);
+    }
     if (ctx && ctx->stream) {
         agx_cdm_wait(ctx->stream, nullptr);
     }
+    agx_pp_set_async_in_flight(0u);
 }
 
 static void agx_backend_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor,
                                          const void * data, size_t offset, size_t size) {
+    if ((agx_w45_pp_mask() & 1u) != 0u &&
+        g_agx_pp_async_in_flight.load(std::memory_order_acquire) != 0u &&
+        tensor && tensor->buffer && !ggml_backend_buffer_is_host(tensor->buffer) &&
+        size <= 64ULL * 1024ULL * 1024ULL) {
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
     agx_backend_synchronize(backend);
     ggml_backend_tensor_set(tensor, data, offset, size);
 }
@@ -722,12 +835,14 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
         }
 
         if (hit_slot >= 0) {
+            agx_pp_flush_deferred_writes(ctx->drm);
             if (agx_cdm_in_flight_point(ctx->stream) != 0) {
                 if (agx_cdm_wait(ctx->stream, nullptr) != 0) {
                     agx_cdm_stream_invalidate_replay(ctx->stream);
                     return GGML_STATUS_FAILED;
                 }
             }
+            agx_pp_set_async_in_flight(0u);
             if (ctx->slc_arena) {
                 agx_slc_arena_prepare_sense_barrier_replay(ctx->slc_arena);
             }
@@ -755,6 +870,7 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
         const uint64_t bo_epoch = agx_drm_get_bo_epoch(ctx->drm);
         if (agx_cdm_stream_matches_replay(ctx->stream, cgraph->uid, cgraph->n_nodes,
                                           first_node, last_node, bo_epoch)) {
+            agx_pp_flush_deferred_writes(ctx->drm);
             // Drain any in-flight async submission before resetting shared sense-barrier
             // state and re-submitting the same recorded CDM ring.
             if (agx_cdm_in_flight_point(ctx->stream) != 0) {
@@ -763,6 +879,7 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
                     return GGML_STATUS_FAILED;
                 }
             }
+            agx_pp_set_async_in_flight(0u);
             if (ctx->slc_arena) {
                 agx_slc_arena_prepare_sense_barrier_replay(ctx->slc_arena);
             }
@@ -787,7 +904,30 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
     const uint64_t submits_before = agx_cdm_stream_submit_count(ctx->stream);
     enum ggml_status st = GGML_STATUS_FAILED;
     bool handled = false;
-    if (use_megakernel) {
+    // Detect large PP graphs (M > 8, n_nodes >= 1024) so we skip M<=8 megakernel discovery
+    // AND keep deferred set_tensor writes pending through agx_graph_compute's CPU encode phase!
+    bool is_large_pp = false;
+    if ((agx_w45_pp_mask() & 0x1u) != 0u && cgraph->n_nodes >= 1024) {
+        const int scan_lim = std::min(cgraph->n_nodes, 64);
+        for (int i = 0; i < scan_lim; ++i) {
+            const struct ggml_tensor * nd = cgraph->nodes[i];
+            if (nd && nd->op == GGML_OP_GET_ROWS && nd->src[1] && nd->src[1]->ne[0] > 8) {
+                is_large_pp = true;
+                break;
+            }
+            if (nd && nd->op == GGML_OP_MUL_MAT && nd->src[1] && nd->src[1]->ne[1] > 8) {
+                is_large_pp = true;
+                break;
+            }
+        }
+    }
+
+    if (use_megakernel && !is_large_pp) {
+        // Flush any deferred PP set_tensor writes before entering M=1..8 megakernel
+        // or DSpark Inject/Draft (e.g. final M=4 tail chunk after an async M=2048 PP chunk).
+        if (g_agx_pp_has_deferred.load(std::memory_order_acquire) != 0u) {
+            agx_pp_flush_deferred_writes(ctx->drm);
+        }
         if (agx_inkling2_try_execute(ctx, cgraph)) {
             handled = true;
             st = (agx_drm_vm_error(ctx->drm) == 0) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -1103,7 +1243,9 @@ static void agx_dev_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event
     const uint64_t pt = ev->timeline_point.load(std::memory_order_acquire);
     agx_drm_device * drm = ev->drm.load(std::memory_order_relaxed);
     if (pt != 0 && drm) {
+        agx_pp_flush_deferred_writes(drm);
         agx_drm_wait_timeline(drm, pt, UINT64_MAX);
+        agx_pp_set_async_in_flight(0u);
     }
 }
 
