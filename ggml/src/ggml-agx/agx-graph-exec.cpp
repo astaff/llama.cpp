@@ -299,6 +299,17 @@ struct agx_exec_item {
     }
 };
 
+struct agx_raw_node_vas {
+    agx_va_range w;
+    agx_va_range r[GGML_MAX_SRC];
+    uint8_t      nr;
+};
+
+struct agx_anchor_slice {
+    uint32_t beg = 0u;
+    uint32_t cnt = 0u;
+};
+
 struct agx_graph_exec_state {
     const agx_kernel * k_bin_op              = nullptr;
     const agx_kernel * k_unary_op            = nullptr;
@@ -329,9 +340,24 @@ struct agx_graph_exec_state {
     agx_ptr_count_map           use_map;
     agx_ptr_node_map            first_use;
     agx_ptr_idx_map             exec_idx_map;
-    std::vector<int>            exec_nodes;
-    std::vector<agx_exec_item>  items;
-    std::vector<agx_exec_item>  ordered_items;
+    std::vector<int>              exec_nodes;
+    std::vector<agx_exec_item>    items;
+    std::vector<agx_exec_item>    ordered_items;
+    // Wave 44: Persistent per-graph scratch vectors (eliminates ~14 heap allocs/chunk)
+    std::vector<agx_raw_node_vas> scratch_raw_vas;
+    std::vector<uint8_t>          scratch_consumed;
+    std::vector<agx_anchor_slice> scratch_anchors;
+    std::vector<uint8_t>          scratch_alias_locked;
+    std::vector<agx_exec_item>    scratch_pre_items;
+    std::vector<uint8_t>          scratch_redir_locked[4];
+    std::vector<uint32_t>         scratch_sched_order;
+    std::vector<uint32_t>         scratch_wave_off;
+    std::vector<agx_va_range>     scratch_all_w;
+    std::vector<agx_va_range>     scratch_w_union;
+    std::vector<uint32_t>         scratch_item_lvl;
+    std::vector<uint32_t>         scratch_bucket_cur;
+    std::vector<agx_va_range>     scratch_dirty_vas;
+    std::vector<agx_va_range>     scratch_read_vas;
     agx_inkling2_engine *       inkling2       = nullptr;
     agx_bo *                    alias_tmp_bo   = nullptr;
     size_t                      alias_tmp_cap_B = 0;
@@ -522,6 +548,45 @@ static agx_va_range tensor_va_range(const struct ggml_tensor * t) {
     uint64_t va = agx_tensor_gpu_va(t);
     if (!va) return { 0, 0 };
     return { va, va + tensor_byte_span(t) };
+}
+
+static uint32_t agx_w44_pp_fuse_mask() {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * env = std::getenv("GGML_AGX_W44_PP_FUSE");
+        if (!env || !env[0]) return 0x1u;
+        return (uint32_t) std::strtoul(env, nullptr, 0);
+    }();
+    return mask;
+}
+
+// Provably byte-disjoint check for strided 4D recurrent-state SET_ROWS views
+// (e.g. K_cell_sr vs V_cell_sr on Full layers when cparams.n_rs_seq > 0):
+// Both views have shape [n_cols, K, channels, n_seqs] with nb[3] == row_size,
+// nb[1] % row_size == 0, and inner (dim0 + dim2) spans lying in disjoint
+// [off, off + span) intervals modulo row_size.
+static bool tensors_strided_disjoint(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (!a || !b || a == b) return false;
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) return false;
+    const uint64_t va_a = agx_tensor_gpu_va(a);
+    const uint64_t va_b = agx_tensor_gpu_va(b);
+    if (va_a == 0ull || va_b == 0ull) return false;
+
+    const size_t P = a->nb[3];
+    if (P == 0u || b->nb[3] != P) return false;
+    if (a->nb[1] == 0u || b->nb[1] == 0u) return false;
+    if ((a->nb[1] % P) != 0u || (b->nb[1] % P) != 0u) return false;
+    if (a->ne[0] <= 0 || a->ne[2] <= 0 || b->ne[0] <= 0 || b->ne[2] <= 0) return false;
+
+    const size_t span_a = (size_t) (a->ne[0] - 1) * a->nb[0] + sizeof(float)
+                        + (size_t) (a->ne[2] - 1) * a->nb[2];
+    const size_t span_b = (size_t) (b->ne[0] - 1) * b->nb[0] + sizeof(float)
+                        + (size_t) (b->ne[2] - 1) * b->nb[2];
+    if (span_a == 0u || span_b == 0u || span_a > P || span_b > P) return false;
+
+    const uint64_t delta = (va_b >= va_a)
+        ? ((va_b - va_a) % (uint64_t) P)
+        : (((uint64_t) P - ((va_a - va_b) % (uint64_t) P)) % (uint64_t) P);
+    return ((uint64_t) span_a <= delta) && (delta + (uint64_t) span_b <= (uint64_t) P);
 }
 
 static bool ranges_overlap(const std::vector<agx_va_range> & dirty, agx_va_range q) {
@@ -1274,12 +1339,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     st->exec_idx_map.reset(n_exec + 16u);
 
     // Precompute exact VA ranges & validate non-null GPU VAs up front
-    struct raw_node_vas {
-        agx_va_range w;
-        agx_va_range r[GGML_MAX_SRC];
-        uint8_t      nr;
-    };
-    std::vector<raw_node_vas> raw_vas(n_exec);
+    const bool w44_strided_disjoint = (agx_w44_pp_fuse_mask() & 1u) != 0u;
+    auto & raw_vas = st->scratch_raw_vas;
+    raw_vas.resize(n_exec);
     for (size_t e = 0; e < n_exec; ++e) {
         const int i = st->exec_nodes[e];
         struct ggml_tensor * node = cgraph->nodes[i];
@@ -1292,6 +1354,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         raw_vas[e].nr = 0u;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (node->op == GGML_OP_CPY && s == 1) continue; // src[1] is write-only dst alias
+            if (w44_strided_disjoint && node->op == GGML_OP_SET_ROWS && s == 2) continue; // src[2] is write-only dst alias
             if (node->src[s] && ggml_nelements(node->src[s]) > 0) {
                 if (agx_tensor_gpu_va(node->src[s]) == 0) {
                     AGX_LOG_ERROR("agx_graph_compute: node %d (%s) src[%d] has null GPU VA",
@@ -1379,12 +1442,10 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     // ------------------------------------------------------------------------
     // Phase A: Non-Adjacent DAG Fusion Pass -> st->items + anchor_slices
     // ------------------------------------------------------------------------
-    struct anchor_slice {
-        uint32_t beg = 0u;
-        uint32_t cnt = 0u;
-    };
-    std::vector<uint8_t>      consumed(n_exec, 0u);
-    std::vector<anchor_slice> anchors(n_exec);
+    auto & consumed = st->scratch_consumed;
+    consumed.assign(n_exec, 0u);
+    auto & anchors = st->scratch_anchors;
+    anchors.assign(n_exec, agx_anchor_slice{});
     st->items.clear();
     st->items.reserve(n_exec);
 
@@ -1408,7 +1469,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 const agx_va_range * all_ins, const int32_t * all_ins_prod, int n_all_ins,
                                 const agx_va_range * extra_ins_for_first, int n_extra_first,
                                 const agx_va_range * outs, const int32_t * outs_exec, int n_outs,
-                                bool require_last = false, int32_t e_mid = -1) -> int32_t {
+                                bool require_last = false, int32_t e_mid = -1,
+                                const struct ggml_tensor * const * outs_t = nullptr) -> int32_t {
         if (set_n <= 0) return -1;
         size_t e_min = (size_t) set_arr[0];
         size_t e_max = (size_t) set_arr[0];
@@ -1420,6 +1482,15 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         }
         if (e_min == e_max) return (int32_t) e_min;
 
+        auto write_conflicts_out = [&](size_t j, int w) -> bool {
+            if (!va_range_overlap(raw_vas[j].w, outs[w])) return false;
+            if (w44_strided_disjoint && outs_t && outs_t[w] &&
+                tensors_strided_disjoint(cgraph->nodes[st->exec_nodes[j]], outs_t[w])) {
+                return false;
+            }
+            return true;
+        };
+
         // Try placing at e_min first (optimal for K/V SET_ROWS since src is guaranteed live at e_min!)
         if (!require_last) {
             bool ok_first = true;
@@ -1430,7 +1501,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 }
                 for (int w = 0; ok_first && w < n_outs; ++w) {
                     if (outs_exec && outs_exec[w] >= 0 && (int32_t) j >= outs_exec[w]) continue;
-                    if (va_range_overlap(raw_vas[j].w, outs[w])) { ok_first = false; break; }
+                    if (write_conflicts_out(j, w)) { ok_first = false; break; }
                     for (uint8_t jr = 0; jr < raw_vas[j].nr; ++jr) {
                         if (va_range_overlap(raw_vas[j].r[jr], outs[w])) { ok_first = false; break; }
                     }
@@ -1461,7 +1532,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         ? ((int32_t) j > e_mid && (int32_t) j < ox)
                         : ((int32_t) j > ox    && (int32_t) j < e_mid);
                     if (!in_move_span) continue;
-                    if (va_range_overlap(raw_vas[j].w, outs[w])) { ok_mid = false; break; }
+                    if (write_conflicts_out(j, w)) { ok_mid = false; break; }
                     for (uint8_t jr = 0; jr < raw_vas[j].nr; ++jr) {
                         if (va_range_overlap(raw_vas[j].r[jr], outs[w])) { ok_mid = false; break; }
                     }
@@ -1483,7 +1554,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             }
             for (int w = 0; ok_last && w < n_outs; ++w) {
                 if (outs_exec && outs_exec[w] >= 0 && (int32_t) j <= outs_exec[w]) continue;
-                if (va_range_overlap(raw_vas[j].w, outs[w])) { ok_last = false; break; }
+                if (write_conflicts_out(j, w)) { ok_last = false; break; }
                 for (uint8_t jr = 0; jr < raw_vas[j].nr; ++jr) {
                     if (va_range_overlap(raw_vas[j].r[jr], outs[w])) { ok_last = false; break; }
                 }
@@ -1551,15 +1622,18 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     uint64_t g_sprep = 0, g_fa_epi = 0, g_mix_rms = 0, g_rel_bskip = 0;
     uint64_t g_ctrl_ovlp = 0, g_redir = 0, g_ctrl_pipe = 0, g_wfi_bar = 0, g_sr_batch = 0;
     uint64_t g_inl_rel = 0, g_rs_rb = 0, g_ctrl_f2 = 0, g_moe_rsconv = 0, g_moe_cvtx = 0;
-    std::vector<uint8_t> alias_scratch_locked(n_exec, 0u);
-    std::vector<agx_exec_item> pre_items;
+    auto & alias_scratch_locked = st->scratch_alias_locked;
+    alias_scratch_locked.assign(n_exec, 0u);
+    auto & pre_items = st->scratch_pre_items;
+    pre_items.clear();
 
     // 4-slot SLC-writeback zero-copy GEMM/MoE/FA output redirect pool:
     // Eliminates gallocr VA-reuse fusion blocks on faepi (wqkv_gate & tail_n->wo),
     // and post-ShortConv (wo_out / moe_out) alias trampolines without any emit_f32_copy!
     constexpr size_t k_redir_slots = 4u;
     size_t redir_slot_cap_B = 0u;
-    std::vector<uint8_t> redir_slot_locked[k_redir_slots];
+    auto & redir_slot_locked = st->scratch_redir_locked;
+    for (size_t s = 0; s < k_redir_slots; ++s) redir_slot_locked[s].clear();
     size_t redir_rr = 0u;
     if (!no_fusion && n_exec >= 16u) {
         size_t max_redir_elem_B = 0u;
@@ -4533,13 +4607,26 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
                                             agx_va_range sp_outs[2];
                                             int32_t      sp_outs_ex[2];
+                                            const struct ggml_tensor * sp_outs_t[2];
                                             int n_sp_outs = 0;
-                                            sp_outs[n_sp_outs] = tensor_va_range(tail_n); sp_outs_ex[n_sp_outs++] = st->exec_idx_map.get(tail_n);
-                                            if (cell_n) { sp_outs[n_sp_outs] = tensor_va_range(cell_n); sp_outs_ex[n_sp_outs++] = st->exec_idx_map.get(cell_n); }
+                                            sp_outs[n_sp_outs] = tensor_va_range(tail_n); sp_outs_t[n_sp_outs] = tail_n; sp_outs_ex[n_sp_outs++] = st->exec_idx_map.get(tail_n);
+                                            if (cell_n) { sp_outs[n_sp_outs] = tensor_va_range(cell_n); sp_outs_t[n_sp_outs] = cell_n; sp_outs_ex[n_sp_outs++] = st->exec_idx_map.get(cell_n); }
 
                                             const int32_t sp_anc = find_safe_anchor(p_fset, p_fn, sp_ins, sp_prods, n_sp_ins,
                                                                                     sp_extra, n_sp_extra, sp_outs, sp_outs_ex, n_sp_outs,
-                                                                                    false, st->exec_idx_map.get(sc_res));
+                                                                                    false, st->exec_idx_map.get(sc_res), sp_outs_t);
+                                            if (sp_anc < 0 && dyn_ok && print_stats) {
+                                                static int s_dbg_cnt = 0;
+                                                if (s_dbg_cnt < 2) {
+                                                    s_dbg_cnt++;
+                                                    std::fprintf(stderr,
+                                                                 "[w44-sconv-dbg] e=%zu sc_res=%d cell=%d(nb1=%zu nb3=%zu) tail=%d n_t=%lld\n",
+                                                                 e, st->exec_idx_map.get(sc_res),
+                                                                 cell_n ? st->exec_idx_map.get(cell_n) : -1,
+                                                                 cell_n ? cell_n->nb[1] : 0u, cell_n ? cell_n->nb[3] : 0u,
+                                                                 st->exec_idx_map.get(tail_n), (long long) n_t);
+                                                }
+                                            }
                                             if (sp_anc >= 0) {
                                                 sconv_prep_store_push spc{};
                                                 spc.past_va       = agx_tensor_gpu_va(past);
@@ -4641,12 +4728,14 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
                                 agx_va_range outs[2];
                                 int32_t      outs_ex[2];
+                                const struct ggml_tensor * outs_t[2];
                                 int n_outs = 0;
-                                outs[n_outs] = tensor_va_range(final_dst); outs_ex[n_outs++] = st->exec_idx_map.get(final_dst);
-                                if (cell_n) { outs[n_outs] = tensor_va_range(cell_n); outs_ex[n_outs++] = st->exec_idx_map.get(cell_n); }
+                                outs[n_outs] = tensor_va_range(final_dst); outs_t[n_outs] = final_dst; outs_ex[n_outs++] = st->exec_idx_map.get(final_dst);
+                                if (cell_n) { outs[n_outs] = tensor_va_range(cell_n); outs_t[n_outs] = cell_n; outs_ex[n_outs++] = st->exec_idx_map.get(cell_n); }
 
                                 const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
-                                                                     extra_ins, n_extra, outs, outs_ex, n_outs);
+                                                                     extra_ins, n_extra, outs, outs_ex, n_outs,
+                                                                     false, -1, outs_t);
                                 if (anc >= 0) {
                                     // Wave 14: Fuse BF16 MoE down-reduce DIRECTLY into static n_conv=4 ffn_post_conv!
                                     // Eliminates 48 STRONG_USC barriers, 48 dispatches, and 1.81 GB F32 moe_out DRAM on pp2048!
@@ -5964,8 +6053,10 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     //   Preserves 100% of ggml_gallocr VA reuse while batching independent ops
     //   into waves -> 1 STRONG_USC barrier per wave instead of per node!
     // ------------------------------------------------------------------------
-    std::vector<uint32_t> sched_order(n_items);
-    std::vector<uint32_t> wave_off;
+    auto & sched_order = st->scratch_sched_order;
+    sched_order.resize(n_items);
+    auto & wave_off = st->scratch_wave_off;
+    wave_off.clear();
     uint32_t num_waves = 0u;
 
     if (force_barrier || n_items <= 2u) {
@@ -5975,7 +6066,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         for (uint32_t w = 0u; w <= num_waves; ++w) wave_off[w] = w;
     } else {
         // 1. Build sorted disjoint union of all written VA ranges so read-only weights are skipped in O(log W)
-        std::vector<agx_va_range> all_w;
+        auto & all_w = st->scratch_all_w;
+        all_w.clear();
         all_w.reserve(n_items + 16u);
         for (size_t u = 0; u < n_items; ++u) {
             const auto & it = st->ordered_items[u];
@@ -5986,7 +6078,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         std::sort(all_w.begin(), all_w.end(), [](const agx_va_range & a, const agx_va_range & b) {
             return a.beg < b.beg || (a.beg == b.beg && a.end < b.end);
         });
-        std::vector<agx_va_range> w_union;
+        auto & w_union = st->scratch_w_union;
+        w_union.clear();
         w_union.reserve(64u);
         for (const auto & r : all_w) {
             if (!w_union.empty() && r.beg <= w_union.back().end) {
@@ -6007,7 +6100,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         };
 
         // 2. Exact ASAP level computation over RAW + WAR + WAW + internal-scratch DAG
-        std::vector<uint32_t> item_lvl(n_items, 0u);
+        auto & item_lvl = st->scratch_item_lvl;
+        item_lvl.assign(n_items, 0u);
         std::vector<agx_interval_lvl> active_writes;
         std::vector<agx_interval_lvl> active_reads;
         active_writes.reserve(128u);
@@ -6062,7 +6156,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         wave_off.assign(num_waves + 1u, 0u);
         for (size_t u = 0; u < n_items; ++u) wave_off[item_lvl[u] + 1u]++;
         for (uint32_t w = 1u; w <= num_waves; ++w) wave_off[w] += wave_off[w - 1u];
-        std::vector<uint32_t> bucket_cur = wave_off;
+        auto & bucket_cur = st->scratch_bucket_cur;
+        bucket_cur = wave_off;
         for (size_t u = 0; u < n_items; ++u) {
             sched_order[bucket_cur[item_lvl[u]]++] = (uint32_t) u;
         }
@@ -6138,8 +6233,10 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 1u, 1u, &cpc, sizeof(cpc), bm);
     };
 
-    std::vector<agx_va_range> dirty_vas;
-    std::vector<agx_va_range> read_vas;
+    auto & dirty_vas = st->scratch_dirty_vas;
+    auto & read_vas  = st->scratch_read_vas;
+    dirty_vas.clear();
+    read_vas.clear();
     dirty_vas.reserve(64);
     read_vas.reserve(128);
     bool has_dispatched     = false;
