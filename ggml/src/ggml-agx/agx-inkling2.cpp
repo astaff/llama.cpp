@@ -3080,6 +3080,7 @@ struct agx_inkling2_engine {
     const agx_kernel * k_w46_q8_lm_softcap_m1_f16     = nullptr;
     const agx_kernel * k_w46_attn_in_m1_f16           = nullptr;
     const agx_kernel * k_w46_attn_in_m1_512t          = nullptr;
+    const agx_kernel * k_w48_attn_in_m1_1024t         = nullptr;
     bool               w4_compiled                   = false;
 
     // 40-WG SENSE_BARRIER Hybrid Megakernel kernels (B=1 512T & M=2..8 256T)
@@ -3558,7 +3559,8 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
         };
         eng->k_w9_attn_in_m1_f16  = compile_ain_m("agx_w35_attn_in_m1_f16",  { "BATCH_M=1", "USE_F16_X=1" });
         eng->k_w46_attn_in_m1_f16 = compile_ain_m("agx_w46_attn_in_m1_256t", { "BATCH_M=1", "USE_F16_X=1", "W46_WG256=1" });
-        eng->k_w46_attn_in_m1_512t = compile_ain_m("agx_w46_attn_in_m1_512t", { "BATCH_M=1", "USE_F16_X=1", "W46_WG512=1" });
+        eng->k_w46_attn_in_m1_512t  = compile_ain_m("agx_w46_attn_in_m1_512t",  { "BATCH_M=1", "USE_F16_X=1", "W46_WG512=1" });
+        eng->k_w48_attn_in_m1_1024t = compile_ain_m("agx_w48_attn_in_m1_1024t", { "BATCH_M=1", "USE_F16_X=1", "W48_WG1024=1" });
         eng->k_w9_attn_in_m3_f16 = compile_ain_m("agx_w34_attn_in_m3_f16", { "BATCH_M=3" });
         eng->k_w9_attn_in_m4_f16 = compile_ain_m("agx_w15_attn_in_m4_f16", { "BATCH_M=4" });
         eng->k_w9_attn_in_m5_f16 = compile_ain_m("agx_w15_attn_in_m5_f16", { "BATCH_M=5" });
@@ -8577,9 +8579,17 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             if (!e || !*e) return 0x5Fu;
             return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
         }();
-        const bool use_w46_attn_512t = (M == 1u && ((w46_m1_mask & 0x10u) != 0u) && eng->k_w46_attn_in_m1_512t != nullptr);
-        const bool use_w46_attn_256t = !use_w46_attn_512t && (M == 1u && ((w46_m1_mask & 4u) != 0u) && eng->k_w46_attn_in_m1_f16 != nullptr);
-        const agx_kernel * k_attn_m = use_w46_attn_512t
+        static const uint32_t w48_m1_mask = []() -> uint32_t {
+            const char * e = std::getenv("GGML_AGX_W48_M1");
+            if (!e || !*e) return 0x04u;
+            return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+        }();
+        const bool use_w48_attn_1024t = (M == 1u && ((w48_m1_mask & 0x04u) != 0u) && eng->k_w48_attn_in_m1_1024t != nullptr);
+        const bool use_w46_attn_512t  = !use_w48_attn_1024t && (M == 1u && ((w46_m1_mask & 0x10u) != 0u) && eng->k_w46_attn_in_m1_512t != nullptr);
+        const bool use_w46_attn_256t  = !use_w48_attn_1024t && !use_w46_attn_512t && (M == 1u && ((w46_m1_mask & 4u) != 0u) && eng->k_w46_attn_in_m1_f16 != nullptr);
+        const agx_kernel * k_attn_m = use_w48_attn_1024t
+                                    ? eng->k_w48_attn_in_m1_1024t
+                                    : (use_w46_attn_512t
                                     ? eng->k_w46_attn_in_m1_512t
                                     : (use_w46_attn_256t
                                     ? eng->k_w46_attn_in_m1_f16
@@ -8589,7 +8599,7 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                     : ((M == 5u) ? eng->k_w9_attn_in_m5_f16
                                     : ((M == 6u && eng->k_w9_attn_in_m6_f16) ? eng->k_w9_attn_in_m6_f16
                                     : ((M == 7u && eng->k_w9_attn_in_m7_f16) ? eng->k_w9_attn_in_m7_f16
-                                                                             : eng->k_w9_attn_in_m8_f16)))))));
+                                                                             : eng->k_w9_attn_in_m8_f16))))))));
         const uint32_t     m_bkt    = (M <= 4u) ? 0u : ((M == 5u) ? 1u : 2u);
 
         for (uint32_t v = 0u; v < 48u; ++v) {
@@ -8656,8 +8666,9 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 apc.x_k_f16_va      = same_qkv_inp ? L.x_q_f16 : L.x_k_f16;
                 apc.x_v_f16_va      = same_qkv_inp ? L.x_q_f16 : L.x_v_f16;
                 const uint32_t tot_rows = C.total_coal_rows + (!C.in_coal[3] ? 24u : 0u) + (!P.is_swa ? 64u : 0u);
-                const uint32_t attn_gx  = use_w46_attn_512t ? ((tot_rows + 31u) / 32u)
-                                        : (use_w46_attn_256t ? ((tot_rows + 15u) / 16u) : ((tot_rows + 7u) / 8u));
+                const uint32_t attn_gx  = use_w48_attn_1024t ? ((tot_rows + 63u) / 64u)
+                                        : (use_w46_attn_512t ? ((tot_rows + 31u) / 32u)
+                                        : (use_w46_attn_256t ? ((tot_rows + 15u) / 16u) : ((tot_rows + 7u) / 8u)));
                 if (!agx_cdm_dispatch(stream, k_attn_m, attn_gx, 1u, 1u,
                                       &apc, sizeof(apc), AGX_BARRIER_STRONG_USC)) {
                     return false;
