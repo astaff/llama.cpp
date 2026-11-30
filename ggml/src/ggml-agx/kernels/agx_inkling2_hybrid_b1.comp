@@ -1493,8 +1493,8 @@ void main() {
         barrier();
 
         const uint half_n = n_pad >> 1u;
-        for (uint k = 2u; k <= n_pad; k <<= 1u) {
-            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+        [[dont_unroll]] for (uint k = 2u; k <= n_pad; k <<= 1u) {
+            [[dont_unroll]] for (uint j = k >> 1u; j > 0u; j >>= 1u) {
                 if (tid < half_n) {
                     uint low_mask = j - 1u;
                     uint lo = ((tid & ~low_mask) << 1u) | (tid & low_mask);
@@ -1960,9 +1960,9 @@ void store_conv_rollback_256(uint64_t desc_va, uint64_t conv_src_va, uint64_t ce
         // preventing arbitrary s_copy[0..M-1] permutations from clobbering unread sequences (0 extra GPRs!).
         const uint c_loc  = tid & 127u;
         const uint half_p = tid >> 7u; // 0 -> p1, 1 -> p2
-        for (uint ch_base = 0u; ch_base < D; ch_base += 128u) {
+        [[dont_unroll]] for (uint ch_base = 0u; ch_base < D; ch_base += 128u) {
             const uint ch = ch_base + c_loc;
-            for (uint t = 0u; t < n_tok; ++t) {
+            [[dont_unroll]] for (uint t = 0u; t < n_tok; ++t) {
                 const int      sc  = max(ConstBufI32(s_copy_va).v[t], 0);
                 const uint64_t pva = r_l_va + uint64_t(sc) * uint64_t(r_nb1_f32) * 4ul
                                    + uint64_t((ch_off + ch) * 3u) * 4ul;
@@ -1970,7 +1970,7 @@ void store_conv_rollback_256(uint64_t desc_va, uint64_t conv_src_va, uint64_t ce
             }
             barrier();
             if (tid < 128u) {
-                for (uint t = 0u; t < n_tok; ++t) {
+                [[dont_unroll]] for (uint t = 0u; t < n_tok; ++t) {
                     const uint64_t dst_va = cell_va
                         + uint64_t(t) * uint64_t(r_nb1_f32) * 4ul
                         + uint64_t(ch * 3u) * 4ul;
@@ -1988,7 +1988,7 @@ void store_conv_rollback_256(uint64_t desc_va, uint64_t conv_src_va, uint64_t ce
     const uint64_t hist_cell_va = r_l_va + uint64_t(src_cell) * uint64_t(r_nb1_f32) * 4ul;
     const uint     Kw           = min(D_FLD(desc_va, rollback_slots), n_tok);
     const uint     rb_stride    = D_FLD(desc_va, rollback_stride_f32);
-    for (uint ch = tid; ch < D; ch += LOCAL_X) {
+    [[dont_unroll]] for (uint ch = tid; ch < D; ch += LOCAL_X) {
         const uint64_t past_va = hist_cell_va + uint64_t((ch_off + ch) * 3u) * 4ul;
         CohBufF32 pb = CohBufF32(past_va);
         float p0 = pb.v[0], p1 = pb.v[1], p2 = pb.v[2];
@@ -2624,8 +2624,8 @@ void main() {
         barrier();
 
         const uint half_n = n_pad >> 1u;
-        for (uint k = 2u; k <= n_pad; k <<= 1u) {
-            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+        [[dont_unroll]] for (uint k = 2u; k <= n_pad; k <<= 1u) {
+            [[dont_unroll]] for (uint j = k >> 1u; j > 0u; j >>= 1u) {
                 if (tid < half_n) {
                     uint low_mask = j - 1u;
                     uint lo = ((tid & ~low_mask) << 1u) | (tid & low_mask);

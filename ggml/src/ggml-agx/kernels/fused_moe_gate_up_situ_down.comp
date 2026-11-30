@@ -3002,19 +3002,7 @@ void main() {
             const uint64_t w_base   = pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B;
             AgxBufNvfp4ST  st_buf   = AgxBufNvfp4ST(w_base);
 
-            uint tk = 0u;
-            for (; tk + 1u < nb_k; tk += 2u) {
-                const uint     st0 = st_base + tk;
-                const uint     st1 = st0 + 1u;
-                const uint16_t dp0 = st_buf.st[st0].d[l_idx];
-                const uvec4    qs0 = st_buf.st[st0].qs[l_idx];
-                const uint16_t dp1 = st_buf.st[st1].d[l_idx];
-                const uvec4    qs1 = st_buf.st[st1].qs[l_idx];
-                const uint col4_0  = tk * 16u + kh_col4;
-                moe_nvfp4_accum_st(dp0, qs0, col4_0,       x_buf4, acc);
-                moe_nvfp4_accum_st(dp1, qs1, col4_0 + 16u, x_buf4, acc);
-            }
-            if (tk < nb_k) {
+            for (uint tk = 0u; tk < nb_k; ++tk) {
                 const uint     st0 = st_base + tk;
                 const uint16_t dp0 = st_buf.st[st0].d[l_idx];
                 const uvec4    qs0 = st_buf.st[st0].qs[l_idx];

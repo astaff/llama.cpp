@@ -105,12 +105,12 @@ float dot_e2m1_u32_f32x2(uint w32, vec4 x0, vec4 x1) {
 
 #if PREC_F32 == 0
 float16_t dot_e2m1_u32_f16x2(uint w32, f16vec4 hx0, f16vec4 hx1) {
-    f16vec2 v04 = agx_e2m1_swar2_to_f16vec2(w32);
-    f16vec2 v15 = agx_e2m1_swar2_to_f16vec2(w32 >> 4);
-    f16vec2 v26 = agx_e2m1_swar2_to_f16vec2(w32 >> 8);
-    f16vec2 v37 = agx_e2m1_swar2_to_f16vec2(w32 >> 12);
-    return dot(f16vec4(v04.x, v15.x, v26.x, v37.x), hx0)
-         + dot(f16vec4(v04.y, v15.y, v26.y, v37.y), hx1);
+    // Streaming 2x-rate SIMD2 f16vec2 FMA: keeps only 1 f16vec2 live (saves 4+ GPR32!)
+    f16vec2 s = agx_e2m1_swar2_to_f16vec2(w32) * f16vec2(hx0.x, hx1.x);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 4),  f16vec2(hx0.y, hx1.y), s);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 8),  f16vec2(hx0.z, hx1.z), s);
+    s = fma(agx_e2m1_swar2_to_f16vec2(w32 >> 12), f16vec2(hx0.w, hx1.w), s);
+    return s.x + s.y;
 }
 
 void decode_e2m1_u32_f16x2(uint w32, out f16vec4 w0, out f16vec4 w1) {
@@ -191,11 +191,10 @@ void main() {
         }
 
         if (do_comp) {
-            const vec2 scales = agx_ue4m3_pair_to_vec2(d_pair);
-            f16vec2 dp2[BATCH_M];
+            float16_t dp[BATCH_M];
             f16vec4 hw0, hw1;
 
-            // Sub-tile half 0 (qs.x, qs.y -> scales.x)
+            // Sub-tile half 0 (qs.x, qs.y -> d_pair lo)
             decode_e2m1_u32_f16x2(qs.x, hw0, hw1);
             for (uint m = 0u; m < uint(BATCH_M); ++m) {
                 const f16vec4 x0 = sh_x[buf][m][x_lane_off + 0u];
@@ -204,20 +203,21 @@ void main() {
                 d = fma(hw0.zw, x0.zw, d);
                 d = fma(hw1.xy, x1.xy, d);
                 d = fma(hw1.zw, x1.zw, d);
-                dp2[m] = d;
+                dp[m] = d.x + d.y;
             }
             decode_e2m1_u32_f16x2(qs.y, hw0, hw1);
+            const float sc0 = agx_ue4m3_to_f32(uint(d_pair) & 0xFFu);
             for (uint m = 0u; m < uint(BATCH_M); ++m) {
                 const f16vec4 x2 = sh_x[buf][m][x_lane_off + 2u];
                 const f16vec4 x3 = sh_x[buf][m][x_lane_off + 3u];
-                f16vec2 d = fma(hw0.xy, x2.xy, dp2[m]);
+                f16vec2 d = hw0.xy * x2.xy;
                 d = fma(hw0.zw, x2.zw, d);
                 d = fma(hw1.xy, x3.xy, d);
                 d = fma(hw1.zw, x3.zw, d);
-                acc[m] = fma(float(d.x + d.y), scales.x, acc[m]);
+                acc[m] = fma(float(dp[m] + (d.x + d.y)), sc0, acc[m]);
             }
 
-            // Sub-tile half 1 (qs.z, qs.w -> scales.y)
+            // Sub-tile half 1 (qs.z, qs.w -> d_pair hi)
             decode_e2m1_u32_f16x2(qs.z, hw0, hw1);
             for (uint m = 0u; m < uint(BATCH_M); ++m) {
                 const f16vec4 x4 = sh_x[buf][m][x_lane_off + 4u];
@@ -226,17 +226,18 @@ void main() {
                 d = fma(hw0.zw, x4.zw, d);
                 d = fma(hw1.xy, x5.xy, d);
                 d = fma(hw1.zw, x5.zw, d);
-                dp2[m] = d;
+                dp[m] = d.x + d.y;
             }
             decode_e2m1_u32_f16x2(qs.w, hw0, hw1);
+            const float sc1 = agx_ue4m3_to_f32(uint(d_pair) >> 8);
             for (uint m = 0u; m < uint(BATCH_M); ++m) {
                 const f16vec4 x6 = sh_x[buf][m][x_lane_off + 6u];
                 const f16vec4 x7 = sh_x[buf][m][x_lane_off + 7u];
-                f16vec2 d = fma(hw0.xy, x6.xy, dp2[m]);
+                f16vec2 d = hw0.xy * x6.xy;
                 d = fma(hw0.zw, x6.zw, d);
                 d = fma(hw1.xy, x7.xy, d);
                 d = fma(hw1.zw, x7.zw, d);
-                acc[m] = fma(float(d.x + d.y), scales.y, acc[m]);
+                acc[m] = fma(float(dp[m] + (d.x + d.y)), sc1, acc[m]);
             }
         }
 
@@ -294,9 +295,6 @@ void main() {
             const uint16_t d_pair0 = st_buf.st[st_idx].d[lane];
             const uint16_t d_pair1 = st_buf.st[st_idx].d[32u + lane];
 
-            const vec2 sc0 = agx_ue4m3_pair_to_vec2(d_pair0);
-            const vec2 sc1 = agx_ue4m3_pair_to_vec2(d_pair1);
-
             const uint col4 = (tk * 64u + kh * 32u) >> 2;
 
 #if PREC_F32 == 0
@@ -310,8 +308,8 @@ void main() {
             d0_a += dot_e2m1_u32_f16x2(qs0.y, hx0, hx1);
             d1_a += dot_e2m1_u32_f16x2(qs1.y, hx0, hx1);
 
-            acc0 = fma(float(d0_a), sc0.x, acc0);
-            acc1 = fma(float(d1_a), sc1.x, acc1);
+            acc0 = fma(float(d0_a), agx_ue4m3_to_f32(uint(d_pair0) & 0xFFu), acc0);
+            acc1 = fma(float(d1_a), agx_ue4m3_to_f32(uint(d_pair1) & 0xFFu), acc1);
 
             hx0 = f16vec4(x_buf4.v[col4 + 4u]);
             hx1 = f16vec4(x_buf4.v[col4 + 5u]);
@@ -323,8 +321,8 @@ void main() {
             d0_b += dot_e2m1_u32_f16x2(qs0.w, hx0, hx1);
             d1_b += dot_e2m1_u32_f16x2(qs1.w, hx0, hx1);
 
-            acc0 = fma(float(d0_b), sc0.y, acc0);
-            acc1 = fma(float(d1_b), sc1.y, acc1);
+            acc0 = fma(float(d0_b), agx_ue4m3_to_f32(uint(d_pair0) >> 8), acc0);
+            acc1 = fma(float(d1_b), agx_ue4m3_to_f32(uint(d_pair1) >> 8), acc1);
 #else
             vec4 x0 = x_buf4.v[col4 + 0u];
             vec4 x1 = x_buf4.v[col4 + 1u];
@@ -336,8 +334,8 @@ void main() {
             d0_a += dot_e2m1_u32_f32x2(qs0.y, x0, x1);
             d1_a += dot_e2m1_u32_f32x2(qs1.y, x0, x1);
 
-            acc0 = fma(d0_a, sc0.x, acc0);
-            acc1 = fma(d1_a, sc1.x, acc1);
+            acc0 = fma(d0_a, agx_ue4m3_to_f32(uint(d_pair0) & 0xFFu), acc0);
+            acc1 = fma(d1_a, agx_ue4m3_to_f32(uint(d_pair1) & 0xFFu), acc1);
 
             x0 = x_buf4.v[col4 + 4u];
             x1 = x_buf4.v[col4 + 5u];
@@ -349,8 +347,8 @@ void main() {
             d0_b += dot_e2m1_u32_f32x2(qs0.w, x0, x1);
             d1_b += dot_e2m1_u32_f32x2(qs1.w, x0, x1);
 
-            acc0 = fma(d0_b, sc0.y, acc0);
-            acc1 = fma(d1_b, sc1.y, acc1);
+            acc0 = fma(d0_b, agx_ue4m3_to_f32(uint(d_pair0) >> 8), acc0);
+            acc1 = fma(d1_b, agx_ue4m3_to_f32(uint(d_pair1) >> 8), acc1);
 #endif
         }
     }
@@ -408,10 +406,10 @@ void main() {
         const uint x_stride4   = pc.x_stride >> 2;
 
         for (uint tk = tk_start; tk < nb_k; tk += tk_step) {
-            const uint st_idx    = st_row_base + tk;
-            const uvec4 qs       = st_buf.st[st_idx].qs[l_idx];
-            const vec2  scales   = agx_ue4m3_pair_to_vec2(st_buf.st[st_idx].d[l_idx]);
-            const uint col4_base = (tk * 64u + kh * 32u) >> 2;
+            const uint     st_idx    = st_row_base + tk;
+            const uvec4    qs        = st_buf.st[st_idx].qs[l_idx];
+            const uint16_t dp        = st_buf.st[st_idx].d[l_idx];
+            const uint     col4_base = (tk * 64u + kh * 32u) >> 2;
 
 #if PREC_F32 == 0 && BATCH_M == 1
             f16vec4 hx0 = f16vec4(x_buf4.v[col4_base + 0u]);
@@ -420,7 +418,7 @@ void main() {
             hx0 = f16vec4(x_buf4.v[col4_base + 2u]);
             hx1 = f16vec4(x_buf4.v[col4_base + 3u]);
             d0 += dot_e2m1_u32_f16x2(qs.y, hx0, hx1);
-            acc[0] = fma(float(d0), scales.x, acc[0]);
+            acc[0] = fma(float(d0), agx_ue4m3_to_f32(uint(dp) & 0xFFu), acc[0]);
 
             hx0 = f16vec4(x_buf4.v[col4_base + 4u]);
             hx1 = f16vec4(x_buf4.v[col4_base + 5u]);
@@ -428,9 +426,10 @@ void main() {
             hx0 = f16vec4(x_buf4.v[col4_base + 6u]);
             hx1 = f16vec4(x_buf4.v[col4_base + 7u]);
             d1 += dot_e2m1_u32_f16x2(qs.w, hx0, hx1);
-            acc[0] = fma(float(d1), scales.y, acc[0]);
+            acc[0] = fma(float(d1), agx_ue4m3_to_f32(uint(dp) >> 8), acc[0]);
 
 #elif PREC_F32 == 0
+            const vec2 scales = agx_ue4m3_pair_to_vec2(dp);
             // Lean 1-row/lane 6-op SWAR2 + 2x-rate FP16 dot across BATCH_M=2..8 (0:0 spills!)
             for (uint w_i = 0u; w_i < 4u; ++w_i) {
                 f16vec4 hw0, hw1;
@@ -448,6 +447,7 @@ void main() {
             }
 
 #else
+            const vec2 scales = agx_ue4m3_pair_to_vec2(dp);
             // Exact FP32 path (`PREC_F32 == 1`)
             for (uint w_i = 0u; w_i < 4u; ++w_i) {
                 const uint  word = qs[w_i];

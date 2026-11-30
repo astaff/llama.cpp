@@ -432,8 +432,8 @@ layout(push_constant) uniform PushArgs {
 
 shared float sh_ms_sp[32][16]; // 2,048 B: WAR-free multi-seq rollback staging (p1[0..7], p2[0..7] per lane)
 
-void fwht128_in_reg(inout float reg[4], uint lane) {
-    const float sc = 0.08838834764831845;
+void fwht_in_reg(inout float reg[4], uint lane, bool is_64) {
+    const float sc = is_64 ? 0.125 : 0.08838834764831845;
     [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
     [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
         [[unroll]] for (uint k = 0u; k < 4u; ++k) {
@@ -444,23 +444,13 @@ void fwht128_in_reg(inout float reg[4], uint lane) {
     }
     float a0 = reg[0], a1 = reg[1], a2 = reg[2], a3 = reg[3];
     float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
-    reg[0] = b0 + b2; reg[1] = b1 + b3;
-    reg[2] = b0 - b2; reg[3] = b1 - b3;
-}
-
-void fwht64_in_reg(inout float reg[4], uint lane) {
-    const float sc = 0.125;
-    [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
-    [[unroll]] for (uint h = 1u; h < 32u; h <<= 1u) {
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            float a = reg[k];
-            float b = subgroupShuffleXor(a, h);
-            reg[k] = ((lane & h) == 0u) ? (a + b) : (b - a);
-        }
+    if (is_64) {
+        reg[0] = b0; reg[1] = b1;
+        reg[2] = b2; reg[3] = b3;
+    } else {
+        reg[0] = b0 + b2; reg[1] = b1 + b3;
+        reg[2] = b0 - b2; reg[3] = b1 - b3;
     }
-    float a0 = reg[0], a1 = reg[1], a2 = reg[2], a3 = reg[3];
-    reg[0] = a0 + a1; reg[1] = a0 - a1;
-    reg[2] = a2 + a3; reg[3] = a2 - a3;
 }
 
 void store_kv_head(uint64_t row_va, uint head, float reg[4], uint lane, bool is_q8) {
@@ -536,8 +526,7 @@ void main() {
                 sc *= 1.0 + Q_FLD(log_scale_alpha) * log(max(1.0, pos_p1 * Q_FLD(inv_log_floor)));
             }
             [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
-            if (fwht64_k)    fwht64_in_reg(reg, ln);
-            else if (fwht_k) fwht128_in_reg(reg, ln);
+            if (fwht64_k || fwht_k) fwht_in_reg(reg, ln, fwht64_k);
             const uint q_base = (tok * 24u + head) * 128u;
             [[unroll]] for (uint k = 0u; k < 4u; ++k) {
                 BufF32(q_out_va).v[q_base + k * 32u + ln] = reg[k];
@@ -587,7 +576,7 @@ void main() {
             float reg[4];
             float ss = 0.0;
             vec4 dw = (is_full && dyn_va != 0ul) ? ConstBufVec4(dyn_va).v[t * 8u + head] : vec4(0.0);
-            for (uint k = 0u; k < 4u; ++k) {
+            [[dont_unroll]] for (uint k = 0u; k < 4u; ++k) {
                 const uint ch = head * 128u + k * 32u + ln;
                 const uint64_t past_va = hist_cell_va + uint64_t((conv_ch_off + ch) * 3u) * 4ul;
                 float p0 = ConstBufF32(past_va).v[0];
@@ -611,8 +600,7 @@ void main() {
                 ? (qk_clip / max(sqrt(sum_sq), qk_clip))
                 : inversesqrt(sum_sq * (1.0 / 128.0) + rms_eps);
             [[unroll]] for (uint k = 0u; k < 4u; ++k) reg[k] *= sc;
-            if (do_fwht64)       fwht64_in_reg(reg, ln);
-            else if (do_fwht128) fwht128_in_reg(reg, ln);
+            if (do_fwht64 || do_fwht128) fwht_in_reg(reg, ln, do_fwht64);
 
             const uint64_t id_va = idxs_va + uint64_t(t) * uint64_t(ids_nb0_B);
             int64_t dst_row = ids_i64 ? ConstBufI64(id_va).v[0] : int64_t(ConstBufI32(id_va).v[0]);
@@ -627,16 +615,16 @@ void main() {
         if (sg == 0u && cell_va != 0ul) {
             if (multi_seq) {
                 // Multi-sequence (n_seqs == M, n_seq_tokens == 1): buffer all (p1, p2) before writing so arbitrary s_copy permutations are WAR-free!
-                for (uint k = 0u; k < 4u; ++k) {
+                [[dont_unroll]] for (uint k = 0u; k < 4u; ++k) {
                     const uint ch = head * 128u + k * 32u + ln;
-                    for (uint t = 0u; t < n_tok; ++t) {
+                    [[dont_unroll]] for (uint t = 0u; t < n_tok; ++t) {
                         const int sc_t = max(ConstBufI32(Q_FLD(s_copy_va)).v[t], 0);
                         const uint64_t past_va = Q_FLD(r_l_va) + uint64_t(sc_t) * uint64_t(r_nb1) * 4ul +
                                                  uint64_t((conv_ch_off + ch) * 3u) * 4ul;
                         sh_ms_sp[ln][t]      = ConstBufF32(past_va).v[1];
                         sh_ms_sp[ln][8u + t] = ConstBufF32(past_va).v[2];
                     }
-                    for (uint t = 0u; t < n_tok; ++t) {
+                    [[dont_unroll]] for (uint t = 0u; t < n_tok; ++t) {
                         const uint64_t dst_slot_va = cell_va +
                             uint64_t(t) * uint64_t(r_nb1) * 4ul +
                             uint64_t(ch * 3u) * 4ul;
@@ -648,13 +636,13 @@ void main() {
             } else {
                 const uint Kw        = min(Q_FLD(rollback_slots), n_tok);
                 const uint rb_stride = Q_FLD(rollback_stride_f32);
-                for (uint k = 0u; k < 4u; ++k) {
+                [[dont_unroll]] for (uint k = 0u; k < 4u; ++k) {
                     const uint ch = head * 128u + k * 32u + ln;
                     const uint64_t past_va = hist_cell0_va + uint64_t((conv_ch_off + ch) * 3u) * 4ul;
                     float p0 = ConstBufF32(past_va).v[0];
                     float p1 = ConstBufF32(past_va).v[1];
                     float p2 = ConstBufF32(past_va).v[2];
-                    for (uint w = 0u; w < Kw; ++w) {
+                    [[dont_unroll]] for (uint w = 0u; w < Kw; ++w) {
                         const uint slot  = (Kw - 1u) - w;
                         const uint t_end = (n_tok - Kw) + w;
                         const uint64_t dst_slot_va = cell_va +

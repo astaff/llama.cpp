@@ -780,27 +780,20 @@ void m1_compute_tile6_phase_a(uint buf, uint mv_g, uint lane, vec4 q,
         float m_blk = max(max(max(s0, s1), max(s2, s3)), max(s4, s5));
         float m_new = max(m, m_blk);
         float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-        float p0 = exp(s0 - m_new);
-        float p1 = exp(s1 - m_new);
-        float p2 = exp(s2 - m_new);
-        float p3 = exp(s3 - m_new);
-        float p4 = exp(s4 - m_new);
-        float p5 = exp(s5 - m_new);
-        o = o * alpha
-          + m1_unpack_v(sh_m1_v[buf][0][lane]) * p0
-          + m1_unpack_v(sh_m1_v[buf][1][lane]) * p1
-          + m1_unpack_v(sh_m1_v[buf][2][lane]) * p2
-          + m1_unpack_v(sh_m1_v[buf][3][lane]) * p3
-          + m1_unpack_v(sh_m1_v[buf][4][lane]) * p4
-          + m1_unpack_v(sh_m1_v[buf][5][lane]) * p5;
-        l = l * alpha + ((p0 + p1) + (p2 + p3) + (p4 + p5));
+        o *= alpha;
+        float l_add = 0.0f;
+        { float p = exp(s0 - m_new); o += m1_unpack_v(sh_m1_v[buf][0][lane]) * p; l_add += p; }
+        { float p = exp(s1 - m_new); o += m1_unpack_v(sh_m1_v[buf][1][lane]) * p; l_add += p; }
+        { float p = exp(s2 - m_new); o += m1_unpack_v(sh_m1_v[buf][2][lane]) * p; l_add += p; }
+        { float p = exp(s3 - m_new); o += m1_unpack_v(sh_m1_v[buf][3][lane]) * p; l_add += p; }
+        { float p = exp(s4 - m_new); o += m1_unpack_v(sh_m1_v[buf][4][lane]) * p; l_add += p; }
+        { float p = exp(s5 - m_new); o += m1_unpack_v(sh_m1_v[buf][5][lane]) * p; l_add += p; }
+        l = l * alpha + l_add;
         m = m_new;
     } else {
         const float mv_max = max(max(max(mv0, mv1), max(mv2, mv3)), max(mv4, mv5));
         if (mv_max > -1.0e29f) {
-            float s[6];
-            float m_blk = neg_inf;
-            [[unroll]] for (uint j = 0u; j < 6u; ++j) {
+            [[dont_unroll]] for (uint j = 0u; j < 6u; ++j) {
                 float mvj = sh_m1_mv[buf][mv_g][j];
                 if (mvj > -1.0e29f) {
                     float sj = subgroupAdd(dot(q, m1_unpack_k(sh_m1_k[buf][j][lane])));
@@ -808,26 +801,13 @@ void m1_compute_tile6_phase_a(uint buf, uint mv_g, uint lane, vec4 q,
                         sj = pc.logit_softcap * tanh(sj);
                     }
                     sj += mvj;
-                    s[j] = sj;
-                    m_blk = max(m_blk, sj);
-                } else {
-                    s[j] = neg_inf;
+                    float m_new = max(m, sj);
+                    float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
+                    float pj    = exp(sj - m_new);
+                    o = o * alpha + m1_unpack_v(sh_m1_v[buf][j][lane]) * pj;
+                    l = l * alpha + pj;
+                    m = m_new;
                 }
-            }
-            if (m_blk > -1.0e29f) {
-                float m_new = max(m, m_blk);
-                float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-                o *= alpha;
-                float l_add = 0.0f;
-                [[unroll]] for (uint j = 0u; j < 6u; ++j) {
-                    if (s[j] > -1.0e29f) {
-                        float pj = exp(s[j] - m_new);
-                        o += m1_unpack_v(sh_m1_v[buf][j][lane]) * pj;
-                        l_add += pj;
-                    }
-                }
-                l = l * alpha + l_add;
-                m = m_new;
             }
         }
     }
@@ -883,20 +863,15 @@ void m1_compute_tile6_inline_rel(uint buf, uint lane, vec4 q, float r_lane,
         float m_blk = max(max(max(s0, s1), max(s2, s3)), max(s4, s5));
         float m_new = max(m, m_blk);
         float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-        float p0 = exp(s0 - m_new);
-        float p1 = exp(s1 - m_new);
-        float p2 = exp(s2 - m_new);
-        float p3 = exp(s3 - m_new);
-        float p4 = exp(s4 - m_new);
-        float p5 = exp(s5 - m_new);
-        o = o * alpha
-          + m1_unpack_v(sh_m1_v[buf][0][lane]) * p0
-          + m1_unpack_v(sh_m1_v[buf][1][lane]) * p1
-          + m1_unpack_v(sh_m1_v[buf][2][lane]) * p2
-          + m1_unpack_v(sh_m1_v[buf][3][lane]) * p3
-          + m1_unpack_v(sh_m1_v[buf][4][lane]) * p4
-          + m1_unpack_v(sh_m1_v[buf][5][lane]) * p5;
-        l = l * alpha + ((p0 + p1) + (p2 + p3) + (p4 + p5));
+        o *= alpha;
+        float l_add = 0.0f;
+        { float p = exp(s0 - m_new); o += m1_unpack_v(sh_m1_v[buf][0][lane]) * p; l_add += p; }
+        { float p = exp(s1 - m_new); o += m1_unpack_v(sh_m1_v[buf][1][lane]) * p; l_add += p; }
+        { float p = exp(s2 - m_new); o += m1_unpack_v(sh_m1_v[buf][2][lane]) * p; l_add += p; }
+        { float p = exp(s3 - m_new); o += m1_unpack_v(sh_m1_v[buf][3][lane]) * p; l_add += p; }
+        { float p = exp(s4 - m_new); o += m1_unpack_v(sh_m1_v[buf][4][lane]) * p; l_add += p; }
+        { float p = exp(s5 - m_new); o += m1_unpack_v(sh_m1_v[buf][5][lane]) * p; l_add += p; }
+        l = l * alpha + l_add;
         m = m_new;
     } else {
         const float mv_max = max(max(max(mv0, mv1), max(mv2, mv3)), max(mv4, mv5));
@@ -1008,26 +983,18 @@ void main() {
 
         if (kv < k_end) {
             const uint n_rem = k_end - kv;
-            if (g < n_rem) {
-                const uint kv_a = kv + g;
-                const float mva = m1_load_shared_mask(kv_a, has_mask_f16, has_mask_f32);
-                if (lane == 0u) sh_m1_mv[buf][g] = mva;
-                if (mva > -1.0e29f) {
-                    int cp_a = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv_a];
-                    sh_m1_k[buf][g][lane]  = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_a, lane);
-                    sh_m1_v[buf][g][lane]  = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_a, lane);
-                    sh_m1_rb[buf][g][lane] = m1_load_inline_rb(pc.rel_table_va, bias_wt, bias_nb1, n_rel, pc.n_rel_extent, b_pos_q, cp_a, lane);
-                }
-            }
-            if (g + 3u < n_rem) {
-                const uint kv_b = kv + g + 3u;
-                const float mvb = m1_load_shared_mask(kv_b, has_mask_f16, has_mask_f32);
-                if (lane == 0u) sh_m1_mv[buf][g + 3u] = mvb;
-                if (mvb > -1.0e29f) {
-                    int cp_b = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv_b];
-                    sh_m1_k[buf][g + 3u][lane]  = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_b, lane);
-                    sh_m1_v[buf][g + 3u][lane]  = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_b, lane);
-                    sh_m1_rb[buf][g + 3u][lane] = m1_load_inline_rb(pc.rel_table_va, bias_wt, bias_nb1, n_rel, pc.n_rel_extent, b_pos_q, cp_b, lane);
+            [[dont_unroll]] for (uint p = 0u; p < 2u; ++p) {
+                const uint slot = g + p * 3u;
+                if (slot < n_rem) {
+                    const uint kv_i = kv + slot;
+                    const float mvi = m1_load_shared_mask(kv_i, has_mask_f16, has_mask_f32);
+                    if (lane == 0u) sh_m1_mv[buf][slot] = mvi;
+                    if (mvi > -1.0e29f) {
+                        int cp_i = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv_i];
+                        sh_m1_k[buf][slot][lane]  = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_i, lane);
+                        sh_m1_v[buf][slot][lane]  = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_i, lane);
+                        sh_m1_rb[buf][slot][lane] = m1_load_inline_rb(pc.rel_table_va, bias_wt, bias_nb1, n_rel, pc.n_rel_extent, b_pos_q, cp_i, lane);
+                    }
                 }
             }
             barrier();
@@ -1076,92 +1043,35 @@ void main() {
     }
 
     // ------------------------------------------------------------------------
-    // Phase A: Software-Pipelined Double-Buffered TK=6 Cooperative 1x-KV-Load
-    //   - Prefetches next tile (kv+6) from DRAM into regs WHILE computing current tile (kv)!
+    // Phase A: Lean Double-Buffered TK=6 Cooperative 1x-KV-Load (Wave 42: <= 52 GPR32 -> ActSG=32!)
+    //   - Single clean loop: zero duplicate prologue/epilogue, zero ka/kb/va/vb live across compute!
     //   - Skips ALL masked K/V DRAM loads on BOTH shared & per-head masks (d0 fastpath!)
-    //   - Covers 100% of SWA-1024, 100% of Global <=1024, and ~93% of Global 16k!
     // ------------------------------------------------------------------------
-    if (kv + 5u < k_phase_a_end) {
-        // Prologue: load first tile into buf=0
+    [[dont_unroll]] for (; kv + 5u < k_phase_a_end; kv += 6u) {
+        const uint kv_a = kv + g;
+        const uint kv_b = kv + g + 3u;
         bool load_a, load_b;
-        m1_load_mask_pair(buf, kv + g, kv + g + 3u, g, lane,
+        m1_load_mask_pair(buf, kv_a, kv_b, g, lane,
                           shared_mask, has_mask_f16, has_mask_f32,
                           mask_h0_va, pc.ext_mask_nb2, load_a, load_b);
-        if (load_a && load_b) {
-            M1_SH_K_T ka = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv + g,      lane);
-            M1_SH_K_T kb = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv + g + 3u, lane);
-            M1_SH_V_T va = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv + g,      lane);
-            M1_SH_V_T vb = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv + g + 3u, lane);
-            sh_m1_k[buf][g][lane]      = ka;
-            sh_m1_k[buf][g + 3u][lane] = kb;
-            sh_m1_v[buf][g][lane]      = va;
-            sh_m1_v[buf][g + 3u][lane] = vb;
-        } else {
-            if (load_a) {
-                sh_m1_k[buf][g][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv + g, lane);
-                sh_m1_v[buf][g][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv + g, lane);
-            }
-            if (load_b) {
-                sh_m1_k[buf][g + 3u][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv + g + 3u, lane);
-                sh_m1_v[buf][g + 3u][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv + g + 3u, lane);
-            }
+        if (load_a) {
+            sh_m1_k[buf][g][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_a, lane);
+            sh_m1_v[buf][g][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_a, lane);
+        }
+        if (load_b) {
+            sh_m1_k[buf][g + 3u][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_b, lane);
+            sh_m1_v[buf][g + 3u][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_b, lane);
         }
         barrier();
-
-        // Pipelined main loop: overlap DRAM load of (kv+6) with ALU compute of (kv)
-        for (; kv + 11u < k_phase_a_end; kv += 6u) {
-            const uint nbuf  = buf ^ 1u;
-            const uint nkv_a = kv + 6u + g;
-            const uint nkv_b = kv + 9u + g;
-            bool nload_a, nload_b;
-            m1_load_mask_pair(nbuf, nkv_a, nkv_b, g, lane,
-                              shared_mask, has_mask_f16, has_mask_f32,
-                              mask_h0_va, pc.ext_mask_nb2, nload_a, nload_b);
-
-            M1_SH_K_T ka, kb;
-            M1_SH_V_T va, vb;
-            if (nload_a && nload_b) {
-                ka = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, nkv_a, lane);
-                kb = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, nkv_b, lane);
-                va = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, nkv_a, lane);
-                vb = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, nkv_b, lane);
-            } else {
-                if (nload_a) {
-                    ka = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, nkv_a, lane);
-                    va = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, nkv_a, lane);
-                }
-                if (nload_b) {
-                    kb = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, nkv_b, lane);
-                    vb = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, nkv_b, lane);
-                }
-            }
-
-            // Compute current tile while next tile's DRAM loads are in flight!
-            m1_compute_tile6_phase_a(buf, mv_g, lane, q, has_softcap, neg_inf, m, l, o);
-
-            if (nload_a) {
-                sh_m1_k[nbuf][g][lane] = ka;
-                sh_m1_v[nbuf][g][lane] = va;
-            }
-            if (nload_b) {
-                sh_m1_k[nbuf][g + 3u][lane] = kb;
-                sh_m1_v[nbuf][g + 3u][lane] = vb;
-            }
-            barrier();
-            buf = nbuf;
-        }
-
-        // Epilogue: compute last prefetched Phase A tile
         m1_compute_tile6_phase_a(buf, mv_g, lane, q, has_softcap, neg_inf, m, l, o);
-        kv  += 6u;
         buf ^= 1u;
     }
 
     // ------------------------------------------------------------------------
-    // Phase B: Banded Rel-Bias TK=6 Cooperative 1x-KV-Load Loop
+    // Phase B: Banded Rel-Bias TK=6 Cooperative 1x-KV-Load Loop (Wave 42: lean online softmax!)
     //   - Runs ONLY on splits touching the newest rel_table_len keys!
     // ------------------------------------------------------------------------
-    for (; kv + 5u < k_end; kv += 6u) {
+    [[dont_unroll]] for (; kv + 5u < k_end; kv += 6u) {
         const uint kv_a = kv + g;
         const uint kv_b = kv + g + 3u;
         bool load_a, load_b;
@@ -1173,31 +1083,18 @@ void main() {
             sh_m1_cp[buf][g]      = pb_pos.d[pc.rel_cp_off + kv_a];
             sh_m1_cp[buf][g + 3u] = pb_pos.d[pc.rel_cp_off + kv_b];
         }
-        if (load_a && load_b) {
-            M1_SH_K_T ka = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_a, lane);
-            M1_SH_K_T kb = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_b, lane);
-            M1_SH_V_T va = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_a, lane);
-            M1_SH_V_T vb = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_b, lane);
-            sh_m1_k[buf][g][lane]      = ka;
-            sh_m1_k[buf][g + 3u][lane] = kb;
-            sh_m1_v[buf][g][lane]      = va;
-            sh_m1_v[buf][g + 3u][lane] = vb;
-        } else {
-            if (load_a) {
-                sh_m1_k[buf][g][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_a, lane);
-                sh_m1_v[buf][g][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_a, lane);
-            }
-            if (load_b) {
-                sh_m1_k[buf][g + 3u][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_b, lane);
-                sh_m1_v[buf][g + 3u][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_b, lane);
-            }
+        if (load_a) {
+            sh_m1_k[buf][g][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_a, lane);
+            sh_m1_v[buf][g][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_a, lane);
+        }
+        if (load_b) {
+            sh_m1_k[buf][g + 3u][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_b, lane);
+            sh_m1_v[buf][g + 3u][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_b, lane);
         }
         barrier();
 
-        float s[6];
-        float m_blk = neg_inf;
         BufF32 rt_buf = BufF32(b_rt_va);
-        [[unroll]] for (uint j = 0u; j < 6u; ++j) {
+        [[dont_unroll]] for (uint j = 0u; j < 6u; ++j) {
             float mvj = sh_m1_mv[buf][mv_g][j];
             if (mvj > -1.0e29f) {
                 float sj = subgroupAdd(dot(q, m1_unpack_k(sh_m1_k[buf][j][lane])));
@@ -1207,27 +1104,13 @@ void main() {
                 uint bd = uint(b_pos_q - sh_m1_cp[buf][j]);
                 float rbj = (bd < b_rel_lim) ? rt_buf.d[bd] : 0.0f;
                 sj += mvj + rbj;
-                s[j] = sj;
-                m_blk = max(m_blk, sj);
-            } else {
-                s[j] = neg_inf;
+                float m_new = max(m, sj);
+                float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
+                float pj    = exp(sj - m_new);
+                o = o * alpha + m1_unpack_v(sh_m1_v[buf][j][lane]) * pj;
+                l = l * alpha + pj;
+                m = m_new;
             }
-        }
-
-        if (m_blk > -1.0e29f) {
-            float m_new = max(m, m_blk);
-            float alpha = (m > -1.0e29f) ? exp(m - m_new) : 0.0f;
-            o *= alpha;
-            float l_add = 0.0f;
-            [[unroll]] for (uint j = 0u; j < 6u; ++j) {
-                if (s[j] > -1.0e29f) {
-                    float pj = exp(s[j] - m_new);
-                    o += m1_unpack_v(sh_m1_v[buf][j][lane]) * pj;
-                    l_add += pj;
-                }
-            }
-            l = l * alpha + l_add;
-            m = m_new;
         }
         buf ^= 1u;
     }
@@ -1237,30 +1120,20 @@ void main() {
     // ------------------------------------------------------------------------
     if (kv < k_end) {
         const uint n_rem = k_end - kv;
-        if (g < n_rem) {
-            const uint kv_a = kv + g;
-            bool load_a = m1_load_mask_single(buf, g, kv_a, lane,
-                                              shared_mask, has_mask_f16, has_mask_f32,
-                                              mask_h0_va, pc.ext_mask_nb2);
-            if (has_banded && lane == 0u) {
-                sh_m1_cp[buf][g] = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv_a];
-            }
-            if (load_a) {
-                sh_m1_k[buf][g][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_a, lane);
-                sh_m1_v[buf][g][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_a, lane);
-            }
-        }
-        if (g + 3u < n_rem) {
-            const uint kv_b = kv + g + 3u;
-            bool load_b = m1_load_mask_single(buf, g + 3u, kv_b, lane,
-                                              shared_mask, has_mask_f16, has_mask_f32,
-                                              mask_h0_va, pc.ext_mask_nb2);
-            if (has_banded && lane == 0u) {
-                sh_m1_cp[buf][g + 3u] = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv_b];
-            }
-            if (load_b) {
-                sh_m1_k[buf][g + 3u][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_b, lane);
-                sh_m1_v[buf][g + 3u][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_b, lane);
+        [[dont_unroll]] for (uint p = 0u; p < 2u; ++p) {
+            const uint slot = g + p * 3u;
+            if (slot < n_rem) {
+                const uint kv_i = kv + slot;
+                bool load_i = m1_load_mask_single(buf, slot, kv_i, lane,
+                                                  shared_mask, has_mask_f16, has_mask_f32,
+                                                  mask_h0_va, pc.ext_mask_nb2);
+                if (has_banded && lane == 0u) {
+                    sh_m1_cp[buf][slot] = BufI32(pc.rel_pos_pack_va).d[pc.rel_cp_off + kv_i];
+                }
+                if (load_i) {
+                    sh_m1_k[buf][slot][lane] = m1_load_ext_k_packed(k_head_va, pc.ext_k_nb1, kv_i, lane);
+                    sh_m1_v[buf][slot][lane] = m1_load_ext_v_packed(v_head_va, pc.ext_v_nb1, kv_i, lane);
+                }
             }
         }
         barrier();
@@ -2736,7 +2609,7 @@ void main() {
     // 1. Load Q[q0..q0+15, h_q, 0..127] * kq_scale -> XOR-swizzled sh_q[d * 16 + (ql ^ ((d&4)<<1))]
     const bool q_is_f16 = (pc.flags & FLAG_Q_F16) != 0u;
     const float q_sc = pc.kq_scale;
-    for (uint idx = tid; idx < PF_BR * 32u; idx += 256u) {
+    [[dont_unroll]] for (uint idx = tid; idx < PF_BR * 32u; idx += 256u) {
         const uint ql = idx >> 5u;
         const uint d4 = (idx & 31u) << 2u;
         f16vec4 qv = f16vec4(float16_t(0.0));
@@ -2778,7 +2651,7 @@ void main() {
     int q_pmin = 1073741824;
     int q_pmax = -1073741824;
     if (has_banded) {
-        for (uint r = 0u; r < PF_BR; ++r) {
+        [[dont_unroll]] for (uint r = 0u; r < PF_BR; ++r) {
             if (q0 + r < pc.n_tokens) {
                 int p = sh_q_pos[r];
                 q_pmin = min(q_pmin, p);
@@ -3154,7 +3027,7 @@ void main() {
     // 1. Load Q[wg_t0..+m_act, h_kv*gqa..+gqa, 0..127] * kq_scale -> sh4_q
     const bool q_is_f16 = (pc.flags & FLAG_Q_F16) != 0u;
     const float q_sc    = pc.kq_scale;
-    for (uint idx = tid; idx < PF4_BR_U * 32u; idx += 256u) {
+    [[dont_unroll]] for (uint idx = tid; idx < PF4_BR_U * 32u; idx += 256u) {
         const uint ql = idx >> 5u;
         const uint d4 = (idx & 31u) << 2u;
         f16vec4 qv = f16vec4(float16_t(0.0));
@@ -3190,7 +3063,7 @@ void main() {
     int q_pmin = 1073741824;
     int q_pmax = -1073741824;
     if (has_banded) {
-        for (uint r = 0u; r < n_q_wg; ++r) {
+        [[dont_unroll]] for (uint r = 0u; r < n_q_wg; ++r) {
             int p = sh4_q_pos[r];
             q_pmin = min(q_pmin, p);
             q_pmax = max(q_pmax, p);

@@ -329,7 +329,7 @@ void main() {
         BufVec4R sb = BufVec4R(src_va);
         BufVec4W db = BufVec4W(dst_va);
         float ss = 0.0;
-        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+        [[dont_unroll]] for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
             vec4 v = sb.v[i4];
             uint b = i4 << 2u;
             sh_cur[b + 0u] = v.x;
@@ -339,7 +339,7 @@ void main() {
             ss += dot(v, v);
         }
         float rms = inversesqrt(wg_sum1_512(ss, sg, ln) * inv_D + 1e-6);
-        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+        [[dont_unroll]] for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
             uint b = i4 << 2u;
             db.v[i4] = vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]) * rms;
         }
@@ -368,7 +368,7 @@ void main() {
         ConstBufVec4   cwb          = ConstBufVec4(D_FLD(desc_va, attn_post_conv_w_va));
         BufF32W        out_b        = BufF32W(D_FLD(desc_va, ffn_inp_va) + tok_B);
 
-        for (uint ch = tid; ch < D; ch += LOCAL_X) {
+        [[dont_unroll]] for (uint ch = tid; ch < D; ch += LOCAL_X) {
             float p0 = 0.0, p1 = 0.0, p2 = 0.0;
             if (need_past) {
                 BufF32R pb = BufF32R(hist_cell_va + uint64_t((2048u + ch) * 3u) * 4ul);
@@ -480,10 +480,10 @@ void main() {
     float ss_y = 0.0;
     {
         BufVec4W db = BufVec4W(D_FLD(desc_va, post_attn_mix_out_va) + tok_B);
-        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+        [[dont_unroll]] for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
             uint b  = i4 << 2u;
             vec4 yv = wb * vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]);
-            for (uint s = 0u; s < B; ++s) {
+            [[dont_unroll]] for (uint s = 0u; s < B; ++s) {
                 yv += sh_prob[s] * BufVec4R(sh_bva[s]).v[i4];
             }
             sh_cur[b + 0u] = yv.x;
@@ -507,7 +507,7 @@ void main() {
     {
         float    rms_c = inversesqrt(wg_sum1_512(ss_y, sg, ln) * inv_D + 1e-6);
         BufVec4W cb0   = BufVec4W(D_FLD(desc_va, ctrl_cat_va)[0] + uint64_t(tok * 2u * D) * 4ul);
-        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+        [[dont_unroll]] for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
             uint b = i4 << 2u;
             cb0.v[i4] = vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]) * rms_c;
         }
@@ -519,7 +519,7 @@ void main() {
         ConstBufVec4   nw       = ConstBufVec4(D_FLD(desc_va, ffn_norm_w_va));
         const uint64_t f16_base = D_FLD(desc_va, next_mix_f16_va)[0];
         BufF16Vec4W    fb       = BufF16Vec4W(f16_base + uint64_t(tok * D) * 2ul);
-        for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
+        [[dont_unroll]] for (uint i4 = tid; i4 < D4; i4 += LOCAL_X) {
             uint b  = i4 << 2u;
             vec4 ov = (vec4(sh_cur[b], sh_cur[b + 1u], sh_cur[b + 2u], sh_cur[b + 3u]) * rms) * nw.v[i4];
             db.v[i4] = ov;
