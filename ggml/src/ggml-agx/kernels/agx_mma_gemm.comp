@@ -58,6 +58,10 @@
 #define BATCH_Z1 1
 #endif
 
+#ifndef W46_BF16_F32_FAST
+#define W46_BF16_F32_FAST 0
+#endif
+
 #define PF_T0_64X32 (TILE_MODE == 0 && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2))
 #define M8_DIRECT   ((TILE_MODE == 3 || TILE_MODE == 4) && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2))
 
@@ -1052,6 +1056,141 @@ void main() {
         }
     }
 
+  #elif W46_BF16_F32_FAST == 1 && (WEIGHT_MODE == 6 || WEIGHT_MODE == 8)
+    // Wave 46: Hoisted row VAs + pre-barrier W loads for BF16/F32 (0-ULP bit-exact PREC_F32!)
+    const bool fast_w_ok = x_vec4_ok && ((pc.K & (TILE_K - 1u)) == 0u) &&
+                           ((WEIGHT_MODE == 6) ? ((w_base & 3ul) == 0ul) : ((w_base & 7ul) == 0ul));
+    if (fast_w_ok) {
+        const uint64_t elem_B = (WEIGHT_MODE == 6) ? 2ul : 4ul;
+        uint64_t w_rva[SG_TILES_N];
+        bool     w_ok[SG_TILES_N];
+        [[unroll]] for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+            const uint gn = sg_n0 + in_t * 8u + lr;
+            w_ok[in_t]  = (gn < pc.N);
+            w_rva[in_t] = w_base + uint64_t(min(gn, pc.N - 1u)) * uint64_t(pc.K) * elem_B;
+        }
+        uint buf_idx = 0u;
+        for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
+            const uint sh_off = buf_idx * SH_X_SLAB;
+            const uint kb4    = k_base >> 2u;
+            [[unroll]] for (uint s = 0u; s < X_VEC4_PER_T; ++s) {
+                MAT_VEC4 xv = (gm0 + s * X_ROWS_STEP < pc.M)
+                    ? MAT_VEC4(x_buf4.v[x_off0 + s * x_step_s + kb4])
+                    : MAT_VEC4(MAT_T(0.0));
+                store_x_vec4_to_sh_T(sh_off, sh_dst0 + s * X_ROWS_STEP, xv);
+            }
+    #if WEIGHT_MODE == 6
+            uvec4 w_pk[SG_TILES_N];
+            const uint k2_base = (k_base + lc0) >> 1u;
+            [[unroll]] for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                if (w_ok[in_t]) {
+                    AgxBufU32R wb = AgxBufU32R(w_rva[in_t]);
+                    w_pk[in_t] = uvec4(wb.v[k2_base + 0u], wb.v[k2_base + 4u],
+                                       wb.v[k2_base + 8u], wb.v[k2_base + 12u]);
+                } else {
+                    w_pk[in_t] = uvec4(0u);
+                }
+            }
+            barrier();
+            [[unroll]] for (uint ks_i = 0u; ks_i < 4u; ++ks_i) {
+                coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> matA[SG_TILES_N];
+                [[unroll]] for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                    const uint p = w_pk[in_t][ks_i];
+                    const float v0 = uintBitsToFloat((p & 0xFFFFu) << 16u);
+                    const float v1 = uintBitsToFloat(p & 0xFFFF0000u);
+                    matA[in_t] = coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>(MAT_T(0.0));
+                    matA[in_t][0] = MAT_T(v0);
+                    matA[in_t][1] = MAT_T(v1);
+                }
+                const uint ks_row_off = sh_off + (ks_i * 8u) * SH_X_STRIDE + sg_m_off;
+                [[unroll]] for (uint im_t = 0u; im_t < SG_TILES_M; ++im_t) {
+                    coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> matB;
+                    coopMatLoad(matB, sh_x, ks_row_off + im_t * 8u, SH_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                        acc[in_t][im_t] = coopMatMulAdd(matA[in_t], matB, acc[in_t][im_t]);
+                    }
+                }
+            }
+    #else // WEIGHT_MODE == 8 (F32)
+            vec2 w_v0[SG_TILES_N], w_v1[SG_TILES_N], w_v2[SG_TILES_N], w_v3[SG_TILES_N];
+            const uint k2_base = (k_base + lc0) >> 1u;
+            [[unroll]] for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                if (w_ok[in_t]) {
+                    AgxBufVec2W8R wb = AgxBufVec2W8R(w_rva[in_t]);
+                    w_v0[in_t] = wb.v[k2_base +  0u];
+                    w_v1[in_t] = wb.v[k2_base +  4u];
+                    w_v2[in_t] = wb.v[k2_base +  8u];
+                    w_v3[in_t] = wb.v[k2_base + 12u];
+                } else {
+                    w_v0[in_t] = vec2(0.0f);
+                    w_v1[in_t] = vec2(0.0f);
+                    w_v2[in_t] = vec2(0.0f);
+                    w_v3[in_t] = vec2(0.0f);
+                }
+            }
+            barrier();
+            [[unroll]] for (uint ks_i = 0u; ks_i < 4u; ++ks_i) {
+                coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> matA[SG_TILES_N];
+                [[unroll]] for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                    const vec2 wp = (ks_i == 0u) ? w_v0[in_t]
+                                  : (ks_i == 1u) ? w_v1[in_t]
+                                  : (ks_i == 2u) ? w_v2[in_t]
+                                                 : w_v3[in_t];
+                    matA[in_t] = coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>(MAT_T(0.0));
+                    matA[in_t][0] = MAT_T(wp.x);
+                    matA[in_t][1] = MAT_T(wp.y);
+                }
+                const uint ks_row_off = sh_off + (ks_i * 8u) * SH_X_STRIDE + sg_m_off;
+                [[unroll]] for (uint im_t = 0u; im_t < SG_TILES_M; ++im_t) {
+                    coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> matB;
+                    coopMatLoad(matB, sh_x, ks_row_off + im_t * 8u, SH_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                        acc[in_t][im_t] = coopMatMulAdd(matA[in_t], matB, acc[in_t][im_t]);
+                    }
+                }
+            }
+    #endif
+            buf_idx ^= 1u;
+        }
+    } else {
+        uint buf_idx = 0u;
+        for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
+            const uint sh_off = buf_idx * SH_X_SLAB;
+            if (x_vec4_ok && (k_base + TILE_K <= pc.K)) {
+                const uint kb4 = k_base >> 2;
+                for (uint s = 0u; s < X_VEC4_PER_T; ++s) {
+                    MAT_VEC4 xv = (gm0 + s * X_ROWS_STEP < pc.M)
+                        ? MAT_VEC4(x_buf4.v[x_off0 + s * x_step_s + kb4])
+                        : MAT_VEC4(MAT_T(0.0));
+                    store_x_vec4_to_sh_T(sh_off, sh_dst0 + s * X_ROWS_STEP, xv);
+                }
+            } else {
+                load_sh_x_scalar_T(AgxBufF32R(x_base), tid, wg_m0, sh_off, k_base);
+            }
+            barrier();
+
+            for (uint ks = 0u; ks < TILE_K; ks += 8u) {
+                coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> matA[SG_TILES_N];
+                for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                    const uint gn = sg_n0 + in_t * 8u + lr;
+                    const uint gk = k_base + ks + lc0;
+                    const MAT_VEC2 wp = load_w_pair(w_base, gn, gk);
+                    matA[in_t] = coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>(MAT_T(0.0));
+                    matA[in_t][0] = wp.x;
+                    matA[in_t][1] = wp.y;
+                }
+                const uint ks_row_off = sh_off + ks * SH_X_STRIDE + sg_m_off;
+                for (uint im_t = 0u; im_t < SG_TILES_M; ++im_t) {
+                    coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> matB;
+                    coopMatLoad(matB, sh_x, ks_row_off + im_t * 8u, SH_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                        acc[in_t][im_t] = coopMatMulAdd(matA[in_t], matB, acc[in_t][im_t]);
+                    }
+                }
+            }
+            buf_idx ^= 1u;
+        }
+    }
   #else
     uint buf_idx = 0u;
     for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {

@@ -234,6 +234,15 @@ static const agx_kernel * get_or_compile_q8_mxfp8_vecmat(agx_backend_context * c
     return k;
 }
 
+static uint32_t agx_w46_pp_gemm_mask() {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * v = std::getenv("GGML_AGX_W46_PP");
+        if (!v || !*v) return 0xAu;
+        return static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+    }();
+    return mask;
+}
+
 static const agx_kernel * get_or_compile_mma_gemm(agx_backend_context * ctx,
                                                   agx_weight_layout     layout,
                                                   uint32_t              tile_mode,
@@ -253,6 +262,9 @@ static const agx_kernel * get_or_compile_mma_gemm(agx_backend_context * ctx,
     const bool eff_f16     = x_is_f16    && pf_t0;
     const bool eff_k64     = k_aligned64 && pf_t0;
     const bool eff_bz1     = batch_z1    && (pf_t0 || m8_direct);
+    const bool w46_bf_fast = !pf_t0 && !m8_direct &&
+                             (layout == AGX_WEIGHT_BF16 || layout == AGX_WEIGHT_F32) &&
+                             ((agx_w46_pp_gemm_mask() & 0x2u) != 0u);
 
     char name[96];
     if (pf_t0) {
@@ -264,8 +276,9 @@ static const agx_kernel * get_or_compile_mma_gemm(agx_backend_context * ctx,
         std::snprintf(name, sizeof(name), "agx_mma_gemm_w13_w%u_t%u_z%u",
                       static_cast<uint32_t>(layout), tile_mode, eff_bz1 ? 1u : 0u);
     } else {
-        std::snprintf(name, sizeof(name), "agx_mma_gemm_w%u_t%u_p%u_a0",
-                      static_cast<uint32_t>(layout), tile_mode, prec_f32 ? 1u : 0u);
+        std::snprintf(name, sizeof(name), "agx_mma_gemm_w%u_t%u_p%u_a0%s",
+                      static_cast<uint32_t>(layout), tile_mode, prec_f32 ? 1u : 0u,
+                      w46_bf_fast ? "_w46b" : "");
     }
     auto it = st->cache.find(name);
     if (it != st->cache.end()) {
@@ -283,6 +296,8 @@ static const agx_kernel * get_or_compile_mma_gemm(agx_backend_context * ctx,
         opts.defines.push_back(std::string("BATCH_Z1=") + (eff_bz1 ? "1" : "0"));
     } else if (m8_direct) {
         opts.defines.push_back(std::string("BATCH_Z1=") + (eff_bz1 ? "1" : "0"));
+    } else if (w46_bf_fast) {
+        opts.defines.push_back("W46_BF16_F32_FAST=1");
     }
     opts.push_constant_bytes = sizeof(agx_gemm_push_args);
     opts.is_hot_kernel       = true;
@@ -482,9 +497,16 @@ bool agx_gemm_dispatch(agx_backend_context * ctx,
         }
         const uint32_t gx = (desc.N + wg_n - 1u) / wg_n;
         const uint32_t gy = (desc.M + wg_m - 1u) / wg_m;
-        // 2D WG L2/SLC tile swizzle via pc._pad (4-row M-strips along N for large grids).
+        // 2D WG L2/SLC tile swizzle via pc._pad (8-row / 16-row M-strips under W46 bits 2/3 for SLC W reuse).
         if (pf_t0 && gx >= 32u && gy >= 8u) {
-            pc._pad = 4u;
+            const uint32_t w46_m = agx_w46_pp_gemm_mask();
+            if ((w46_m & 0x8u) != 0u && gy >= 32u) {
+                pc._pad = 16u;
+            } else if ((w46_m & 0x4u) != 0u && gy >= 16u) {
+                pc._pad = 8u;
+            } else {
+                pc._pad = 4u;
+            }
         }
         const bool ok = agx_cdm_dispatch(stream, k, gx, gy, batch_z, &pc, sizeof(pc), desc.post_barrier);
         if (ok && use_f16) {
