@@ -1637,6 +1637,44 @@ static bool moe_m8_grp_enabled(uint32_t n_tokens) {
     return ((agx_w50_m48_mask() & 0x04u) != 0u) && (n_tokens >= 6u && n_tokens <= 8u);
 }
 
+bool agx_moe_prepare_m8_grp(agx_moe_runner *      r,
+                            uint32_t              n_tokens,
+                            uint32_t              n_embd,
+                            uint32_t              n_ff,
+                            uint32_t              top_k,
+                            agx_weight_layout     gate_up_layout,
+                            agx_weight_layout     down_layout,
+                            agx_moe_m8_grp_meta * out_meta) {
+    if (!r || !out_meta || !moe_m8_grp_enabled(n_tokens) ||
+        n_tokens < 2u || n_tokens > 8u || (n_embd & 3u) != 0u) {
+        return false;
+    }
+    const bool is_repacked_gu = (gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED ||
+                                 gate_up_layout == AGX_WEIGHT_Q8_0_REPACKED);
+    const bool is_repacked_dn = (down_layout == AGX_WEIGHT_NVFP4_REPACKED ||
+                                 down_layout == AGX_WEIGHT_Q8_0_REPACKED);
+    if (!is_repacked_gu || !is_repacked_dn) {
+        return false;
+    }
+    const size_t total_assigns = static_cast<size_t>(n_tokens) * top_k;
+    if (total_assigns > 64u) {
+        return false;
+    }
+    if (!ensure_meta_bo(r, 512u) || !ensure_down_bo(r, std::max<size_t>(total_assigns, 64u), n_embd, false)) {
+        return false;
+    }
+    const uint32_t gu_pairs_wg = (gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 16u : 8u;
+    const uint32_t dn_rows_wg  = (down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 16u : 8u;
+    out_meta->header_va  = r->meta_bo->gpu_va;
+    out_meta->groups_va  = r->meta_bo->gpu_va + r->off_vecmat_buckets;
+    out_meta->down_bo_va = r->down_bo->gpu_va;
+    out_meta->gu_grid_z  = (n_ff   + gu_pairs_wg - 1u) / gu_pairs_wg;
+    out_meta->dn_grid_z  = (n_embd + dn_rows_wg  - 1u) / dn_rows_wg;
+    out_meta->s5_lx      = (gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
+    out_meta->s6_lx      = (down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
+    return true;
+}
+
 static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
                                     agx_cdm_stream *           stream,
                                     const agx_moe_stage_args & args,
@@ -1683,29 +1721,34 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
     const uint32_t s5_lx       = (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
     const uint32_t s6_lx       = (args.down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
 
-    // 1. 1-WG (32T) unique-expert grouping -> SLC groups[n_uniq] + indirect grids
-    agx_push_moe_group_m8 pg = {};
-    pg.topk_ids_va    = args.topk_ids_va;
-    pg.header_va      = base_va;
-    pg.groups_va      = groups_va;
-    pg.n_tokens       = args.n_tokens;
-    pg.top_k          = args.top_k;
-    pg.n_expert       = args.n_expert;
-    pg.ids_row_stride = ids_stride;
-    pg.gu_grid_z      = gu_grid_z;
-    pg.dn_grid_z      = dn_grid_z;
-    pg.s5_lx          = s5_lx;
-    pg.s6_lx          = s6_lx;
-    if (!agx_cdm_dispatch(stream, k_grp, 1u, 1u, 1u, &pg, sizeof(pg), AGX_BARRIER_STRONG_USC)) {
-        *out_ok = false;
-        return true;
-    }
-    if (r->mk_prof) {
-        r->mk_prof->mode = "grp";
-        if (!agx_moe_prof_flush(stream, &r->mk_prof->grp_ns)) {
+    // 1. 1-WG (32T/64T) unique-expert grouping -> SLC groups[n_uniq] + indirect grids
+    //    Wave 61: skipped when hm3_rtr last-WG epilogue already precomputed meta_bo!
+    if (!args.grp_precomputed) {
+        agx_push_moe_group_m8 pg = {};
+        pg.topk_ids_va    = args.topk_ids_va;
+        pg.header_va      = base_va;
+        pg.groups_va      = groups_va;
+        pg.n_tokens       = args.n_tokens;
+        pg.top_k          = args.top_k;
+        pg.n_expert       = args.n_expert;
+        pg.ids_row_stride = ids_stride;
+        pg.gu_grid_z      = gu_grid_z;
+        pg.dn_grid_z      = dn_grid_z;
+        pg.s5_lx          = s5_lx;
+        pg.s6_lx          = s6_lx;
+        if (!agx_cdm_dispatch(stream, k_grp, 1u, 1u, 1u, &pg, sizeof(pg), AGX_BARRIER_STRONG_USC)) {
             *out_ok = false;
             return true;
         }
+        if (r->mk_prof) {
+            r->mk_prof->mode = "grp";
+            if (!agx_moe_prof_flush(stream, &r->mk_prof->grp_ns)) {
+                *out_ok = false;
+                return true;
+            }
+        }
+    } else if (r->mk_prof) {
+        r->mk_prof->mode = "grp";
     }
 
     uint32_t act_flags = AGX_MOE_FLAG_INTER_F16;
@@ -1759,15 +1802,22 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
     p_dn.flags            = AGX_MOE_FLAG_X_F16;
     p_dn.ids_row_stride   = ids_stride;
     p_dn.w_scale_va       = args.down_scale_va;
+    const agx_barrier_mode dn_bar = args.skip_down_reduce ? post_barrier : AGX_BARRIER_STRONG_USC;
     if (!agx_cdm_dispatch_indirect(
             stream, k_dn,
             base_va + offsetof(agx_moe_bucket_header, grid_down_vecmat),
-            &p_dn, sizeof(p_dn), AGX_BARRIER_STRONG_USC)) {
+            &p_dn, sizeof(p_dn), dn_bar)) {
         *out_ok = false;
         return true;
     }
     if (r->mk_prof && !agx_moe_prof_flush(stream, &r->mk_prof->s6_ns)) {
         *out_ok = false;
+        return true;
+    }
+
+    if (args.skip_down_reduce) {
+        moe_exit_record(r, stream);
+        *out_ok = true;
         return true;
     }
 

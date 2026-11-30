@@ -37,6 +37,7 @@ static const char * const k_agx_w56_hm3_s3_rtr_top8_m28_glsl = R"GLSL(#version 4
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
@@ -47,6 +48,22 @@ static const char * const k_agx_w56_hm3_s3_rtr_top8_m28_glsl = R"GLSL(#version 4
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+struct AgxIndirectGrid {
+    uint global_x;
+    uint global_y;
+    uint global_z;
+    uint local_x;
+    uint local_y;
+    uint local_z;
+};
+
+struct AgxMoeM8Group {
+    uint expert_id;
+    uint count;
+    uint slots_lo;
+    uint slots_hi;
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer ConstBufVec4  { vec4  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer ConstBufUvec2 { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer ConstBufF32   { float v[]; };
@@ -55,6 +72,19 @@ layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer B
 layout(buffer_reference, scalar, buffer_reference_align = 4)  writeonly buffer BufI32W       { int   v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  coherent  buffer CohBufF32     { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  coherent  buffer CohBufU32     { uint  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer BufGrpW       { AgxMoeM8Group g[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 128) writeonly buffer BufHdrW {
+    uint n_active_experts;
+    uint n_vecmat_buckets;
+    uint n_gemm_tiles;
+    uint total_assignments;
+    uint n_tokens;
+    uint top_k;
+    uint n_expert;
+    uint n_skipped;
+    AgxIndirectGrid grid_s5;
+    AgxIndirectGrid grid_s6;
+};
 
 struct W5PassDesc {
     uint64_t x_q_va; uint64_t x_k_va; uint64_t x_v_va;
@@ -91,7 +121,10 @@ struct W5PassDesc {
     float rms_eps; float log_scale_alpha; float inv_log_floor; float router_norm_eps;
     float router_w_scale; float situ_beta; float situ_linear_beta; uint sink_proj_row_B;
     uint n_tokens; uint rollback_slots; uint rollback_stride_f32; uint rel_qp_off;
-    uint64_t next_mix_f16_va[3]; uint reserved[18];
+    uint64_t next_mix_f16_va[3];
+    uint64_t moe_grp_header_va; uint64_t moe_grp_groups_va; uint64_t moe_down_bo_va;
+    uint moe_gu_grid_z; uint moe_dn_grid_z; uint moe_s5_lx; uint moe_s6_lx;
+    uint reserved[8];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W5PassDescBuf { W5PassDesc d; };
@@ -115,6 +148,8 @@ vec4 decode_bf16_uvec2(uvec2 p) {
 
 shared float sh_red[2][BATCH_M][4];
 shared uint  sh_is_last;
+shared int   sh_e[64];
+shared uint  sh_n0;
 
 void main() {
     const uint wg      = gl_WorkGroupID.x;
@@ -293,6 +328,86 @@ void main() {
             const float w_sc  = D_FLD(desc_va, router_w_scale);
             BufI32W(D_FLD(desc_va, router_topk_va)   + uint64_t(sg * 8u) * 4ul).v[ln] = my_out_i;
             BufF32W(D_FLD(desc_va, router_topk_w_va) + uint64_t(sg * 8u) * 4ul).v[ln] = (my_out_p * inv_s) * w_sc;
+            sh_e[sg * 8u + ln] = (my_out_i >= 0 && uint(my_out_i) < n_exp) ? my_out_i : -1;
+        }
+    }
+
+    // Wave 61: Optional fused moe_group_m8 epilogue (-48 dispatches, -48 STRONG_USC!)
+    const uint64_t hdr_va = D_FLD(desc_va, moe_grp_header_va);
+    if (hdr_va != 0ul) {
+        const uint n_slots = n_tok * 8u;
+        if (tid < 64u && tid >= n_slots) {
+            sh_e[tid] = -1;
+        }
+        barrier();
+
+        int  e         = -1;
+        bool is_leader = false;
+        uint cnt       = 1u;
+        uint sl_lo     = tid;
+        if (tid < 64u) {
+            e = sh_e[tid];
+            uint rank = 0u;
+            if (e >= 0) {
+                const uint t4 = tid & ~3u;
+                for (uint j = 0u; j < t4; j += 4u) {
+                    rank += uint(sh_e[j + 0u] == e) + uint(sh_e[j + 1u] == e)
+                          + uint(sh_e[j + 2u] == e) + uint(sh_e[j + 3u] == e);
+                }
+                for (uint j = t4; j < tid; ++j) {
+                    rank += uint(sh_e[j] == e);
+                }
+            }
+            is_leader = (e >= 0) && ((rank & 3u) == 0u);
+            uint last_sl = tid;
+            if (is_leader) {
+                for (uint j = tid + 1u; j < n_slots && cnt < 4u; ++j) {
+                    if (sh_e[j] == e) {
+                        sl_lo  |= (j << (cnt * 8u));
+                        last_sl = j;
+                        ++cnt;
+                    }
+                }
+                if (cnt == 1u) {
+                    sl_lo |= (last_sl << 8u) | (last_sl << 16u) | (last_sl << 24u);
+                } else if (cnt == 2u) {
+                    sl_lo |= (last_sl << 16u) | (last_sl << 24u);
+                } else if (cnt == 3u) {
+                    sl_lo |= (last_sl << 24u);
+                }
+            }
+        }
+        const uvec4 bal   = subgroupBallot(is_leader);
+        const uint  sg_c  = subgroupBallotBitCount(bal);
+        const uint  sg_ex = subgroupBallotExclusiveBitCount(bal);
+        if (sg == 0u && ln == 0u) {
+            sh_n0 = sg_c;
+        }
+        barrier();
+
+        if (tid < 64u) {
+            const uint n0     = sh_n0;
+            const uint my_idx = (sg == 0u) ? sg_ex : (n0 + sg_ex);
+            if (is_leader) {
+                BufGrpW(D_FLD(desc_va, moe_grp_groups_va)).g[my_idx] = AgxMoeM8Group(uint(e), cnt, sl_lo, 0u);
+            }
+            if (sg == 1u && ln == 0u) {
+                const uint n_uniq = n0 + sg_c;
+                BufHdrW hdr = BufHdrW(hdr_va);
+                hdr.n_active_experts = n_uniq;
+                hdr.n_tokens         = n_tok;
+                hdr.top_k            = 8u;
+                hdr.n_expert         = n_exp;
+                const uint safe_n = max(n_uniq, 1u);
+                const uint gu_gz  = D_FLD(desc_va, moe_gu_grid_z);
+                const uint dn_gz  = D_FLD(desc_va, moe_dn_grid_z);
+                const uint s5_lx  = D_FLD(desc_va, moe_s5_lx);
+                const uint s6_lx  = D_FLD(desc_va, moe_s6_lx);
+                const uint gz_s5  = (n_uniq > 0u) ? gu_gz : 1u;
+                const uint gz_s6  = (n_uniq > 0u) ? dn_gz : 1u;
+                hdr.grid_s5 = AgxIndirectGrid(safe_n * s5_lx, 1u, gz_s5, s5_lx, 1u, 1u);
+                hdr.grid_s6 = AgxIndirectGrid(safe_n * s6_lx, 1u, gz_s6, s6_lx, 1u, 1u);
+            }
         }
     }
 }
@@ -350,7 +465,10 @@ struct W5PassDesc {
     float rms_eps; float log_scale_alpha; float inv_log_floor; float router_norm_eps;
     float router_w_scale; float situ_beta; float situ_linear_beta; uint sink_proj_row_B;
     uint n_tokens; uint rollback_slots; uint rollback_stride_f32; uint rel_qp_off;
-    uint64_t next_mix_f16_va[3]; uint reserved[18];
+    uint64_t next_mix_f16_va[3];
+    uint64_t moe_grp_header_va; uint64_t moe_grp_groups_va; uint64_t moe_down_bo_va;
+    uint moe_gu_grid_z; uint moe_dn_grid_z; uint moe_s5_lx; uint moe_s6_lx;
+    uint reserved[8];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W5PassDescBuf { W5PassDesc d; };

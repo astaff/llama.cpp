@@ -699,10 +699,19 @@ struct alignas(16) agx_w5_pass_desc {
     uint32_t rollback_stride_f32;
     uint32_t rel_qp_off;         // Wave 10: I32 offset of q_pos in rel_pos_pack (when PFLAG_BANDED_REL_PACK)
     uint64_t next_mix_f16_va[3]; // Wave 10: optional FP16 mirrors of next_mix_out_va / x_{q,k,v} (when PFLAG_EMIT_X_F16)
-    uint32_t reserved[18];       // pad to 1152 B = exact 9 x 128B cache lines
+    // Wave 61: Fused moe_group_m8 epilogue (in hm3_rtr) & fused moe_down_reduce (in hm4_s0)
+    uint64_t moe_grp_header_va;  // offset 1080: non-zero -> hm3_rtr last-WG writes moe_group_m8 header + indirect grids
+    uint64_t moe_grp_groups_va;  // offset 1088: moe_group_m8 groups_va
+    uint64_t moe_down_bo_va;     // offset 1096: non-zero -> hm4_s0 fuses moe_down_reduce from down_bo
+    uint32_t moe_gu_grid_z;      // offset 1104
+    uint32_t moe_dn_grid_z;      // offset 1108
+    uint32_t moe_s5_lx;          // offset 1112
+    uint32_t moe_s6_lx;          // offset 1116
+    uint32_t reserved[8];        // pad to 1152 B = exact 9 x 128B cache lines
 };
 static_assert(offsetof(agx_w5_pass_desc, rel_qp_off) == 1052, "agx_w5_pass_desc rel_qp_off offset");
 static_assert(offsetof(agx_w5_pass_desc, next_mix_f16_va) == 1056, "agx_w5_pass_desc next_mix_f16_va offset");
+static_assert(offsetof(agx_w5_pass_desc, moe_grp_header_va) == 1080, "agx_w5_pass_desc moe_grp_header_va offset");
 static_assert(sizeof(agx_w5_pass_desc) == 1152, "agx_w5_pass_desc must be 1152B (9 x 128B cache lines)");
 
 struct agx_w5_persist_push {

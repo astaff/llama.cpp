@@ -128,9 +128,33 @@ struct agx_moe_stage_args {
 
     // Wave 38B: Optional M=1 W5PassDesc GPU VA for fused s6 ffn_post_conv + residual + cell_va[3] rollback (0 = disabled)
     uint64_t          post_conv_desc_va = 0;
+
+    // Wave 61: Optional epilogue fusions for M=4..8 grouped MoE
+    bool              grp_precomputed   = false; // true -> hm3_rtr last-WG already wrote meta_bo header & groups
+    bool              skip_down_reduce  = false; // true -> hm4_s0 fuses down_reduce directly from down_bo
+};
+
+struct agx_moe_m8_grp_meta {
+    uint64_t header_va;
+    uint64_t groups_va;
+    uint64_t down_bo_va;
+    uint32_t gu_grid_z;
+    uint32_t dn_grid_z;
+    uint32_t s5_lx;
+    uint32_t s6_lx;
 };
 
 struct agx_moe_runner;
+
+// Wave 61: Prepare SLC meta_bo & down_bo for M=4..8 grouped MoE so hm3_rtr / hm4_s0 can fuse k_grp / k_red
+bool agx_moe_prepare_m8_grp(agx_moe_runner *      runner,
+                            uint32_t              n_tokens,
+                            uint32_t              n_embd,
+                            uint32_t              n_ff,
+                            uint32_t              top_k,
+                            agx_weight_layout     gate_up_layout,
+                            agx_weight_layout     down_layout,
+                            agx_moe_m8_grp_meta * out_meta);
 
 // Lifecycle (stored in ctx->moe_state)
 agx_moe_runner * agx_moe_create(agx_drm_device * dev, agx_compiler * compiler);

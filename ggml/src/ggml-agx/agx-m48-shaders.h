@@ -1175,6 +1175,7 @@ void main() {
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -1607,6 +1608,7 @@ void main() {
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -1768,7 +1770,14 @@ struct W5PassDesc {
     uint     rollback_stride_f32;
     uint     rel_qp_off;
     uint64_t next_mix_f16_va[3];
-    uint     reserved[18];
+    uint64_t moe_grp_header_va;
+    uint64_t moe_grp_groups_va;
+    uint64_t moe_down_bo_va;
+    uint     moe_gu_grid_z;
+    uint     moe_dn_grid_z;
+    uint     moe_s5_lx;
+    uint     moe_s6_lx;
+    uint     reserved[8];
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W5PassDescBuf { W5PassDesc d; };
@@ -1795,7 +1804,22 @@ shared float    sh_pr[4][17];    //   272 B
 shared float    sh_mpr[4][2];    //    32 B
 shared float    sh_red[4][8];    //   128 B
 shared uint64_t sh_bva[16];      //   128 B
-shared uint     sh_is_last;      //     4 B (Total: 2,280 B -> 32 ActSGs!)
+shared float    sh_tw[64];       //   256 B (Wave 61: fused moe_down_reduce weights)
+shared uint     sh_tvalid[2];    //     8 B (Wave 61: 64-bit valid-expert mask)
+shared uint     sh_is_last;      //     4 B (Total: 2,544 B -> 32 ActSGs!)
+
+float reduce_moe_down(ConstBufF32 down_b, uint t, uint ch) {
+    precise float acc = 0.0;
+    const uint sb = t * 8u;
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+        const uint s = sb + k;
+        if (((sh_tvalid[s >> 5u] >> (s & 31u)) & 1u) != 0u) {
+            precise float prod = down_b.v[s * D + ch] * sh_tw[s];
+            acc = acc + prod;
+        }
+    }
+    return acc;
+}
 
 void main() {
     const uint     wg     = gl_WorkGroupID.x;
@@ -1828,20 +1852,45 @@ void main() {
         const uint64_t export_va     = D_FLD(d0_va, export_l_out_va);
         const float    res_sc        = D_FLD(d0_va, post_conv_res_scale);
         const bool     need_past     = multi_seq0 || (tok < 3u);
-        ConstBufF32    src_b         = ConstBufF32(D_FLD(d0_va, moe_out_va));
+        const uint64_t down_va       = D_FLD(d0_va, moe_down_bo_va);
 
         float p0 = 0.0, p1 = 0.0, p2 = 0.0;
         if (need_past) {
             ConstBufF32 pb = ConstBufF32(hist_cell0_va + uint64_t((4352u + ch) * 3u) * 4ul);
             p0 = pb.v[0]; p1 = pb.v[1]; p2 = pb.v[2];
         }
-        float x3 = (multi_seq0 || tok < 3u) ? ((multi_seq0 || tok == 0u) ? p0 : ((tok == 1u) ? p1 : p2))
-                                            : src_b.v[(tok - 3u) * D + ch];
-        float x2 = (multi_seq0 || tok < 2u) ? ((multi_seq0 || tok == 0u) ? p1 : p2)
-                                            : src_b.v[(tok - 2u) * D + ch];
-        float x1 = (multi_seq0 || tok < 1u) ? p2
-                                            : src_b.v[(tok - 1u) * D + ch];
-        float x0 = src_b.v[tok * D + ch];
+        float x3, x2, x1, x0;
+        if (down_va != 0ul) {
+            // Wave 61: Fused 0-ULP exact moe_down_reduce directly from SLC-hot down_bo (-48 dispatches, -48 STRONG_USC!)
+            const uint n_exp = D_FLD(d0_va, n_expert);
+            bool slot_ok = (tid < n_tok * 8u);
+            if (slot_ok) {
+                int eid = ConstBufI32(D_FLD(d0_va, router_topk_va)).v[tid];
+                slot_ok = (eid >= 0 && uint(eid) < n_exp);
+                sh_tw[tid] = slot_ok ? ConstBufF32(D_FLD(d0_va, router_topk_w_va)).v[tid] : 0.0;
+            }
+            const uvec4 vbal = subgroupBallot(slot_ok);
+            if (sg < 2u && ln == 0u) {
+                sh_tvalid[sg] = vbal.x;
+            }
+            barrier();
+
+            ConstBufF32 down_b = ConstBufF32(down_va);
+            x0 = reduce_moe_down(down_b, tok, ch);
+            BufF32(D_FLD(d0_va, moe_out_va)).v[tok * D + ch] = x0;
+            x1 = (multi_seq0 || tok < 1u) ? p2 : reduce_moe_down(down_b, tok - 1u, ch);
+            x2 = (multi_seq0 || tok < 2u) ? ((multi_seq0 || tok == 0u) ? p1 : p2) : reduce_moe_down(down_b, tok - 2u, ch);
+            x3 = (multi_seq0 || tok < 3u) ? ((multi_seq0 || tok == 0u) ? p0 : ((tok == 1u) ? p1 : p2)) : reduce_moe_down(down_b, tok - 3u, ch);
+        } else {
+            ConstBufF32 src_b = ConstBufF32(D_FLD(d0_va, moe_out_va));
+            x3 = (multi_seq0 || tok < 3u) ? ((multi_seq0 || tok == 0u) ? p0 : ((tok == 1u) ? p1 : p2))
+                                          : src_b.v[(tok - 3u) * D + ch];
+            x2 = (multi_seq0 || tok < 2u) ? ((multi_seq0 || tok == 0u) ? p1 : p2)
+                                          : src_b.v[(tok - 2u) * D + ch];
+            x1 = (multi_seq0 || tok < 1u) ? p2
+                                          : src_b.v[(tok - 1u) * D + ch];
+            x0 = src_b.v[tok * D + ch];
+        }
         vec4  cw = ConstBufVec4(D_FLD(d0_va, ffn_post_conv_w_va)).v[ch];
         float out_v = (x0 + (x3 * cw.x + x2 * cw.y + x1 * cw.z + x0 * cw.w)) * res_sc
                     + ConstBufF32(D_FLD(d0_va, ffn_inp_va) + tok_B).v[ch];
