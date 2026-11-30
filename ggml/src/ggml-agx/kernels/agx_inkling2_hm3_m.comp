@@ -82,6 +82,9 @@
 #elif HM3_STAGE == 3
 #define LOCAL_X 128u
 #define N_SG    4u
+#elif HM3_STAGE == 6
+#define LOCAL_X 256u
+#define N_SG    8u
 #else // HM3_STAGE == 4
 #define LOCAL_X 256u
 #define N_SG    8u
@@ -1047,6 +1050,235 @@ void main() {
                 idb.v[k] = eid;
                 wb.v[k]  = (sh_prob[uint(eid)] * inv_s) * w_sc;
             }
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// HM3_STAGE == 6 (Wave 41 v2): Single-Dispatch 9-WG (+1 folded norm_cat WG) x 256T
+//   M=1 Parallel post_conv + rollback + depth_mix dots -> Lock-Free Last-WG
+//   Softmax + depth_mix Accum + RMSNorm (0 extra dispatches, 0 extra STRONG_USC!)
+// ============================================================================
+#elif HM3_STAGE == 6
+
+shared float    sh_y[2304];    // 9,216 B (Phase 1: sh_y[0..255]=cur; Phase 2 Last WG: yv[0..2303])
+shared float    sh_ss[17][2];  //   136 B (Phase 1 2-SG partials)
+shared float    sh_dq[17][2];  //   136 B
+shared float    sh_ir[17];     //    68 B
+shared float    sh_pr[17];     //    68 B
+shared float    sh_red[8];     //    32 B
+shared uint64_t sh_bva[16];    //   128 B
+shared uint     sh_is_last;    //     4 B (Total: 9,788 B <= 10 KB -> 32 ActSGs!)
+
+void main() {
+    const uint     wg         = gl_WorkGroupID.x;
+    const uint     tid        = gl_LocalInvocationID.x; // 0..255
+    const uint     sg         = tid >> 5u;              // 0..7
+    const uint     ln         = tid & 31u;              // 0..31
+    const uint64_t desc_va    = pc.descs_va;
+    const uint     D          = 2304u;
+    const uint     D4         = 576u;
+    const float    inv_D      = 1.0 / 2304.0;
+    const float    inv_sqrt_D = 0.020833333333333332;
+
+#if HAS_LOOP == 1
+    if (wg == 9u) {
+        // Folded FFN ctrl norm_cat second half: unweighted RMSNorm(h_msg[3]) -> ctrl_cat[0][1]
+        const uint64_t src_va = D_FLD(desc_va, h_msg_va) + uint64_t(3u * D) * 4ul;
+        const uint64_t dst_va = D_FLD(desc_va, ctrl_cat_va)[0] + uint64_t(D) * 4ul;
+        BufVec4R sb = BufVec4R(src_va);
+        BufVec4W db = BufVec4W(dst_va);
+        float ss = 0.0;
+        for (uint i4 = tid; i4 < D4; i4 += 256u) {
+            vec4 v = sb.v[i4];
+            uint b = i4 << 2u;
+            sh_y[b + 0u] = v.x; sh_y[b + 1u] = v.y; sh_y[b + 2u] = v.z; sh_y[b + 3u] = v.w;
+            ss += dot(v, v);
+        }
+        float s_sg = subgroupAdd(ss);
+        if (ln == 0u) sh_red[sg] = s_sg;
+        barrier();
+        if (sg == 0u) {
+            float tot = subgroupAdd((ln < 8u) ? sh_red[ln] : 0.0);
+            if (ln == 0u) sh_red[0] = inversesqrt(tot * inv_D + 1e-6);
+        }
+        barrier();
+        const float rms = sh_red[0];
+        for (uint i4 = tid; i4 < D4; i4 += 256u) {
+            uint b = i4 << 2u;
+            db.v[i4] = vec4(sh_y[b], sh_y[b + 1u], sh_y[b + 2u], sh_y[b + 3u]) * rms;
+        }
+        return;
+    }
+#endif
+    if (wg >= 9u) return;
+
+    // 1. Parallel 9-WG attn_post_conv + residual + inline cell_va[2] rollback (1 ch/thread!)
+    {
+        const uint     ch           = wg * 256u + tid; // 0..2303 exact
+        const uint     flags        = D_FLD(desc_va, flags);
+        const bool     multi_seq    = (flags & PFLAG_MULTI_SEQ) != 0u;
+        const int      src_cell     = max(ConstBufI32(D_FLD(desc_va, s_copy_va)).v[0], 0);
+        const uint64_t hist_cell_va = D_FLD(desc_va, r_l_va) + uint64_t(src_cell) * uint64_t(D_FLD(desc_va, r_nb1_f32)) * 4ul;
+        const bool     add_res      = ((flags & PFLAG_POST_ATTN_ADD_RES) != 0u) && (D_FLD(desc_va, attn_res_va) != 0ul);
+        const uint64_t res_va       = D_FLD(desc_va, attn_res_va);
+        const float    res_sc       = D_FLD(desc_va, post_conv_res_scale);
+        const uint64_t cell2_va     = D_FLD(desc_va, cell_va)[2];
+        const bool     do_rb_m1     = (cell2_va != 0ul) && (multi_seq || D_FLD(desc_va, rollback_slots) >= 1u);
+
+        BufF32R pb = BufF32R(hist_cell_va + uint64_t((2048u + ch) * 3u) * 4ul);
+        float p0 = pb.v[0], p1 = pb.v[1], p2 = pb.v[2];
+        float x0 = BufF32R(D_FLD(desc_va, wo_out_va)).v[ch];
+        vec4  cw = ConstBufVec4(D_FLD(desc_va, attn_post_conv_w_va)).v[ch];
+        float out_v = (x0 + (p0 * cw.x + p1 * cw.y + p2 * cw.z + x0 * cw.w)) * res_sc;
+        if (add_res) out_v += BufF32R(res_va).v[ch];
+        sh_y[tid] = out_v;
+        CohBufF32(D_FLD(desc_va, ffn_inp_va)).v[ch] = out_v;
+        if (do_rb_m1) {
+            BufF32RW cb = BufF32RW(cell2_va + uint64_t(ch * 3u) * 4ul);
+            cb.v[0] = p1; cb.v[1] = p2; cb.v[2] = x0;
+        }
+    }
+
+    const uint B = D_FLD(desc_va, post_attn_n_blocks);
+    const uint S = B + 1u;
+    if (tid < B && tid < 16u) {
+        sh_bva[tid] = ConstBufU64(D_FLD(desc_va, attn_bptrs_va)).v[tid];
+    }
+    barrier();
+
+    // 2. Parallel 9-WG depth_mix dot products (tid < 64 -> 64 vec4s/WG = 1 vec4/thread!)
+    if (tid < 64u) {
+        const uint i4 = wg * 64u + tid;
+        const vec4 qv = ConstBufVec4(D_FLD(desc_va, ffn_res_query_va)).v[i4];
+        [[dont_unroll]] for (uint s = 0u; s < B; ++s) {
+            vec4  xv = BufVec4R(sh_bva[s]).v[i4];
+            float sx = subgroupAdd(dot(xv, xv));
+            float sy = subgroupAdd(dot(xv, qv));
+            if (ln == 0u) { sh_ss[s][sg] = sx; sh_dq[s][sg] = sy; }
+        }
+        {
+            uint  b  = tid << 2u;
+            vec4  cv = vec4(sh_y[b], sh_y[b + 1u], sh_y[b + 2u], sh_y[b + 3u]);
+            float sx = subgroupAdd(dot(cv, cv));
+            float sy = subgroupAdd(dot(cv, qv));
+            if (ln == 0u) { sh_ss[B][sg] = sx; sh_dq[B][sg] = sy; }
+        }
+    }
+    barrier();
+
+    CohBufF32 part_b = CohBufF32(pc.barrier_va + 2816ul);
+    if (tid < S) {
+        part_b.v[(tid * 2u + 0u) * 9u + wg] = sh_ss[tid][0] + sh_ss[tid][1];
+        part_b.v[(tid * 2u + 1u) * 9u + wg] = sh_dq[tid][0] + sh_dq[tid][1];
+    }
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    barrier();
+
+    // 3. Atomic last-WG election (cnt0 @ barrier_va + 2560, 9 WGs)
+    if (tid == 0u) {
+        const uint prev    = atomicAdd(CohBufU32(pc.barrier_va + 2560ul).v[0], 1u,
+                                       gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                       gl_SemanticsAcquireRelease);
+        const uint is_last = (prev + 1u == 9u) ? 1u : 0u;
+        if (is_last != 0u) {
+            atomicStore(CohBufU32(pc.barrier_va + 2560ul).v[0], 0u,
+                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        }
+        sh_is_last = is_last;
+    }
+    barrier();
+    if (sh_is_last == 0u) return;
+
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
+    // 4. Last WG (256T / 8 SGs): reduce 9 partials -> softmax -> depth_mix accum -> RMSNorm!
+    for (uint s = sg; s < S; s += 8u) {
+        float tot_ss = subgroupAdd((ln < 9u) ? part_b.v[(s * 2u + 0u) * 9u + ln] : 0.0);
+        float tot_dq = subgroupAdd((ln < 9u) ? part_b.v[(s * 2u + 1u) * 9u + ln] : 0.0);
+        if (ln == 0u) {
+            float ir = inversesqrt(tot_ss * inv_D + 1e-6);
+            sh_ir[s] = ir;
+            sh_pr[s] = tot_dq * ir * inv_sqrt_D;
+        }
+    }
+    barrier();
+    if (tid == 0u) {
+        float m = sh_pr[0];
+        for (uint s = 1u; s < S; ++s) m = max(m, sh_pr[s]);
+        float sum_e = 0.0;
+        for (uint s = 0u; s < S; ++s) { float e = exp(sh_pr[s] - m); sh_pr[s] = e; sum_e += e; }
+        float is = 1.0 / sum_e;
+        for (uint s = 0u; s < S; ++s) sh_pr[s] = (sh_pr[s] * is) * sh_ir[s];
+    }
+    barrier();
+
+    const float wb = sh_pr[B];
+#if HAS_LOOP == 0
+    const bool  do_norm = (D_FLD(desc_va, flags) & PFLAG_POST_ATTN_DO_NORM) != 0u;
+#endif
+    float ss_y = 0.0;
+    {
+        CohBufVec4 cb = CohBufVec4(D_FLD(desc_va, ffn_inp_va));
+        BufVec4W   db = BufVec4W(D_FLD(desc_va, post_attn_mix_out_va));
+        for (uint i4 = tid; i4 < D4; i4 += 256u) {
+            vec4 yv = wb * cb.v[i4];
+            [[dont_unroll]] for (uint s = 0u; s < B; ++s) {
+                yv += sh_pr[s] * BufVec4R(sh_bva[s]).v[i4];
+            }
+            uint b = i4 << 2u;
+            sh_y[b + 0u] = yv.x; sh_y[b + 1u] = yv.y; sh_y[b + 2u] = yv.z; sh_y[b + 3u] = yv.w;
+#if HAS_LOOP == 1
+            db.v[i4] = yv;
+            ss_y += dot(yv, yv);
+#else
+            if (do_norm) ss_y += dot(yv, yv);
+            else         db.v[i4] = yv;
+#endif
+        }
+    }
+
+#if HAS_LOOP == 1
+    {
+        float s_sg = subgroupAdd(ss_y);
+        if (ln == 0u) sh_red[sg] = s_sg;
+        barrier();
+        if (sg == 0u) {
+            float tot = subgroupAdd((ln < 8u) ? sh_red[ln] : 0.0);
+            if (ln == 0u) sh_red[0] = inversesqrt(tot * inv_D + 1e-6);
+        }
+        barrier();
+        const float rms_c = sh_red[0];
+        BufVec4W    cb0   = BufVec4W(D_FLD(desc_va, ctrl_cat_va)[0]);
+        for (uint i4 = tid; i4 < D4; i4 += 256u) {
+            uint b = i4 << 2u;
+            cb0.v[i4] = vec4(sh_y[b], sh_y[b + 1u], sh_y[b + 2u], sh_y[b + 3u]) * rms_c;
+        }
+    }
+#else
+    if (do_norm) {
+        float s_sg = subgroupAdd(ss_y);
+        if (ln == 0u) sh_red[sg] = s_sg;
+        barrier();
+        if (sg == 0u) {
+            float tot = subgroupAdd((ln < 8u) ? sh_red[ln] : 0.0);
+            if (ln == 0u) sh_red[0] = inversesqrt(tot * inv_D + D_FLD(desc_va, rms_eps));
+        }
+        barrier();
+        const float    rms      = sh_red[0];
+        BufVec4W       db       = BufVec4W(D_FLD(desc_va, post_attn_mix_out_va));
+        ConstBufVec4   nw       = ConstBufVec4(D_FLD(desc_va, ffn_norm_w_va));
+        const uint64_t f16_base = D_FLD(desc_va, next_mix_f16_va)[0];
+        BufF16Vec4W    fb       = BufF16Vec4W(f16_base);
+        for (uint i4 = tid; i4 < D4; i4 += 256u) {
+            uint b  = i4 << 2u;
+            vec4 ov = (vec4(sh_y[b], sh_y[b + 1u], sh_y[b + 2u], sh_y[b + 3u]) * rms) * nw.v[i4];
+            db.v[i4] = ov;
+            if (f16_base != 0ul) fb.v[i4] = f16vec4(ov);
         }
     }
 #endif

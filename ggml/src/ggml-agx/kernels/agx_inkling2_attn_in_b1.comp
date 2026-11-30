@@ -204,7 +204,7 @@ void dot_small_row_16_m(uint64_t row_va, uint wtype, uint64_t x_va, uint lane16,
 
     if (wtype == 2u) {
         AgxBufU32x2R wb = AgxBufU32x2R(row_va);
-        for (uint i4 = lane16; i4 < K4; i4 += 16u) {
+        [[dont_unroll]] for (uint i4 = lane16; i4 < K4; i4 += 16u) {
             uvec2 p = wb.v[i4];
             vec4 w = vec4(
                 uintBitsToFloat((p.x & 0xFFFFu) << 16u),
@@ -218,7 +218,7 @@ void dot_small_row_16_m(uint64_t row_va, uint wtype, uint64_t x_va, uint lane16,
         }
     } else if (wtype == 0u) {
         AgxBufVec4R wb = AgxBufVec4R(row_va);
-        for (uint i4 = lane16; i4 < K4; i4 += 16u) {
+        [[dont_unroll]] for (uint i4 = lane16; i4 < K4; i4 += 16u) {
             vec4 w = wb.v[i4];
             [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
                 const uint mi = min(m, n_tok - 1u);
@@ -227,7 +227,7 @@ void dot_small_row_16_m(uint64_t row_va, uint wtype, uint64_t x_va, uint lane16,
         }
     } else {
         AgxBufU32x2R wb = AgxBufU32x2R(row_va);
-        for (uint i4 = lane16; i4 < K4; i4 += 16u) {
+        [[dont_unroll]] for (uint i4 = lane16; i4 < K4; i4 += 16u) {
             uvec2 p = wb.v[i4];
             vec4 w = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
             [[unroll]] for (uint m = 0u; m < uint(BATCH_M); ++m) {
@@ -290,42 +290,65 @@ void main() {
             }
         }
 
-        AgxBufQ8_8Blk w_buf  = AgxBufQ8_8Blk(pc.w_attn_in_va);
-        AgxBufU32x4R  x_buf8 = AgxBufU32x4R(x_va);
-        const uint row_chk0  = row * 9u;
-        const uint d_slot    = lane16 >> 1u;
+        // Wave 41: Compact branchless 2x-prefetched Q8_0_8BLK loop (eliminates 44.5 KB I-cache bloat,
+        // 340 cascading if_icmp/pop_exec, and per-iter 64-bit imad row-pointer recomputation!)
+        AgxBufU32x4R x_buf8 = AgxBufU32x4R(x_va);
+        const uint   d_slot = lane16 >> 1u;
+        const uint64_t row_base = pc.w_attn_in_va + uint64_t(row) * 2448ul;
+        uint64_t qs_va = row_base + 16ul + uint64_t(lane16) * 16ul;
+        uint64_t d_va  = row_base + uint64_t(d_slot) * 2ul;
 
         float acc = 0.0;
         uint  xb8 = lane16 * 2u;
 
-        uvec4    qv  = w_buf.blk[row_chk0].qs[lane16];
-        uint16_t d16 = w_buf.blk[row_chk0].d[d_slot];
-        for (uint c = 0u; c < 9u; ++c) {
-            const uvec4    cq = qv;
-            const uint16_t cd = d16;
-            if (c + 1u < 9u) {
-                qv  = w_buf.blk[row_chk0 + c + 1u].qs[lane16];
-                d16 = w_buf.blk[row_chk0 + c + 1u].d[d_slot];
-            }
+        uvec4    qv  = AgxBufU32x4R(qs_va).v[0];
+        uint16_t d16 = AgxBufU16R(d_va).v[0];
+        [[dont_unroll]] for (uint c = 0u; c < 8u; ++c) {
+            qs_va += 272ul;
+            d_va  += 272ul;
+            const uvec4    qv_n  = AgxBufU32x4R(qs_va).v[0];
+            const uint16_t d16_n = AgxBufU16R(d_va).v[0];
 
             f16vec2 dp;
             {
                 const uvec4   xp = x_buf8.v[xb8 + 0u];
                 const f16vec2 a0 = unpackFloat2x16(xp.x), a1 = unpackFloat2x16(xp.y);
-                q8_dot4_1row_first(cq.x, f16vec2(a0.x, a1.x), f16vec2(a0.y, a1.y), dp);
+                q8_dot4_1row_first(qv.x, f16vec2(a0.x, a1.x), f16vec2(a0.y, a1.y), dp);
                 const f16vec2 a2 = unpackFloat2x16(xp.z), a3 = unpackFloat2x16(xp.w);
-                q8_dot4_1row_fma(cq.y, f16vec2(a2.x, a3.x), f16vec2(a2.y, a3.y), dp);
+                q8_dot4_1row_fma(qv.y, f16vec2(a2.x, a3.x), f16vec2(a2.y, a3.y), dp);
             }
             {
                 const uvec4   xp = x_buf8.v[xb8 + 1u];
                 const f16vec2 a0 = unpackFloat2x16(xp.x), a1 = unpackFloat2x16(xp.y);
-                q8_dot4_1row_fma(cq.z, f16vec2(a0.x, a1.x), f16vec2(a0.y, a1.y), dp);
+                q8_dot4_1row_fma(qv.z, f16vec2(a0.x, a1.x), f16vec2(a0.y, a1.y), dp);
                 const f16vec2 a2 = unpackFloat2x16(xp.z), a3 = unpackFloat2x16(xp.w);
-                q8_dot4_1row_fma(cq.w, f16vec2(a2.x, a3.x), f16vec2(a2.y, a3.y), dp);
+                q8_dot4_1row_fma(qv.w, f16vec2(a2.x, a3.x), f16vec2(a2.y, a3.y), dp);
             }
             xb8 += 32u;
 
-            const float d = float(unpackFloat2x16(uint(cd)).x) * 128.0;
+            const float d = float(unpackFloat2x16(uint(d16)).x) * 128.0;
+            acc = fma(float(dp.x + dp.y), d, acc);
+            qv  = qv_n;
+            d16 = d16_n;
+        }
+        // Final chunk (c = 8, peeled: zero branch in inner loop!)
+        {
+            f16vec2 dp;
+            {
+                const uvec4   xp = x_buf8.v[xb8 + 0u];
+                const f16vec2 a0 = unpackFloat2x16(xp.x), a1 = unpackFloat2x16(xp.y);
+                q8_dot4_1row_first(qv.x, f16vec2(a0.x, a1.x), f16vec2(a0.y, a1.y), dp);
+                const f16vec2 a2 = unpackFloat2x16(xp.z), a3 = unpackFloat2x16(xp.w);
+                q8_dot4_1row_fma(qv.y, f16vec2(a2.x, a3.x), f16vec2(a2.y, a3.y), dp);
+            }
+            {
+                const uvec4   xp = x_buf8.v[xb8 + 1u];
+                const f16vec2 a0 = unpackFloat2x16(xp.x), a1 = unpackFloat2x16(xp.y);
+                q8_dot4_1row_fma(qv.z, f16vec2(a0.x, a1.x), f16vec2(a0.y, a1.y), dp);
+                const f16vec2 a2 = unpackFloat2x16(xp.z), a3 = unpackFloat2x16(xp.w);
+                q8_dot4_1row_fma(qv.w, f16vec2(a2.x, a3.x), f16vec2(a2.y, a3.y), dp);
+            }
+            const float d = float(unpackFloat2x16(uint(d16)).x) * 128.0;
             acc = fma(float(dp.x + dp.y), d, acc);
         }
 
@@ -339,25 +362,43 @@ void main() {
         return;
     }
 
-    // 2. Tail WGs: BF16/F16/F32 attn_sink_proj (24 rows) + full-attn k_dyn / v_dyn (64 rows)
+    // 2. Tail WGs: Single-callsite BF16/F16/F32 attn_sink_proj (24) + full-attn k_dyn / v_dyn (64)
     const uint tail    = row - pc.total_coal_rows;
     const uint n_sinks = (pc.sink_proj_va != 0ul) ? 24u : 0u;
+    uint64_t t_w_va = 0ul;
+    uint64_t t_x_va = 0ul;
+    uint64_t t_o_va = 0ul;
+    uint     t_wt   = 0u;
+    uint     t_row  = 0u;
+    uint     t_str  = 0u;
     if (tail < n_sinks) {
-        dot_small_row_16_m(pc.sink_proj_va + uint64_t(tail) * uint64_t(pc.sink_row_B),
-                           pc.sink_wtype, pc.x_q_va, lane16, 1u, pc.sinks_va, tail, 24u);
-        return;
-    }
-    const uint d_idx = tail - n_sinks;
-    if (pc.k_conv_proj_va != 0ul && d_idx < 64u) {
+        t_w_va = pc.sink_proj_va + uint64_t(tail) * uint64_t(pc.sink_row_B);
+        t_wt   = pc.sink_wtype;
+        t_x_va = pc.x_q_va;
+        t_o_va = pc.sinks_va;
+        t_row  = tail;
+        t_str  = 24u;
+    } else {
+        const uint d_idx = tail - n_sinks;
+        if (pc.k_conv_proj_va == 0ul || d_idx >= 64u) return;
         if (d_idx < 32u) {
-            dot_small_row_16_m(pc.k_conv_proj_va + uint64_t(d_idx) * uint64_t(pc.dyn_k_row_B),
-                               pc.dyn_k_wtype, pc.x_k_va, lane16, 1u, pc.k_dyn_va, d_idx, 32u);
+            t_w_va = pc.k_conv_proj_va + uint64_t(d_idx) * uint64_t(pc.dyn_k_row_B);
+            t_wt   = pc.dyn_k_wtype;
+            t_x_va = pc.x_k_va;
+            t_o_va = pc.k_dyn_va;
+            t_row  = d_idx;
+            t_str  = 32u;
         } else {
             const uint vr = d_idx - 32u;
-            dot_small_row_16_m(pc.v_conv_proj_va + uint64_t(vr) * uint64_t(pc.dyn_v_row_B),
-                               pc.dyn_v_wtype, pc.x_v_va, lane16, 1u, pc.v_dyn_va, vr, 32u);
+            t_w_va = pc.v_conv_proj_va + uint64_t(vr) * uint64_t(pc.dyn_v_row_B);
+            t_wt   = pc.dyn_v_wtype;
+            t_x_va = pc.x_v_va;
+            t_o_va = pc.v_dyn_va;
+            t_row  = vr;
+            t_str  = 32u;
         }
     }
+    dot_small_row_16_m(t_w_va, t_wt, t_x_va, lane16, 1u, t_o_va, t_row, t_str);
 }
 
 #else // BATCH_M > 1

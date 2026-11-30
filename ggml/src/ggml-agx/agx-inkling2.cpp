@@ -1921,7 +1921,7 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
     const size_t part_B = agx_align_up(M * 64u * sizeof(float), AGX_CACHE_LINE_BYTES);
     const size_t tok_B  = agx_align_up(M * sizeof(int32_t), AGX_CACHE_LINE_BYTES);
     const size_t cnt_B     = M * AGX_CACHE_LINE_BYTES;
-    const size_t hm_sync_B = 18u * AGX_CACHE_LINE_BYTES; // Wave 38B: 5x128B counters + 4x384B partial sum_sq[72] = 2304 B
+    const size_t hm_sync_B = 128u * AGX_CACHE_LINE_BYTES; // Wave 38B/41: 16 KB SLC sync (counters + 18-WG/72-WG partials)
     const size_t o_part_val   = 0u;
     const size_t o_part_idx   = o_part_val + part_B;
     const size_t o_greedy_tok = o_part_idx + part_B;
@@ -7337,12 +7337,22 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             }
 
             // Stage 1a: Concurrent 40-WG QKV-Prep (AGX_BARRIER_NONE) + 24-head/2-tok uvec4 RelBias
+            // Wave 41: For M=1 single-stream SWA with M1_TK4, compute SWA rel_bias + sink INLINE
+            // inside M1_TK4 -> eliminates 40x k_w12_swa_rel_mask dispatches & 3.84 MB/tok F16 mask DRAM!
             const uint32_t mask_row_stride       = (P.n_kv + 7u) & ~7u;
             const size_t   mask_need_B           = (size_t) 24u * M * mask_row_stride * sizeof(uint16_t);
-            const bool     use_banded_swa_inline = P.has_banded_rel && P.is_swa && (P.n_kv <= 4096u) &&
+            static const bool w41_inline_rb_en = []() {
+                const char * e = std::getenv("GGML_AGX_W41_INLINE_RB");
+                return !(e && e[0] == '0' && e[1] == '\0');
+            }();
+            const bool     use_inline_swa_m1     = w41_inline_rb_en && (M == 1u) && (G.n_stream == 1u) && P.is_swa &&
+                                                   P.has_banded_rel && (P.n_kv >= 128u) &&
+                                                   (layer.attn_rel_bias->ne[0] > 0) && (layer.attn_rel_bias->ne[0] <= 32) &&
+                                                   agx_kv_hybrid_m1_tk4_enabled();
+            const bool     use_banded_swa_inline = !use_inline_swa_m1 && P.has_banded_rel && P.is_swa && (P.n_kv <= 4096u) &&
                                                    (mask_need_B <= L.kq_mask_f16_bytes);
-            const bool     use_banded_table      = P.has_banded_rel && !use_banded_swa_inline;
-            const bool     use_slc_mask          = (!use_banded_table) && (mask_need_B <= L.kq_mask_f16_bytes);
+            const bool     use_banded_table      = !use_inline_swa_m1 && P.has_banded_rel && !use_banded_swa_inline;
+            const bool     use_slc_mask          = (!use_inline_swa_m1) && (!use_banded_table) && (mask_need_B <= L.kq_mask_f16_bytes);
             if (!use_slc_mask && !use_banded_table && G.n_stream > 1u) {
                 return false;
             }
@@ -7430,10 +7440,13 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 agx_w4_desc_va_push pc{ d_va };
 
                 if (!agx_cdm_dispatch(stream, eng->k_w12_qkv_prep, 40u, 1u, 1u,
-                                      &pc, sizeof(pc), AGX_BARRIER_NONE)) {
+                                      &pc, sizeof(pc),
+                                      use_inline_swa_m1 ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_NONE)) {
                     return false;
                 }
-                if (use_banded_table) {
+                if (use_inline_swa_m1) {
+                    // Wave 41: SWA rel_bias + sink computed inline inside M1_TK4 (0 swa_rel_mask dispatches!)
+                } else if (use_banded_table) {
                     w12_rel_table_m_push rtpc{};
                     rtpc.desc_va      = d_va;
                     rtpc.dst_va       = P.rel_table_va;
@@ -7549,7 +7562,30 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     attn.ext_k_nb2     = P.k_nb2;
                     attn.ext_v_nb1     = P.v_nb1;
                     attn.ext_v_nb2     = P.v_nb2;
-                    if (use_banded_table) {
+                    if (use_inline_swa_m1) {
+                        uint32_t rb_nb1_B = 0u;
+                        const uint32_t rb_wtype = agx_inkling2_tensor_wtype(layer.attn_rel_bias, &rb_nb1_B);
+                        attn.flags             |= AGX_ATTN_FLAG_INLINE_REL_BIAS |
+                                                  AGX_ATTN_FLAG_SINK_PER_TOK_HEAD |
+                                                  (P.bmask_is_f16 ? AGX_ATTN_FLAG_HAS_MASK_F16 : AGX_ATTN_FLAG_HAS_MASK_F32);
+                        attn.n_rel_extent       = (uint32_t) (layer.attn_rel_bias->ne[1] - (G.rel_bias_padded[P.ip] ? 1 : 0));
+                        attn.rel_pos_pack_va    = P.rel_pos_pack_va;
+                        attn.rel_cp_off         = 0u;
+                        attn.rel_qp_off         = P.n_kv;
+                        attn.rel_tm_off         = P.n_kv + M;
+                        attn.sinks_va           = raw_va[3];
+                        attn.kq_mask_va         = P.base_mask_va;
+                        attn.ext_mask_nb1       = P.bmask_nb1;
+                        attn.ext_mask_nb2       = 0u;
+                        attn.ext_mask_ne2       = 1u;
+                        attn.inline_rel_bias_va = agx_tensor_gpu_va(layer.attn_rel_bias);
+                        attn.inline_rcur_va     = raw_va[2];
+                        attn.inline_rclip_va    = agx_tensor_gpu_va(layer.attn_rel_clip);
+                        attn.inline_n_rel       = (uint32_t) layer.attn_rel_bias->ne[0];
+                        attn.inline_bias_wtype  = rb_wtype;
+                        attn.inline_bias_nb1    = rb_nb1_B;
+                        attn.inline_rel_clip    = hp.f_relative_clip;
+                    } else if (use_banded_table) {
                         attn.flags          |= AGX_ATTN_FLAG_BANDED_REL_BIAS |
                                                AGX_ATTN_FLAG_SINK_PER_TOK_HEAD |
                                                (P.bmask_is_f16 ? AGX_ATTN_FLAG_HAS_MASK_F16 : AGX_ATTN_FLAG_HAS_MASK_F32);

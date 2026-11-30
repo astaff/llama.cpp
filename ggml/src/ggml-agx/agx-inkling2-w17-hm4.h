@@ -27,12 +27,14 @@
 #include "kernels/agx_inkling2_w4.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 
 struct agx_w17_hm4_kernels {
-    const agx_kernel * k_stage0_nl  = nullptr; // HM4_STAGE=0, HAS_LOOP=0
-    const agx_kernel * k_stage01_lp = nullptr; // HM4_STAGE=0, HAS_LOOP=1 (Wave 19 fused S0+S1)
-    const agx_kernel * k_stage2[5]  = {};      // HM4_STAGE=2, HAS_LOOP=1, [0:M==1, 1:M<=3, 2:M==4, 3:M==5, 4:M=6..8]
+    const agx_kernel * k_stage0_nl    = nullptr; // HM4_STAGE=0, HAS_LOOP=0
+    const agx_kernel * k_stage01_lp   = nullptr; // HM4_STAGE=0, HAS_LOOP=1 (Wave 19 fused S0+S1)
+    const agx_kernel * k_stage0_m1[2] = {};      // Wave 41 v2: M=1 single-dispatch 9-WG x 256T parallel s0
+    const agx_kernel * k_stage2[5]    = {};      // HM4_STAGE=2, HAS_LOOP=1, [0:M==1, 1:M<=3, 2:M==4, 3:M==5, 4:M=6..8]
     const agx_kernel * k_stage3      = nullptr; // HM4_STAGE=3, HAS_LOOP=1 (Wave 30: 216-WG x 256T 40-core 3x ctrl_up_mix)
     const agx_kernel * k_stage3_m1   = nullptr; // HM4_STAGE=3, HAS_LOOP=1, BATCH_M=1 (Wave 38B: fused 3x ctrl_up_mix + last-WG RMSNorm)
     const agx_kernel * k_stage3_norm = nullptr; // HM4_STAGE=5, HAS_LOOP=1 (Wave 30: (3*M+6)-WG x 512T batch_rmsnorm + rb)
@@ -60,8 +62,10 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
         return agx_compiler_compile_file(comp, name, "agx_inkling2_hm4_m.comp", opts);
     };
 
-    k->k_stage0_nl  = compile_variant("agx_w17_hm4_s0_nl",  { "HM4_STAGE=0", "HAS_LOOP=0" });
-    k->k_stage01_lp = compile_variant("agx_w19_hm4_s01_lp", { "HM4_STAGE=0", "HAS_LOOP=1" });
+    k->k_stage0_nl    = compile_variant("agx_w17_hm4_s0_nl",      { "HM4_STAGE=0", "HAS_LOOP=0" });
+    k->k_stage01_lp   = compile_variant("agx_w19_hm4_s01_lp",     { "HM4_STAGE=0", "HAS_LOOP=1" });
+    k->k_stage0_m1[0] = compile_variant("agx_w41_hm4_s0_m1_nl",   { "HM4_STAGE=6", "HAS_LOOP=0", "BATCH_M=1" });
+    k->k_stage0_m1[1] = compile_variant("agx_w41_hm4_s0_m1_lp",   { "HM4_STAGE=6", "HAS_LOOP=1", "BATCH_M=1" });
     k->k_stage2[0]  = compile_variant("agx_w35_hm4_s2_m1",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=1" });
     k->k_stage2[1]  = compile_variant("agx_w37_hm4_s2_m3",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=3" });
     k->k_stage2[2]  = compile_variant("agx_w17_hm4_s2_m4",  { "HM4_STAGE=2", "HAS_LOOP=1", "BATCH_M=4" });
@@ -72,9 +76,11 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
     k->k_stage3_norm = compile_variant("agx_w30_hm4_s3_norm",     { "HM4_STAGE=5", "HAS_LOOP=1" });
     k->k_rollback    = compile_variant("agx_w17_hm4_rb",          { "HM4_STAGE=4", "HAS_LOOP=0" });
 
-    k->compiled = (k->k_stage0_nl   != nullptr) &&
-                  (k->k_stage01_lp  != nullptr) &&
-                  (k->k_stage2[0]   != nullptr) &&
+    k->compiled = (k->k_stage0_nl    != nullptr) &&
+                  (k->k_stage01_lp   != nullptr) &&
+                  (k->k_stage0_m1[0] != nullptr) &&
+                  (k->k_stage0_m1[1] != nullptr) &&
+                  (k->k_stage2[0]    != nullptr) &&
                   (k->k_stage2[1]   != nullptr) &&
                   (k->k_stage2[2]   != nullptr) &&
                   (k->k_stage2[3]   != nullptr) &&
@@ -105,18 +111,27 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
     ppc.barrier_va = fuse_m1 ? sync_va : 0ull;
     ppc.n_passes   = 1u;
 
+    static const bool hm_par_en = []() {
+        const char * e = std::getenv("GGML_AGX_W41_HM_PAR");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+
     if (!next_has_loop) {
-        // Stage 0 (HAS_LOOP=0): fused ffn_post_conv + residual + depth_mix + RMSNorm + FP16 mirror
-        // Wave 38B: When s6_post_conv (M=1), MoE s6 already wrote next_cur_va + cell_va[3] rollback -> skip k_rollback!
-        ppc.n_wg = M;
-        if (!agx_cdm_dispatch(stream, k->k_stage0_nl, M, 1u, 1u,
-                              &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
-            return false;
+        // Stage 0 (HAS_LOOP=0): Wave 41 v2 M=1 single-dispatch 9-WG x 256T parallel s0 (0 extra STRONG_USC!)
+        if (fuse_m1 && hm_par_en) {
+            ppc.n_wg = 9u;
+            if (!agx_cdm_dispatch(stream, k->k_stage0_m1[0], 9u, 1u, 1u,
+                                  &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                return false;
+            }
+        } else {
+            ppc.n_wg = M;
+            if (!agx_cdm_dispatch(stream, k->k_stage0_nl, M, 1u, 1u,
+                                  &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+                return false;
+            }
         }
         if (!s6_post_conv) {
-            // WAR-safe 18-WG parallel shortconv rollback after all Stage 0 r_l_va reads retire.
-            // Wave 25: cell_va[3] is only read on the next decode step (never by pass[v+1] attn_in),
-            // so elide STRONG_USC on v < 47 (-11 STRONG_USC barriers overlapped with attn_in[v+1]!).
             ppc.n_wg = 18u;
             if (!agx_cdm_dispatch(stream, k->k_rollback, 18u, 1u, 1u,
                                   &ppc, sizeof(ppc),
@@ -127,12 +142,19 @@ static inline bool agx_w17_hm4_dispatch(agx_cdm_stream *            stream,
         return true;
     }
 
-    // Wave 19 Fused Stage 0+1 (HAS_LOOP=1): ffn_post_conv + residual + unified depth_mix/qkv_mix
-    // + in-register norm_cat + pass[v+1] msg_mix in ONE M-WG x 512T dispatch (0 SLC round-trips!)
-    ppc.n_wg = M;
-    if (!agx_cdm_dispatch(stream, k->k_stage01_lp, M, 1u, 1u,
-                          &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
-        return false;
+    // Wave 41 v2 M=1 single-dispatch 9-WG x 256T parallel Stage 0+1 (HAS_LOOP=1, 0 extra STRONG_USC!)
+    if (fuse_m1 && hm_par_en) {
+        ppc.n_wg = 9u;
+        if (!agx_cdm_dispatch(stream, k->k_stage0_m1[1], 9u, 1u, 1u,
+                              &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+            return false;
+        }
+    } else {
+        ppc.n_wg = M;
+        if (!agx_cdm_dispatch(stream, k->k_stage01_lp, M, 1u, 1u,
+                              &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
+            return false;
+        }
     }
 
     // Stage 2: 192-WG x 256T 3x ctrl_down (single-pass across M<=8, 2x DRAM prefetch)

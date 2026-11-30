@@ -179,10 +179,15 @@ struct agx_attn_stage_args {
     uint32_t     rel_tm_off;        // I32 offset to tile64_minmax for this batch
     uint64_t     inline_rel_bias_va;// optional [n_rel, rel_table_len] F32/F16/BF16 weight (FLAG_INLINE_REL_BIAS)
     uint64_t     inline_rcur_va;    // optional [n_rel, Hq, M] F32 query rel features (FLAG_INLINE_REL_BIAS)
+    uint64_t     inline_rclip_va;   // optional [n_rel, Hq] F32 rel_clip weights (M=1 inline SWA rel_bias)
     uint32_t     inline_n_rel;      // <= 32, multiple of 4
-    uint32_t     inline_bias_wtype; // 0=F32, 1=F16, 2=BF16
+    uint32_t     inline_bias_wtype; // 0=F32, 1=F16, 2=BF16, 3=Q8_0, 4=Q8_0_repacked
     uint32_t     inline_bias_nb1;   // byte stride per distance row in inline_rel_bias_va
+    float        inline_rel_clip;   // clip norm threshold for M=1 inline R-norm
 };
+
+// Returns true if Wave 39/41 M1_TK4 cooperative 1x-KV-load flash decode is enabled.
+bool agx_kv_hybrid_m1_tk4_enabled();
 
 // Dispatch fused SWA-1024 ring attention (single-wave 40-core, zero split-K reduce).
 bool agx_kv_hybrid_dispatch_swa_attn(agx_kv_hybrid_pool *        pool,
