@@ -501,6 +501,153 @@ static const agx_kernel * get_moe_group_m8_kernel(agx_moe_runner * r) {
         return nullptr;
     }
     if (!r->k_group_m8) {
+        const bool use_w51 = (agx_w51_moe_mask() & 0x01u) != 0u;
+        if (use_w51) {
+            static const char * k_src_w51 = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct AgxIndirectGrid {
+    uint global_x;
+    uint global_y;
+    uint global_z;
+    uint local_x;
+    uint local_y;
+    uint local_z;
+};
+
+struct AgxMoeM8Group {
+    uint expert_id;
+    uint count;
+    uint slots_lo;
+    uint slots_hi;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)   readonly  buffer BufI32R { int d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16)  writeonly buffer BufGrpW { AgxMoeM8Group g[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 128) writeonly buffer BufHdrW {
+    uint n_active_experts;
+    uint n_vecmat_buckets;
+    uint n_gemm_tiles;
+    uint total_assignments;
+    uint n_tokens;
+    uint top_k;
+    uint n_expert;
+    uint n_skipped;
+    AgxIndirectGrid grid_s5;
+    AgxIndirectGrid grid_s6;
+};
+
+layout(push_constant, scalar) uniform PushGroupM8 {
+    uint64_t topk_ids_va;
+    uint64_t header_va;
+    uint64_t groups_va;
+    uint     n_tokens;
+    uint     top_k;
+    uint     n_expert;
+    uint     ids_row_stride;
+    uint     gu_grid_z;
+    uint     dn_grid_z;
+    uint     s5_lx;
+    uint     s6_lx;
+} pc;
+
+shared int  sh_e[64];
+shared uint sh_n0;
+
+void main() {
+    const uint t          = gl_LocalInvocationID.x;
+    const uint n_slots    = pc.n_tokens * pc.top_k;
+    const uint ids_stride = (pc.ids_row_stride != 0u) ? pc.ids_row_stride : pc.top_k;
+    const bool contig_ids = (ids_stride == pc.top_k);
+    const uint k_shift    = uint(findLSB(pc.top_k));
+    const uint k_mask     = pc.top_k - 1u;
+
+    int e = -1;
+    if (t < n_slots) {
+        const uint idx = contig_ids ? t : ((t >> k_shift) * ids_stride + (t & k_mask));
+        const int  r0  = BufI32R(pc.topk_ids_va).d[idx];
+        if (r0 >= 0 && uint(r0) < pc.n_expert) {
+            e = r0;
+        }
+    }
+    sh_e[t] = e;
+    barrier();
+
+    uint rank = 0u;
+    if (e >= 0) {
+        const uint t4 = t & ~3u;
+        for (uint j = 0u; j < t4; j += 4u) {
+            rank += uint(sh_e[j + 0u] == e) + uint(sh_e[j + 1u] == e)
+                  + uint(sh_e[j + 2u] == e) + uint(sh_e[j + 3u] == e);
+        }
+        for (uint j = t4; j < t; ++j) {
+            rank += uint(sh_e[j] == e);
+        }
+    }
+    const bool is_leader = (e >= 0) && ((rank & 3u) == 0u);
+
+    uint cnt     = 1u;
+    uint sl_lo   = t;
+    uint last_sl = t;
+    if (is_leader) {
+        for (uint j = t + 1u; j < n_slots && cnt < 4u; ++j) {
+            if (sh_e[j] == e) {
+                sl_lo  |= (j << (cnt * 8u));
+                last_sl = j;
+                ++cnt;
+            }
+        }
+        if (cnt == 1u) {
+            sl_lo |= (last_sl << 8u) | (last_sl << 16u) | (last_sl << 24u);
+        } else if (cnt == 2u) {
+            sl_lo |= (last_sl << 16u) | (last_sl << 24u);
+        } else if (cnt == 3u) {
+            sl_lo |= (last_sl << 24u);
+        }
+    }
+
+    const uvec4 bal   = subgroupBallot(is_leader);
+    const uint  sg_id = gl_SubgroupID;
+    const uint  sg_c  = subgroupBallotBitCount(bal);
+    const uint  sg_ex = subgroupBallotExclusiveBitCount(bal);
+    if (sg_id == 0u && gl_SubgroupInvocationID == 0u) {
+        sh_n0 = sg_c;
+    }
+    barrier();
+
+    const uint n0     = sh_n0;
+    const uint my_idx = (sg_id == 0u) ? sg_ex : (n0 + sg_ex);
+    if (is_leader) {
+        BufGrpW(pc.groups_va).g[my_idx] = AgxMoeM8Group(uint(e), cnt, sl_lo, 0u);
+    }
+    if (sg_id == 1u && gl_SubgroupInvocationID == 0u) {
+        const uint n_uniq = n0 + sg_c;
+        BufHdrW hdr = BufHdrW(pc.header_va);
+        hdr.n_active_experts = n_uniq;
+        hdr.n_tokens         = pc.n_tokens;
+        hdr.top_k            = pc.top_k;
+        hdr.n_expert         = pc.n_expert;
+        const uint safe_n = max(n_uniq, 1u);
+        const uint gz_s5  = (n_uniq > 0u) ? pc.gu_grid_z : 1u;
+        const uint gz_s6  = (n_uniq > 0u) ? pc.dn_grid_z : 1u;
+        hdr.grid_s5 = AgxIndirectGrid(safe_n * pc.s5_lx, 1u, gz_s5, pc.s5_lx, 1u, 1u);
+        hdr.grid_s6 = AgxIndirectGrid(safe_n * pc.s6_lx, 1u, gz_s6, pc.s6_lx, 1u, 1u);
+    }
+}
+)GLSL";
+            agx_compile_opts opts;
+            opts.push_constant_bytes = sizeof(agx_push_moe_group_m8);
+            opts.is_hot_kernel       = true;
+            opts.strict_zero_spill   = true;
+            r->k_group_m8 = agx_compiler_compile_glsl(r->compiler, "moe_group_m8_w51", k_src_w51, opts);
+            return r->k_group_m8;
+        }
         static const char * k_src = R"GLSL(
 #version 450
 #extension GL_EXT_buffer_reference : require
@@ -1476,6 +1623,9 @@ static bool moe_m8_grp_enabled(uint32_t n_tokens) {
     if (env_mode >= 0) {
         return env_mode != 0;
     }
+    if ((agx_w51_moe_mask() & 0x04u) != 0u) {
+        return (n_tokens >= 4u && n_tokens <= 8u);
+    }
     return ((agx_w50_m48_mask() & 0x04u) != 0u) && (n_tokens >= 6u && n_tokens <= 8u);
 }
 
@@ -1490,7 +1640,10 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
         return false;
     }
     const size_t total_assigns = static_cast<size_t>(args.n_tokens) * args.top_k;
-    if (!ensure_meta_bo(r, 512u) || !ensure_down_bo(r, total_assigns, args.n_embd, false)) {
+    if (total_assigns > 64u) {
+        return false;
+    }
+    if (!ensure_meta_bo(r, 512u) || !ensure_down_bo(r, std::max<size_t>(total_assigns, 64u), args.n_embd, false)) {
         return false;
     }
 

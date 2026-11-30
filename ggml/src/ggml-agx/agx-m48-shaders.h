@@ -21,6 +21,22 @@ static inline uint32_t agx_w50_m48_mask() {
     return mask;
 }
 
+// ============================================================================
+// Wave 51: M=2..8 Grouped MoE (`m8grp`) Optimization Bitmask (`GGML_AGX_W51_MOE`)
+//   0x00 = exact 95d230f85 baseline
+//   0x01 = Bit 0: 64T (2-SG) parallel coalesced `moe_group_m8_w51` (24 GPR32, 411 inst)
+//   0x04 = Bit 2: Enable `m8grp` for M=4..8 (extends W50's M=6..8 down to M=4..5)
+//   Default = 0x05 (bits 0 + 2; -0.8 to -1.4 ms unprofiled at M=4 & -1.1 ms at M=8)
+// ============================================================================
+static inline uint32_t agx_w51_moe_mask() {
+    static const uint32_t mask = []() -> uint32_t {
+        const char * e = std::getenv("GGML_AGX_W51_MOE");
+        if (!e || !*e) return 0x05u;
+        return static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+    }();
+    return mask;
+}
+
 struct agx_w50_nvfp4_mma_push {
     uint64_t w_va;
     uint64_t x_va;
