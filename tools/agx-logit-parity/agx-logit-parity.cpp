@@ -43,6 +43,8 @@ struct Config {
     enum llama_flash_attn_type flash_attn = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
     float   max_tol         = -1.0f; // auto: 0.05 (M=1 vs M=M) or 0.005 (compare-logits)
+    float   top2_tol        = -1.0f; // optional MoE-aware local top-2 tolerance (overrides global max_tol gate)
+    float   local_tie_cap   = 0.05f; // max local top-2 |diff| allowed to classify an argmax flip as TRUE_TIE
     float   tie_factor      = 2.5f;
     bool    fresh_kv        = false;
     bool    quiet_ok        = false;
@@ -70,7 +72,9 @@ void print_usage(const char * prog) {
         "  -ub, --n-ubatch <UB>        Physical ubatch size (default: 2048)\n"
         "  -ngl, --n-gpu-layers <N>    GPU layers (default: 99)\n"
         "  -fa, --flash-attn <v>       Flash attention: on|off|auto (default: on)\n"
-        "  --max-tol <float>           Max allowed |diff| (default: 0.05 Mode A, 0.005 Mode B)\n"
+        "  --max-tol <float>           Max allowed global |diff| (default: 0.05 Mode A, 0.005 Mode B)\n"
+        "  --top2-tol <float>          MoE-aware local top-2 |diff| gate (replaces global max-tol gate when set)\n"
+        "  --local-tie-cap <float>     Max local top-2 |diff| for TRUE_TIE (default: 0.05)\n"
         "  --tie-factor <float>        TRUE_TIE margin multiplier (default: 2.5)\n"
         "  --dump-logits <file>        Write binary reference dump\n"
         "  --compare-logits <file>     Compare against binary reference dump\n"
@@ -135,6 +139,12 @@ bool parse_args(int argc, char ** argv, Config & cfg) {
         } else if (a == "--max-tol") {
             const char * v = need_val(a.c_str()); if (!v) return false;
             cfg.max_tol = std::strtof(v, nullptr);
+        } else if (a == "--top2-tol") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            cfg.top2_tol = std::strtof(v, nullptr);
+        } else if (a == "--local-tie-cap") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            cfg.local_tie_cap = std::strtof(v, nullptr);
         } else if (a == "--tie-factor") {
             const char * v = need_val(a.c_str()); if (!v) return false;
             cfg.tie_factor = std::strtof(v, nullptr);
@@ -412,20 +422,35 @@ int compare_and_report(
     int32_t n_tokens,
     int32_t n_vocab,
     float max_tol,
+    float top2_tol,
+    float local_tie_cap,
     float tie_factor,
     bool quiet_ok,
     const char * ref_label,
     const char * test_label) {
 
-    float   worst_max_diff = 0.0f;
-    int32_t worst_t        = -1;
-    int32_t n_mismatches   = 0;
-    int32_t n_true_ties    = 0;
-    int32_t n_bugs         = 0;
-    int32_t n_tol_exceed   = 0;
+    float   worst_max_diff  = 0.0f;
+    int32_t worst_t         = -1;
+    float   worst_top2_diff = 0.0f;
+    int32_t worst_top2_t    = -1;
+    int32_t n_mismatches    = 0;
+    int32_t n_true_ties     = 0;
+    int32_t n_bugs          = 0;
+    int32_t n_tol_exceed    = 0;
+
+    std::vector<float> all_max_diffs;
+    std::vector<float> all_top2_diffs;
+    all_max_diffs.reserve((size_t) n_tokens);
+    all_top2_diffs.reserve((size_t) n_tokens);
 
     std::printf("\n=== Logit Parity Comparison: %s (ref) vs %s (test) ===\n", ref_label, test_label);
-    std::printf("  n_tokens=%d  n_vocab=%d  max_tol=%.6g  tie_factor=%.2f\n", n_tokens, n_vocab, max_tol, tie_factor);
+    if (top2_tol > 0.0f) {
+        std::printf("  n_tokens=%d  n_vocab=%d  top2_tol=%.6g (MoE-local gate)  local_tie_cap=%.6g  tie_factor=%.2f\n",
+            n_tokens, n_vocab, top2_tol, local_tie_cap, tie_factor);
+    } else {
+        std::printf("  n_tokens=%d  n_vocab=%d  max_tol=%.6g  local_tie_cap=%.6g  tie_factor=%.2f\n",
+            n_tokens, n_vocab, max_tol, local_tie_cap, tie_factor);
+    }
 
     for (int32_t t = 0; t < n_tokens; ++t) {
         const float * r = &L_ref[(size_t) t * (size_t) n_vocab];
@@ -470,13 +495,26 @@ int compare_and_report(
         }
 
         const float top2_margin = v1_r - v2_r;
+        const float d_top1      = std::fabs(s[top1_r] - r[top1_r]);
+        const float d_top2      = std::fabs(s[top2_r] - r[top2_r]);
+        const float d_s1        = std::fabs(s[top1_s] - r[top1_s]);
+        const float local_top2  = std::max({ d_top1, d_top2, d_s1 });
         const float rms_diff    = (float) std::sqrt(sum_sq / (double) std::max(n_vocab - non_finite, 1));
+
+        all_max_diffs.push_back(max_diff);
+        all_top2_diffs.push_back(local_top2);
+
         if (max_diff > worst_max_diff) {
             worst_max_diff = max_diff;
             worst_t        = t;
         }
+        if (local_top2 > worst_top2_diff) {
+            worst_top2_diff = local_top2;
+            worst_top2_t    = t;
+        }
 
-        const bool tol_exceed = (max_diff > max_tol) || (non_finite > 0);
+        const bool tol_exceed = (non_finite > 0) ||
+            (top2_tol > 0.0f ? (local_top2 > top2_tol) : (max_diff > max_tol));
         if (tol_exceed) {
             ++n_tol_exceed;
         }
@@ -488,7 +526,8 @@ int compare_and_report(
             ++n_bugs;
         } else if (argmax_diff) {
             ++n_mismatches;
-            const bool is_true_tie = (top2_margin <= tie_factor * max_diff) && (max_diff < 0.05f);
+            const float ref_gap_to_s1 = v1_r - r[top1_s];
+            const bool is_true_tie = (ref_gap_to_s1 <= tie_factor * local_top2) && (local_top2 < local_tie_cap);
             if (is_true_tie) {
                 status = "TRUE_TIE";
                 ++n_true_ties;
@@ -502,12 +541,9 @@ int compare_and_report(
 
         if (!quiet_ok || argmax_diff || tol_exceed || non_finite > 0) {
             std::printf(
-                "  t=%3d | max|diff|=%.6f (v=%6d) rms=%.6f | margin=%.6f | argmax %6d vs %6d | %s",
-                t, max_diff, max_diff_v, rms_diff, top2_margin, top1_r, top1_s, status);
+                "  t=%3d | max|diff|=%.6f (v=%6d) top2|diff|=%.6f rms=%.6f | margin=%.6f | argmax %6d vs %6d | %s",
+                t, max_diff, max_diff_v, local_top2, rms_diff, top2_margin, top1_r, top1_s, status);
             if (argmax_diff) {
-                const float d_top1 = std::fabs(s[top1_r] - r[top1_r]);
-                const float d_top2 = std::fabs(s[top2_r] - r[top2_r]);
-                const float d_s1   = std::fabs(s[top1_s] - r[top1_s]);
                 std::printf(
                     "\n        -> MISMATCH t=%d: ref_top1=%d(\"%s\") test_top1=%d(\"%s\") ref_top2=%d(\"%s\") "
                     "| top2_margin_ref=%.6f | |d[top1]|=%.6f |d[top2]|=%.6f |d[test_top1]|=%.6f => %s",
@@ -524,15 +560,25 @@ int compare_and_report(
         }
     }
 
+    auto median_of = [](std::vector<float> v) -> float {
+        if (v.empty()) return 0.0f;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    const float med_max_diff  = median_of(all_max_diffs);
+    const float med_top2_diff = median_of(all_top2_diffs);
+
     const bool pass = (n_bugs == 0) && (n_tol_exceed == 0);
     std::printf(
         "\n=== SUMMARY ===\n"
         "  verdict         : %s\n"
-        "  worst_max_diff  : %.6f (at t=%d, max_tol=%.6g)\n"
+        "  worst_max_diff  : %.6f (at t=%d, median=%.6f, max_tol=%.6g)\n"
+        "  worst_top2_diff : %.6f (at t=%d, median=%.6f, top2_tol=%.6g)\n"
         "  argmax_mismatch : %d (TRUE_TIE=%d, BUG=%d)\n"
         "  tol_exceed      : %d\n",
         pass ? "PASS" : "FAIL",
-        worst_max_diff, worst_t, max_tol,
+        worst_max_diff, worst_t, med_max_diff, max_tol,
+        worst_top2_diff, worst_top2_t, med_top2_diff, top2_tol,
         n_mismatches, n_true_ties, n_bugs,
         n_tol_exceed);
 
@@ -667,7 +713,7 @@ int main(int argc, char ** argv) {
                 std::snprintf(test_lbl, sizeof(test_lbl), "cur(M=%d)", cfg.batch_m);
                 exit_code = compare_and_report(
                     vocab, ref_logits, test_logits, cfg.n_tokens, n_vocab,
-                    cfg.max_tol, cfg.tie_factor, cfg.quiet_ok, ref_lbl, test_lbl);
+                    cfg.max_tol, cfg.top2_tol, cfg.local_tie_cap, cfg.tie_factor, cfg.quiet_ok, ref_lbl, test_lbl);
             }
         }
     } else {
@@ -709,7 +755,7 @@ int main(int argc, char ** argv) {
                 std::snprintf(test_lbl, sizeof(test_lbl), "M=%d", cfg.batch_m);
                 exit_code = compare_and_report(
                     vocab, logits_m1, logits_m, cfg.n_tokens, n_vocab,
-                    cfg.max_tol, cfg.tie_factor, cfg.quiet_ok, "M=1", test_lbl);
+                    cfg.max_tol, cfg.top2_tol, cfg.local_tie_cap, cfg.tie_factor, cfg.quiet_ok, "M=1", test_lbl);
             }
         }
     }
