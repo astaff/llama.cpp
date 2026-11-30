@@ -187,6 +187,15 @@ extern "C" uint32_t agx_w45_pp_mask(void) {
     return mask;
 }
 
+extern "C" bool agx_w60_async_pp_enabled(void) {
+    static const bool enabled = []() -> bool {
+        const char * v = std::getenv("GGML_AGX_W60_ASYNC_PP");
+        if (!v || !*v) return true; // default 1; set 0 for exact fc865e80f behavior
+        return v[0] != '0';
+    }();
+    return enabled;
+}
+
 namespace {
 
 struct agx_deferred_span {
@@ -316,12 +325,21 @@ static void agx_buf_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor 
         return;
     }
     // AGX_Host buffers are GPU-mapped DRM BOs read directly by in-flight CDM work (e.g.
-    // tokens, pos, kq_mask, rel_pos). Always drain in-flight GPU work before overwriting
-    // any GPU-mapped BO (host or device) unless explicit W45 deferred staging is enabled.
+    // tokens, pos, kq_mask, rel_pos). Under Wave 60 Ping-Pong Async PP, in-flight PP chunks
+    // read from their private AgxPingPongPool<2> snapshot BO (never the live AGX_Host BO),
+    // so host writes overlap safely while device-side AGX0 input writes are deferred until
+    // right before the next chunk's agx_cdm_submit!
     if (bctx && bctx->dev && bctx->bo) {
-        if (!ggml_backend_buffer_is_host(buffer) &&
-            (agx_w45_pp_mask() & 1u) != 0u &&
-            g_agx_pp_async_in_flight.load(std::memory_order_acquire) != 0u &&
+        const bool is_host = ggml_backend_buffer_is_host(buffer);
+        const bool w60_pp  = agx_w60_async_pp_enabled();
+        const bool async_pp_live = (g_agx_pp_async_in_flight.load(std::memory_order_acquire) != 0u);
+        if (w60_pp && is_host && async_pp_live) {
+            std::memcpy(static_cast<uint8_t *>(tensor->data) + offset, data, size);
+            return;
+        }
+        if (!is_host &&
+            (w60_pp || (agx_w45_pp_mask() & 1u) != 0u) &&
+            async_pp_live &&
             size <= 64ULL * 1024ULL * 1024ULL) {
             agx_enqueue_deferred_write(bctx->dev, static_cast<uint8_t *>(tensor->data) + offset, data, size);
             return;
@@ -600,9 +618,11 @@ static void agx_backend_synchronize(ggml_backend_t backend) {
 
 static void agx_backend_set_tensor_async(ggml_backend_t backend, struct ggml_tensor * tensor,
                                          const void * data, size_t offset, size_t size) {
-    if ((agx_w45_pp_mask() & 1u) != 0u &&
+    const bool w60_pp = agx_w60_async_pp_enabled();
+    if ((w60_pp || (agx_w45_pp_mask() & 1u) != 0u) &&
         g_agx_pp_async_in_flight.load(std::memory_order_acquire) != 0u &&
-        tensor && tensor->buffer && !ggml_backend_buffer_is_host(tensor->buffer) &&
+        tensor && tensor->buffer &&
+        (w60_pp || !ggml_backend_buffer_is_host(tensor->buffer)) &&
         size <= 64ULL * 1024ULL * 1024ULL) {
         ggml_backend_tensor_set(tensor, data, offset, size);
         return;
@@ -789,11 +809,33 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
         }
     }
 
+    const bool w60_async_pp = agx_w60_async_pp_enabled();
+    // Detect large PP graphs (M > 8, n_nodes >= 1024) up front so we:
+    //  1) bypass M=1..8 CDM replay cache under W60 ping-pong async PP (preserving
+    //     double-buffered ring[0]/ring[1] and never caching ephemeral slot VAs),
+    //  2) skip M<=8 megakernel discovery and keep deferred set_tensor writes pending
+    //     through agx_graph_compute's CPU encode phase!
+    bool is_large_pp = false;
+    if ((w60_async_pp || (agx_w45_pp_mask() & 0x1u) != 0u) && cgraph->n_nodes >= 1024) {
+        const int scan_lim = std::min(cgraph->n_nodes, 64);
+        for (int i = 0; i < scan_lim; ++i) {
+            const struct ggml_tensor * nd = cgraph->nodes[i];
+            if (nd && nd->op == GGML_OP_GET_ROWS && nd->src[1] && nd->src[1]->ne[0] > 8) {
+                is_large_pp = true;
+                break;
+            }
+            if (nd && nd->op == GGML_OP_MUL_MAT && nd->src[1] && nd->src[1]->ne[1] > 8) {
+                is_large_pp = true;
+                break;
+            }
+        }
+    }
+
     const bool use_megakernel = agx_megakernel_enabled();
     // Gate 8-slot M=1..8 CDM replay cache to full target graphs (n_nodes >= 1024, ~753 dispatches / 3.5ms encode).
     // Small DSpark drafter graphs (3-layer Draft has ~300 ggml nodes fusing into 29 dispatches / 0.08ms encode)
     // stay on the Wave 12 0-wait pipelined double-ring so async Inject -> Draft overlap & parity are preserved!
-    const bool use_cache_m8   = agx_cdm_cache_m8_enabled() && (cgraph->n_nodes >= 1024);
+    const bool use_cache_m8   = agx_cdm_cache_m8_enabled() && (cgraph->n_nodes >= 1024) && !(w60_async_pp && is_large_pp);
     if (!use_cache_m8 && ctx->last_replay_megakernel != use_megakernel) {
         agx_cdm_stream_invalidate_replay(ctx->stream);
     }
@@ -801,6 +843,7 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
     const uint32_t dspark_hint = g_agx_dspark_draft_hint_mirror.load(std::memory_order_relaxed);
     const bool can_replay = !ctx->debug && !ctx->profile &&
                             cgraph->uid != 0 &&
+                            !(w60_async_pp && is_large_pp) &&
                             agx_cdm_replay_enabled();
 
     agx_cdm_replay_key m8_key{};
@@ -901,23 +944,6 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
     const uint64_t submits_before = agx_cdm_stream_submit_count(ctx->stream);
     enum ggml_status st = GGML_STATUS_FAILED;
     bool handled = false;
-    // Detect large PP graphs (M > 8, n_nodes >= 1024) so we skip M<=8 megakernel discovery
-    // AND keep deferred set_tensor writes pending through agx_graph_compute's CPU encode phase!
-    bool is_large_pp = false;
-    if ((agx_w45_pp_mask() & 0x1u) != 0u && cgraph->n_nodes >= 1024) {
-        const int scan_lim = std::min(cgraph->n_nodes, 64);
-        for (int i = 0; i < scan_lim; ++i) {
-            const struct ggml_tensor * nd = cgraph->nodes[i];
-            if (nd && nd->op == GGML_OP_GET_ROWS && nd->src[1] && nd->src[1]->ne[0] > 8) {
-                is_large_pp = true;
-                break;
-            }
-            if (nd && nd->op == GGML_OP_MUL_MAT && nd->src[1] && nd->src[1]->ne[1] > 8) {
-                is_large_pp = true;
-                break;
-            }
-        }
-    }
 
     if (use_megakernel && !is_large_pp) {
         // Flush any deferred PP set_tensor writes before entering M=1..8 megakernel

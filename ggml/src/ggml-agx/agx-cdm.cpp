@@ -649,6 +649,9 @@ struct agx_cdm_stream {
     bool             last_submit_has_ts = false;
     bool             allow_replay     = true;
 
+    // Wave 60 Primitive #3: Declarative reads/writes buffer-range hazard tracker
+    agx_cdm_hazard_tracker hazard{};
+
     // External caller-written arg_bo slices (agx_cdm_alloc_args) to PoC-clean at submit;
     // per-dispatch root/push and Ioto bytes are cleaned L1-hot during encoding.
     struct ext_arg_range {
@@ -947,6 +950,7 @@ void agx_cdm_stream_reset(agx_cdm_stream * s) {
     s->submits_since_reset  = 0;
     s->record_gen++;
     s->replay.valid         = false;
+    s->hazard.reset();
     if (g_agx_stats_enabled()) {
         s->reset_tp       = std::chrono::steady_clock::now();
         s->stats_at_reset = s->stats;
@@ -1375,6 +1379,9 @@ static inline bool dispatch_threads_impl(agx_cdm_stream *   s,
     s->cmd_offset          += AGX3_CDM_DIRECT_LAUNCH_BYTES + AGX3_CDM_BARRIER_BYTES;
 
     s->stats.dispatches++;
+    if (post_barrier != AGX_BARRIER_NONE) {
+        s->hazard.on_barrier(post_barrier);
+    }
     if (emit_mode == AGX_BARRIER_WEAK_WFI) {
         s->stats.weak_wfi_barriers++;
     } else if (emit_mode == AGX_BARRIER_STRONG_USC) {
@@ -1470,6 +1477,9 @@ bool agx_cdm_dispatch_indirect(agx_cdm_stream *   s,
 
     s->stats.dispatches++;
     s->stats.indirect_dispatches++;
+    if (post_barrier != AGX_BARRIER_NONE) {
+        s->hazard.on_barrier(post_barrier);
+    }
     if (emit_mode == AGX_BARRIER_WEAK_WFI) {
         s->stats.weak_wfi_barriers++;
     } else if (emit_mode == AGX_BARRIER_STRONG_USC) {
@@ -1484,6 +1494,7 @@ bool agx_cdm_barrier(agx_cdm_stream * s, agx_barrier_mode mode) {
     if (!s || s->terminated || mode == AGX_BARRIER_NONE) {
         return true;
     }
+    s->hazard.on_barrier(mode);
     if (s->cmd_offset == 0 || s->last_barrier_off == SIZE_MAX) {
         return true;
     }
@@ -1502,6 +1513,98 @@ bool agx_cdm_barrier(agx_cdm_stream * s, agx_barrier_mode mode) {
         }
     }
     return true;
+}
+
+bool agx_cdm_hazard_check_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_AGX_HAZARD_CHECK");
+        return v && v[0] && v[0] != '0';
+    }();
+    return enabled;
+}
+
+void agx_cdm_hazard_reset(agx_cdm_stream * s) {
+    if (s) {
+        s->hazard.reset();
+    }
+}
+
+bool agx_cdm_assert_disjoint(agx_cdm_stream *           s,
+                             const agx_cdm_buf_access * reads,
+                             uint32_t                   n_reads,
+                             const agx_cdm_buf_access * writes,
+                             uint32_t                   n_writes,
+                             const char *               label) {
+    if (AGX_LIKELY(!agx_cdm_hazard_check_enabled())) {
+        return true;
+    }
+    if (!s) {
+        return false;
+    }
+    if (s->hazard.has_dispatched) {
+        const agx_barrier_mode req = s->hazard.classify(reads, n_reads, writes, n_writes, /*strong_war=*/false);
+        if (AGX_UNLIKELY(req != AGX_BARRIER_NONE)) {
+            const char * tag = label ? label : "unnamed";
+            AGX_LOG_ERROR("GGML_AGX_HAZARD_CHECK FATAL: concurrent dispatch '%s' aliases pending wave range (required barrier=%u, pending_w=%u, pending_r=%u)!",
+                          tag, (unsigned) req, s->hazard.n_writes, s->hazard.n_reads);
+            for (uint32_t i = 0u; i < n_reads; ++i) {
+                for (uint32_t j = 0u; j < s->hazard.n_writes; ++j) {
+                    if (reads[i].overlaps(s->hazard.pending_writes[j])) {
+                        AGX_LOG_ERROR("  RAW conflict: read=[0x%llx, 0x%llx) vs pending_write=[0x%llx, 0x%llx)",
+                                      (unsigned long long) reads[i].va, (unsigned long long) reads[i].end(),
+                                      (unsigned long long) s->hazard.pending_writes[j].va,
+                                      (unsigned long long) s->hazard.pending_writes[j].end());
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < n_writes; ++i) {
+                for (uint32_t j = 0u; j < s->hazard.n_writes; ++j) {
+                    if (writes[i].overlaps(s->hazard.pending_writes[j])) {
+                        AGX_LOG_ERROR("  WAW conflict: write=[0x%llx, 0x%llx) vs pending_write=[0x%llx, 0x%llx)",
+                                      (unsigned long long) writes[i].va, (unsigned long long) writes[i].end(),
+                                      (unsigned long long) s->hazard.pending_writes[j].va,
+                                      (unsigned long long) s->hazard.pending_writes[j].end());
+                    }
+                }
+                for (uint32_t j = 0u; j < s->hazard.n_reads; ++j) {
+                    if (writes[i].overlaps(s->hazard.pending_reads[j])) {
+                        AGX_LOG_ERROR("  WAR conflict: write=[0x%llx, 0x%llx) vs pending_read=[0x%llx, 0x%llx)",
+                                      (unsigned long long) writes[i].va, (unsigned long long) writes[i].end(),
+                                      (unsigned long long) s->hazard.pending_reads[j].va,
+                                      (unsigned long long) s->hazard.pending_reads[j].end());
+                    }
+                }
+            }
+            std::abort();
+        }
+        s->hazard.checked_concurrent_pairs++;
+    }
+    s->hazard.record(reads, n_reads, writes, n_writes);
+    return true;
+}
+
+agx_barrier_mode agx_cdm_auto_barrier(agx_cdm_stream *           s,
+                                      const agx_cdm_buf_access * reads,
+                                      uint32_t                   n_reads,
+                                      const agx_cdm_buf_access * writes,
+                                      uint32_t                   n_writes,
+                                      bool                       strong_war) {
+    if (!s) {
+        return AGX_BARRIER_NONE;
+    }
+    const agx_barrier_mode mode = s->hazard.classify(reads, n_reads, writes, n_writes, strong_war);
+    if (mode != AGX_BARRIER_NONE) {
+        agx_cdm_barrier(s, mode);
+        if (mode >= AGX_BARRIER_STRONG_USC) {
+            s->hazard.auto_strong_usc++;
+        } else {
+            s->hazard.auto_wfi++;
+        }
+    } else if (s->hazard.has_dispatched) {
+        s->hazard.auto_elided++;
+    }
+    s->hazard.record(reads, n_reads, writes, n_writes);
+    return mode;
 }
 
 static inline uint32_t agx_cmd_offset_tier(size_t cmd_bytes) {

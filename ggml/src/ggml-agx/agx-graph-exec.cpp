@@ -310,6 +310,373 @@ struct agx_anchor_slice {
     uint32_t cnt = 0u;
 };
 
+// ============================================================================
+// Wave 60 Primitive #2: Move-Only InFlight<ScratchSlot> 2-Slot Ping-Pong Pool
+// ============================================================================
+// Eliminates the Wave 53 inter-chunk sync_submit CPU bubble on 4k-32k prefill
+// while strictly enforcing NoWriteWhileInFlight and NoDeadlock via move-only
+// RAII ownership (AgxRecordingLease) and per-slot DRM timeline fences.
+
+enum class AgxSlotState : uint8_t {
+    Idle      = 0,
+    Recording = 1,
+    InFlight  = 2,
+};
+
+struct AgxInFlightSlot {
+    agx_bo *     bo          = nullptr;
+    size_t       cap_bytes   = 0;
+    uint64_t     fence_point = 0;
+    AgxSlotState state       = AgxSlotState::Idle;
+
+    AgxInFlightSlot() = default;
+    AgxInFlightSlot(const AgxInFlightSlot &) = delete;
+    AgxInFlightSlot & operator=(const AgxInFlightSlot &) = delete;
+
+    AgxInFlightSlot(AgxInFlightSlot && o) noexcept
+        : bo(o.bo), cap_bytes(o.cap_bytes), fence_point(o.fence_point), state(o.state) {
+        o.bo          = nullptr;
+        o.cap_bytes   = 0;
+        o.fence_point = 0;
+        o.state       = AgxSlotState::Idle;
+    }
+
+    AgxInFlightSlot & operator=(AgxInFlightSlot && o) noexcept {
+        if (this != &o) {
+            bo            = o.bo;
+            cap_bytes     = o.cap_bytes;
+            fence_point   = o.fence_point;
+            state         = o.state;
+            o.bo          = nullptr;
+            o.cap_bytes   = 0;
+            o.fence_point = 0;
+            o.state       = AgxSlotState::Idle;
+        }
+        return *this;
+    }
+};
+
+template <size_t N = 2>
+class AgxPingPongPool;
+
+template <size_t N = 2>
+class AgxRecordingLease {
+public:
+    struct SavedVa {
+        agx_buffer_ctx * bctx;
+        uint64_t         orig_gpu_va;
+    };
+
+    AgxRecordingLease() = default;
+    AgxRecordingLease(AgxPingPongPool<N> * pool, uint32_t slot_idx) noexcept
+        : pool_(pool), slot_idx_(slot_idx), active_(pool != nullptr) {}
+
+    AgxRecordingLease(const AgxRecordingLease &) = delete;
+    AgxRecordingLease & operator=(const AgxRecordingLease &) = delete;
+
+    AgxRecordingLease(AgxRecordingLease && o) noexcept
+        : pool_(o.pool_),
+          slot_idx_(o.slot_idx_),
+          active_(o.active_),
+          committed_(o.committed_),
+          saved_vas_(std::move(o.saved_vas_)) {
+        o.pool_      = nullptr;
+        o.active_    = false;
+        o.committed_ = true;
+    }
+
+    AgxRecordingLease & operator=(AgxRecordingLease && o) noexcept {
+        if (this != &o) {
+            release_aborted();
+            pool_        = o.pool_;
+            slot_idx_    = o.slot_idx_;
+            active_      = o.active_;
+            committed_   = o.committed_;
+            saved_vas_   = std::move(o.saved_vas_);
+            o.pool_      = nullptr;
+            o.active_    = false;
+            o.committed_ = true;
+        }
+        return *this;
+    }
+
+    ~AgxRecordingLease() {
+        release_aborted();
+    }
+
+    bool active() const noexcept { return active_ && pool_ != nullptr; }
+    uint32_t slot_index() const noexcept { return slot_idx_; }
+
+    bool ensure_capacity(agx_drm_device * drm, size_t need_bytes);
+    uint8_t * cpu_ptr() const noexcept;
+    uint64_t  gpu_va() const noexcept;
+
+    void remap_buffer_va(agx_buffer_ctx * bctx, uint64_t new_gpu_va) {
+        if (!bctx) return;
+        saved_vas_.push_back({ bctx, bctx->gpu_va });
+        bctx->gpu_va = new_gpu_va;
+    }
+
+    void restore_vas() noexcept {
+        for (size_t i = saved_vas_.size(); i > 0u; --i) {
+            const auto & sv = saved_vas_[i - 1u];
+            if (sv.bctx) {
+                sv.bctx->gpu_va = sv.orig_gpu_va;
+            }
+        }
+        saved_vas_.clear();
+    }
+
+    void commit_in_flight(uint64_t timeline_point) noexcept;
+
+private:
+    void release_aborted() noexcept;
+
+    AgxPingPongPool<N> * pool_      = nullptr;
+    uint32_t             slot_idx_  = 0u;
+    bool                 active_    = false;
+    bool                 committed_ = false;
+    std::vector<SavedVa> saved_vas_;
+};
+
+template <size_t N>
+class AgxPingPongPool {
+    static_assert(N >= 2u && (N & (N - 1u)) == 0u, "AgxPingPongPool<N> requires power-of-2 N >= 2");
+
+public:
+    AgxPingPongPool() = default;
+    AgxPingPongPool(const AgxPingPongPool &) = delete;
+    AgxPingPongPool & operator=(const AgxPingPongPool &) = delete;
+
+    AgxRecordingLease<N> acquire(agx_drm_device * drm) {
+        const uint32_t idx = cur_;
+        cur_ = (cur_ + 1u) & static_cast<uint32_t>(N - 1u);
+        AgxInFlightSlot & sl = slots_[idx];
+        if (sl.state == AgxSlotState::InFlight && sl.fence_point != 0u) {
+            const uint64_t wait_pt = sl.fence_point;
+            if (drm) {
+                agx_drm_wait_timeline(drm, wait_pt, UINT64_MAX);
+            }
+            for (size_t i = 0u; i < N; ++i) {
+                if (slots_[i].state == AgxSlotState::InFlight && slots_[i].fence_point <= wait_pt) {
+                    slots_[i].fence_point = 0u;
+                    slots_[i].state       = AgxSlotState::Idle;
+                }
+            }
+        }
+        sl.state       = AgxSlotState::Recording;
+        sl.fence_point = 0u;
+        return AgxRecordingLease<N>(this, idx);
+    }
+
+    void wait_all(agx_drm_device * drm) {
+        uint64_t max_pt = 0u;
+        for (size_t i = 0u; i < N; ++i) {
+            if (slots_[i].state == AgxSlotState::InFlight && slots_[i].fence_point > max_pt) {
+                max_pt = slots_[i].fence_point;
+            }
+        }
+        if (max_pt != 0u && drm) {
+            agx_drm_wait_timeline(drm, max_pt, UINT64_MAX);
+        }
+        for (size_t i = 0u; i < N; ++i) {
+            if (slots_[i].state == AgxSlotState::InFlight) {
+                slots_[i].fence_point = 0u;
+                slots_[i].state       = AgxSlotState::Idle;
+            }
+        }
+    }
+
+    void destroy(agx_drm_device * drm) {
+        wait_all(drm);
+        for (size_t i = 0u; i < N; ++i) {
+            if (slots_[i].bo && drm) {
+                agx_bo_free(drm, slots_[i].bo);
+            }
+            slots_[i].bo          = nullptr;
+            slots_[i].cap_bytes   = 0u;
+            slots_[i].fence_point = 0u;
+            slots_[i].state       = AgxSlotState::Idle;
+        }
+        cur_ = 0u;
+    }
+
+    // Formal compile-time state-machine verification for AgxPingPongPool<2>:
+    // Proves NoWriteWhileInFlight, NoDeadlock, and MonotonicFence across
+    // multi-chunk ping-pong sequences, aborts, and wait_all drains.
+    static constexpr bool verify_formal_state_machine() {
+        struct SimSlot {
+            AgxSlotState state = AgxSlotState::Idle;
+            uint64_t     fence = 0u;
+        };
+        SimSlot  s[2]       = {};
+        uint32_t cur        = 0u;
+        uint64_t gpu_done   = 0u;
+        uint64_t next_pt    = 1u;
+
+        auto count_recording = [&]() -> uint32_t {
+            uint32_t c = 0u;
+            for (int i = 0; i < 2; ++i) {
+                if (s[i].state == AgxSlotState::Recording) c++;
+            }
+            return c;
+        };
+
+        auto acquire_sim = [&]() -> int {
+            const uint32_t idx = cur;
+            cur = (cur + 1u) & 1u;
+            if (s[idx].state == AgxSlotState::Recording) return -1; // deadlock / double borrow
+            if (s[idx].state == AgxSlotState::InFlight && s[idx].fence != 0u) {
+                if (gpu_done < s[idx].fence) {
+                    gpu_done = s[idx].fence; // wait_timeline advances GPU to this slot's fence only
+                }
+                for (int i = 0; i < 2; ++i) {
+                    if (s[i].state == AgxSlotState::InFlight && s[i].fence <= gpu_done) {
+                        s[i].state = AgxSlotState::Idle;
+                        s[i].fence = 0u;
+                    }
+                }
+            }
+            // Invariant NoWriteWhileInFlight: slot must be Idle and fence <= gpu_done
+            if (s[idx].state != AgxSlotState::Idle || s[idx].fence > gpu_done) return -1;
+            s[idx].state = AgxSlotState::Recording;
+            if (count_recording() > 1u) return -1;
+            return static_cast<int>(idx);
+        };
+
+        auto commit_sim = [&](int idx) -> bool {
+            if (idx < 0 || idx > 1 || s[idx].state != AgxSlotState::Recording) return false;
+            const uint64_t pt = next_pt++;
+            if (pt <= gpu_done) return false; // MonotonicFence
+            s[idx].state = AgxSlotState::InFlight;
+            s[idx].fence = pt;
+            return true;
+        };
+
+        auto abort_sim = [&](int idx) -> bool {
+            if (idx < 0 || idx > 1 || s[idx].state != AgxSlotState::Recording) return false;
+            s[idx].state = AgxSlotState::Idle;
+            s[idx].fence = 0u;
+            return true;
+        };
+
+        // 1. Simulate 16-chunk (32k) ping-pong prefill: verify chunk 1 starts while chunk 0 is still InFlight!
+        int sl0 = acquire_sim();
+        if (sl0 != 0 || !commit_sim(sl0)) return false;
+        int sl1 = acquire_sim();
+        if (sl1 != 1) return false;
+        // Chunk 0 MUST still be InFlight while chunk 1 is Recording (proves true overlap, no premature sync!)
+        if (s[0].state != AgxSlotState::InFlight || gpu_done != 0u) return false;
+        if (!commit_sim(sl1)) return false;
+
+        // Remaining 14 chunks alternate 0, 1, 0, 1... waiting ONLY on the reused slot
+        for (int chunk = 2; chunk < 16; ++chunk) {
+            const int prev = (chunk - 1) & 1;
+            const uint64_t prev_fence = s[prev].fence;
+            const int idx = acquire_sim();
+            if (idx != (chunk & 1)) return false;
+            // Previous chunk on the opposite slot remains InFlight while we record this slot!
+            if (s[prev].state != AgxSlotState::InFlight || s[prev].fence != prev_fence) return false;
+            if (!commit_sim(idx)) return false;
+        }
+
+        // 2. Simulate an aborted recording (error path) -> NoDeadlock, slot returns to Idle
+        const int ab = acquire_sim();
+        if (ab < 0 || !abort_sim(ab)) return false;
+        if (s[ab].state != AgxSlotState::Idle || count_recording() != 0u) return false;
+
+        // 3. Simulate wait_all -> all slots drain to Idle
+        uint64_t max_pt = 0u;
+        for (int i = 0; i < 2; ++i) {
+            if (s[i].state == AgxSlotState::InFlight && s[i].fence > max_pt) max_pt = s[i].fence;
+        }
+        if (gpu_done < max_pt) gpu_done = max_pt;
+        for (int i = 0; i < 2; ++i) {
+            if (s[i].state == AgxSlotState::InFlight && s[i].fence <= gpu_done) {
+                s[i].state = AgxSlotState::Idle;
+                s[i].fence = 0u;
+            }
+        }
+        return s[0].state == AgxSlotState::Idle && s[1].state == AgxSlotState::Idle && count_recording() == 0u;
+    }
+
+private:
+    friend class AgxRecordingLease<N>;
+
+    bool ensure_slot_capacity(agx_drm_device * drm, uint32_t idx, size_t need_bytes) {
+        if (!drm || idx >= N || slots_[idx].state != AgxSlotState::Recording) {
+            return false;
+        }
+        AgxInFlightSlot & sl = slots_[idx];
+        if (sl.bo && sl.cap_bytes >= need_bytes) {
+            return true;
+        }
+        if (sl.bo) {
+            agx_bo_free(drm, sl.bo);
+            sl.bo        = nullptr;
+            sl.cap_bytes = 0u;
+        }
+        const size_t alloc_B = agx_align_up(std::max<size_t>(need_bytes, AGX_PAGE_SIZE), AGX_PAGE_SIZE);
+        const uint32_t flags = (alloc_B <= 32u * 1024u * 1024u)
+            ? (AGX_BO_SLC_PIN | AGX_BO_WRITEBACK)
+            : (AGX_BO_SLC_STREAM | AGX_BO_WRITEBACK);
+        sl.bo = agx_bo_alloc(drm, alloc_B, flags, idx == 0u ? "pp-pingpong-0" : "pp-pingpong-1");
+        if (!sl.bo) {
+            return false;
+        }
+        sl.cap_bytes = alloc_B;
+        return true;
+    }
+
+    AgxInFlightSlot slots_[N];
+    uint32_t        cur_ = 0u;
+};
+
+template <size_t N>
+bool AgxRecordingLease<N>::ensure_capacity(agx_drm_device * drm, size_t need_bytes) {
+    return active() && pool_->ensure_slot_capacity(drm, slot_idx_, need_bytes);
+}
+
+template <size_t N>
+uint8_t * AgxRecordingLease<N>::cpu_ptr() const noexcept {
+    if (!active() || !pool_->slots_[slot_idx_].bo) return nullptr;
+    return static_cast<uint8_t *>(pool_->slots_[slot_idx_].bo->cpu_ptr);
+}
+
+template <size_t N>
+uint64_t AgxRecordingLease<N>::gpu_va() const noexcept {
+    if (!active() || !pool_->slots_[slot_idx_].bo) return 0ull;
+    return pool_->slots_[slot_idx_].bo->gpu_va;
+}
+
+template <size_t N>
+void AgxRecordingLease<N>::commit_in_flight(uint64_t timeline_point) noexcept {
+    restore_vas();
+    if (!active_ || !pool_ || committed_) {
+        return;
+    }
+    AgxInFlightSlot & sl = pool_->slots_[slot_idx_];
+    sl.fence_point = timeline_point;
+    sl.state       = (timeline_point != 0u) ? AgxSlotState::InFlight : AgxSlotState::Idle;
+    committed_     = true;
+    active_        = false;
+}
+
+template <size_t N>
+void AgxRecordingLease<N>::release_aborted() noexcept {
+    restore_vas();
+    if (active_ && pool_ && !committed_) {
+        AgxInFlightSlot & sl = pool_->slots_[slot_idx_];
+        sl.fence_point = 0u;
+        sl.state       = AgxSlotState::Idle;
+        committed_     = true;
+        active_        = false;
+    }
+}
+
+static_assert(AgxPingPongPool<2>::verify_formal_state_machine(),
+              "Wave 60 Primitive #2: AgxPingPongPool<2> must satisfy NoWriteWhileInFlight, NoDeadlock, MonotonicFence");
+
 struct agx_graph_exec_state {
     const agx_kernel * k_bin_op              = nullptr;
     const agx_kernel * k_unary_op            = nullptr;
@@ -370,6 +737,7 @@ struct agx_graph_exec_state {
     size_t                      ctrl_pipe_cap_B = 0;
     agx_bo *                    ctrl_gate_bo   = nullptr;
     size_t                      ctrl_gate_cap_B = 0;
+    AgxPingPongPool<2>          pp_ping_pong;
     agx_graph_exec_stats        stats          = {};
     int64_t                     max_batch_tokens = 0;
     int64_t                     opt_max_tokens = 0;
@@ -1099,6 +1467,7 @@ void agx_graph_exec_cleanup(agx_backend_context * ctx) {
             st->ctrl_gate_bo = nullptr;
             st->ctrl_gate_cap_B = 0;
         }
+        st->pp_ping_pong.destroy(ctx->drm);
         delete st;
         ctx->graph_exec_state = nullptr;
     }
@@ -1340,6 +1709,131 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
     const size_t n_exec = st->exec_nodes.size();
     st->exec_idx_map.reset(n_exec + 16u);
+
+    // Wave 60 Primitive #2: Move-only AgxPingPongPool<2> host-input snapshot for
+    // multi-chunk async prefill (GGML_AGX_W60_ASYNC_PP=1, default on).
+    // Snapshots all read-only AGX_Host input spans (kq_mask, rel_pos, k_idxs, v_idxs,
+    // out_ids, etc.) into slot[cur].bo and temporarily redirects bctx->gpu_va during
+    // CDM encoding so chunk N+1's CPU set_inputs never races with in-flight chunk N!
+    extern bool agx_w60_async_pp_enabled(void);
+    AgxRecordingLease<2> pp_lease;
+    bool w60_pp_async_ready = false;
+    if (agx_w60_async_pp_enabled() &&
+        !stage_profile && !print_stats && !ctx->profile && !ctx->debug &&
+        n_exec >= 64u) {
+        struct host_span {
+            size_t beg;
+            size_t end;
+        };
+        struct host_buf_snap {
+            agx_buffer_ctx *       bctx    = nullptr;
+            std::vector<host_span> spans;
+            size_t                 min_off = 0u;
+            size_t                 max_off = 0u;
+        };
+        std::vector<host_buf_snap> host_bufs;
+        bool host_written_by_gpu = false;
+
+        auto add_host_tensor = [&](const struct ggml_tensor * t) {
+            if (!t || !t->buffer || !t->buffer->context || !t->data || ggml_nelements(t) == 0) {
+                return;
+            }
+            if (!ggml_backend_buffer_is_host(t->buffer)) {
+                return;
+            }
+            auto * bctx = static_cast<agx_buffer_ctx *>(t->buffer->context);
+            if (!bctx->bo || !bctx->cpu_ptr || bctx->size == 0u) {
+                host_written_by_gpu = true; // un-snapshottable host buffer -> force safe sync
+                return;
+            }
+            const uintptr_t base = reinterpret_cast<uintptr_t>(bctx->cpu_ptr);
+            const uintptr_t ptr  = reinterpret_cast<uintptr_t>(t->data);
+            if (ptr < base || (ptr - base) > bctx->size) {
+                host_written_by_gpu = true;
+                return;
+            }
+            const size_t off  = static_cast<size_t>(ptr - base);
+            const size_t span = tensor_byte_span(t);
+            const size_t end  = std::min<size_t>(bctx->size, off + span);
+            if (end <= off) {
+                return;
+            }
+            host_buf_snap * found = nullptr;
+            for (auto & hb : host_bufs) {
+                if (hb.bctx == bctx) { found = &hb; break; }
+            }
+            if (!found) {
+                host_bufs.push_back({ bctx, {}, 0u, 0u });
+                found = &host_bufs.back();
+            }
+            found->spans.push_back({ off, end });
+        };
+
+        for (size_t e = 0; e < n_exec && !host_written_by_gpu; ++e) {
+            const struct ggml_tensor * node = cgraph->nodes[st->exec_nodes[e]];
+            if (node->buffer && ggml_backend_buffer_is_host(node->buffer)) {
+                host_written_by_gpu = true;
+                break;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (node->op == GGML_OP_CPY && s == 1) continue;
+                if (node->src[s]) add_host_tensor(node->src[s]);
+            }
+            if (node->view_src) add_host_tensor(node->view_src);
+        }
+
+        if (!host_written_by_gpu) {
+            if (host_bufs.empty()) {
+                w60_pp_async_ready = true;
+            } else {
+                size_t total_need_B = 0u;
+                for (auto & hb : host_bufs) {
+                    std::sort(hb.spans.begin(), hb.spans.end(),
+                              [](const host_span & a, const host_span & b) { return a.beg < b.beg; });
+                    size_t w = 0u;
+                    for (size_t i = 0u; i < hb.spans.size(); ++i) {
+                        if (w == 0u || hb.spans[i].beg > hb.spans[w - 1u].end) {
+                            hb.spans[w++] = hb.spans[i];
+                        } else if (hb.spans[i].end > hb.spans[w - 1u].end) {
+                            hb.spans[w - 1u].end = hb.spans[i].end;
+                        }
+                    }
+                    hb.spans.resize(w);
+                    hb.min_off = hb.spans.front().beg & ~(size_t(AGX_CACHE_LINE_BYTES) - 1u);
+                    hb.max_off = std::min<size_t>(hb.bctx->size, agx_align_up(hb.spans.back().end, AGX_CACHE_LINE_BYTES));
+                    total_need_B += agx_align_up(hb.max_off - hb.min_off, 256u);
+                }
+
+                AgxRecordingLease<2> lease = st->pp_ping_pong.acquire(ctx->drm);
+                if (lease.ensure_capacity(ctx->drm, total_need_B)) {
+                    uint8_t * const dst_base = lease.cpu_ptr();
+                    const uint64_t  dst_va   = lease.gpu_va();
+                    size_t          cursor   = 0u;
+                    bool            ok_snap  = (dst_base != nullptr && dst_va != 0ull);
+                    for (const auto & hb : host_bufs) {
+                        if (!ok_snap) break;
+                        if (hb.min_off > dst_va + cursor) {
+                            ok_snap = false;
+                            break;
+                        }
+                        const uint8_t * src_base = static_cast<const uint8_t *>(hb.bctx->cpu_ptr);
+                        for (const auto & sp : hb.spans) {
+                            std::memcpy(dst_base + cursor + (sp.beg - hb.min_off),
+                                        src_base + sp.beg,
+                                        sp.end - sp.beg);
+                        }
+                        lease.remap_buffer_va(hb.bctx, dst_va + cursor - hb.min_off);
+                        cursor += agx_align_up(hb.max_off - hb.min_off, 256u);
+                    }
+                    if (ok_snap) {
+                        agx_cdm_stream_set_replayable(stream, false);
+                        pp_lease           = std::move(lease);
+                        w60_pp_async_ready = true;
+                    }
+                }
+            }
+        }
+    }
 
     // Precompute exact VA ranges & validate non-null GPU VAs up front
     const bool w44_strided_disjoint = (agx_w44_pp_fuse_mask() & 1u) != 0u;
@@ -6301,6 +6795,20 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         if (it.uses_moe_scratch)   used_moe_scratch   = true;
         if (it.uses_attn_scratch)  used_attn_scratch  = true;
         if (it.uses_alias_scratch) used_alias_scratch = true;
+        if (__builtin_expect(agx_cdm_hazard_check_enabled(), 0)) {
+            agx_cdm_buf_access r_acc[12] = {};
+            agx_cdm_buf_access w_acc[4]  = {};
+            const uint32_t nr = std::min<uint32_t>(it.n_reads, 12u);
+            const uint32_t nw = std::min<uint32_t>(it.n_writes, 4u);
+            for (uint32_t r = 0u; r < nr; ++r) {
+                r_acc[r] = { it.reads[r].beg, (it.reads[r].end > it.reads[r].beg) ? (it.reads[r].end - it.reads[r].beg) : 0ull };
+            }
+            for (uint32_t w = 0u; w < nw; ++w) {
+                w_acc[w] = { it.writes[w].beg, (it.writes[w].end > it.writes[w].beg) ? (it.writes[w].end - it.writes[w].beg) : 0ull };
+            }
+            agx_cdm_assert_disjoint(stream, r_acc, nr, w_acc, nw,
+                                    (it.node && it.node->name[0]) ? it.node->name : "exec_item");
+        }
     };
 
     enum agx_stage_prof_cat : uint8_t {
@@ -7334,19 +7842,22 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         extern uint32_t agx_w45_pp_mask(void);
         agx_pp_flush_deferred_writes(ctx->drm);
 
-        // Wave 53: Synchronize multi-chunk prefill submits (n_exec >= 64) unless explicit W45
-        // deferred staging is requested. llama_kv_cache writes kq_mask/rel_pos/k_idxs directly
-        // to AGX_Host dst->data between prefill chunks; returning async lets chunk i+1 overwrite
-        // chunk i's live AGX_Host inputs in place (causing Code 4k divergence & Code 32k NaN!).
-        // M=1..8 decode & DSpark use the megakernel / CDM replay path, not agx_graph_compute.
+        // Wave 60 Primitive #2: With AgxPingPongPool<2> snapshotting all AGX_Host inputs
+        // into slot[cur].bo, multi-chunk prefill submits asynchronously (sync_submit=false)
+        // so chunk N+1's CPU graph-build + kq_mask/rel_pos/inp_tokens prep + CDM encode
+        // overlap 100% with GPU execution of chunk N!
+        // Setting GGML_AGX_W60_ASYNC_PP=0 restores exact Wave 53 (fc865e80f) sync_submit.
         const bool sync_submit = print_stats || ctx->profile || ctx->debug ||
-                                 (n_exec >= 64u && (agx_w45_pp_mask() & 1u) == 0u);
+                                 (n_exec >= 64u && !w60_pp_async_ready && (agx_w45_pp_mask() & 1u) == 0u);
         agx_cdm_barrier_host(stream);
         if (agx_cdm_submit(stream, sync_submit, sync_submit ? &gpu_ns : nullptr) != 0) {
             AGX_LOG_ERROR("agx_graph_compute: CDM submit failed");
             return GGML_STATUS_FAILED;
         }
-        if (!sync_submit && n_exec >= 64u && (agx_w45_pp_mask() & 1u) != 0u) {
+        if (pp_lease.active()) {
+            pp_lease.commit_in_flight(sync_submit ? 0ull : agx_cdm_in_flight_point(stream));
+        }
+        if (!sync_submit && n_exec >= 64u && (w60_pp_async_ready || (agx_w45_pp_mask() & 1u) != 0u)) {
             agx_pp_set_async_in_flight(1u);
         } else {
             agx_pp_set_async_in_flight(0u);

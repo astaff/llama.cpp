@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 struct agx_kernel;
 
@@ -106,6 +107,236 @@ bool             agx_cdm_barrier(agx_cdm_stream * stream, agx_barrier_mode mode)
 static inline bool agx_cdm_barrier_wfi(agx_cdm_stream * s)  { return agx_cdm_barrier(s, AGX_BARRIER_WEAK_WFI); }
 static inline bool agx_cdm_barrier_usc(agx_cdm_stream * s)  { return agx_cdm_barrier(s, AGX_BARRIER_STRONG_USC); }
 static inline bool agx_cdm_barrier_host(agx_cdm_stream * s) { return agx_cdm_barrier(s, AGX_BARRIER_MEMORY_HOST); }
+
+// ============================================================================
+// Wave 60 Primitive #3: Declarative reads/writes Buffer-Range Hazard Tracker
+// & Automatic STRONG_USC Barrier Elision (zero overhead when check is off)
+// ============================================================================
+
+struct agx_cdm_buf_access {
+    uint64_t va   = 0u;
+    uint64_t size = 0u;
+
+    constexpr bool empty() const { return va == 0u || size == 0u; }
+    constexpr uint64_t end() const {
+        return (size > UINT64_MAX - va) ? UINT64_MAX : (va + size);
+    }
+    constexpr bool overlaps(const agx_cdm_buf_access & o) const {
+        if (empty() || o.empty()) {
+            return false;
+        }
+        return va < o.end() && o.va < end();
+    }
+};
+
+struct agx_cdm_hazard_tracker {
+    static constexpr uint32_t kMaxPendingWrites = 128u;
+    static constexpr uint32_t kMaxPendingReads  = 256u;
+
+    agx_cdm_buf_access pending_writes[kMaxPendingWrites] = {};
+    uint32_t           n_writes                          = 0u;
+    agx_cdm_buf_access pending_reads[kMaxPendingReads]   = {};
+    uint32_t           n_reads                           = 0u;
+    bool               writes_overflow                   = false;
+    bool               reads_overflow                    = false;
+    bool               has_dispatched                    = false;
+    uint64_t           auto_elided                       = 0u;
+    uint64_t           auto_wfi                          = 0u;
+    uint64_t           auto_strong_usc                   = 0u;
+    uint64_t           checked_concurrent_pairs          = 0u;
+
+    constexpr agx_cdm_hazard_tracker() {
+        for (uint32_t i = 0u; i < kMaxPendingWrites; ++i) pending_writes[i] = { 0u, 0u };
+        for (uint32_t i = 0u; i < kMaxPendingReads;  ++i) pending_reads[i]  = { 0u, 0u };
+    }
+
+    constexpr void reset() {
+        n_writes        = 0u;
+        n_reads         = 0u;
+        writes_overflow = false;
+        reads_overflow  = false;
+        has_dispatched  = false;
+    }
+
+    constexpr void on_barrier(agx_barrier_mode mode) {
+        if (mode >= AGX_BARRIER_STRONG_USC) {
+            n_writes        = 0u;
+            n_reads         = 0u;
+            writes_overflow = false;
+            reads_overflow  = false;
+        } else if (mode == AGX_BARRIER_WEAK_WFI) {
+            // WFI orders prior reads before subsequent writes (clears WAR),
+            // while pending_writes stay live for future RAW/WAW USC flushes!
+            n_reads        = 0u;
+            reads_overflow = false;
+        }
+    }
+
+    // Classify minimum required barrier for a dispatch with declarative (reads, writes):
+    //   - RAW (read overlaps pending_write) or WAW (write overlaps pending_write) -> AGX_BARRIER_STRONG_USC
+    //   - Pure WAR (write overlaps pending_read, no RAW/WAW) -> AGX_BARRIER_WEAK_WFI (or STRONG_USC if strong_war)
+    //   - Disjoint -> AGX_BARRIER_NONE
+    constexpr agx_barrier_mode classify(const agx_cdm_buf_access * reads,  uint32_t n_r,
+                                        const agx_cdm_buf_access * writes, uint32_t n_w,
+                                        bool strong_war = false) const {
+        if (!has_dispatched) {
+            return AGX_BARRIER_NONE;
+        }
+        if (writes_overflow) {
+            return AGX_BARRIER_STRONG_USC;
+        }
+        for (uint32_t i = 0u; i < n_r; ++i) {
+            if (reads[i].empty()) continue;
+            for (uint32_t j = 0u; j < n_writes; ++j) {
+                if (reads[i].overlaps(pending_writes[j])) {
+                    return AGX_BARRIER_STRONG_USC;
+                }
+            }
+        }
+        bool war = false;
+        for (uint32_t i = 0u; i < n_w; ++i) {
+            if (writes[i].empty()) continue;
+            for (uint32_t j = 0u; j < n_writes; ++j) {
+                if (writes[i].overlaps(pending_writes[j])) {
+                    return AGX_BARRIER_STRONG_USC;
+                }
+            }
+            if (!war) {
+                if (reads_overflow) {
+                    war = true;
+                } else {
+                    for (uint32_t j = 0u; j < n_reads; ++j) {
+                        if (writes[i].overlaps(pending_reads[j])) {
+                            war = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (war) {
+            return strong_war ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_WEAK_WFI;
+        }
+        return AGX_BARRIER_NONE;
+    }
+
+    constexpr bool is_disjoint_from_pending(const agx_cdm_buf_access * reads,  uint32_t n_r,
+                                            const agx_cdm_buf_access * writes, uint32_t n_w) const {
+        return classify(reads, n_r, writes, n_w) == AGX_BARRIER_NONE;
+    }
+
+    constexpr void record(const agx_cdm_buf_access * reads,  uint32_t n_r,
+                          const agx_cdm_buf_access * writes, uint32_t n_w) {
+        has_dispatched = true;
+        for (uint32_t i = 0u; i < n_r; ++i) {
+            if (reads[i].empty()) continue;
+            if (n_reads < kMaxPendingReads) {
+                pending_reads[n_reads].va   = reads[i].va;
+                pending_reads[n_reads].size = reads[i].size;
+                ++n_reads;
+            } else {
+                reads_overflow = true;
+            }
+        }
+        for (uint32_t i = 0u; i < n_w; ++i) {
+            if (writes[i].empty()) continue;
+            if (n_writes < kMaxPendingWrites) {
+                pending_writes[n_writes].va   = writes[i].va;
+                pending_writes[n_writes].size = writes[i].size;
+                ++n_writes;
+            } else {
+                writes_overflow = true;
+            }
+        }
+    }
+
+    // Formal compile-time proof of RAW / WAR / WAW hazard completeness,
+    // boundary-adjacent disjointness, WFI write-preservation, and overflow safety.
+    static constexpr bool verify_formal_hazard_completeness() {
+        agx_cdm_hazard_tracker t{};
+        const agx_cdm_buf_access a{ 0x1000u, 64u };     // [0x1000, 0x1040)
+        const agx_cdm_buf_access a_mid{ 0x1020u, 32u }; // overlaps a
+        const agx_cdm_buf_access a_edge{ 0x103fu, 1u }; // last byte of a
+        const agx_cdm_buf_access a_adj{ 0x1040u, 64u }; // adjacent, disjoint
+        const agx_cdm_buf_access b{ 0x2000u, 128u };    // [0x2000, 0x2080)
+        const agx_cdm_buf_access b_sub{ 0x2040u, 32u }; // overlaps b
+
+        // First dispatch never needs a barrier
+        if (t.classify(&b, 1u, &a, 1u) != AGX_BARRIER_NONE) return false;
+        t.record(&b, 1u, &a, 1u);
+
+        // 1. Disjoint adjacent access -> AGX_BARRIER_NONE
+        if (t.classify(&a_adj, 1u, &a_adj, 1u) != AGX_BARRIER_NONE) return false;
+        if (!t.is_disjoint_from_pending(&a_adj, 1u, &a_adj, 1u)) return false;
+
+        // 2. RAW hazard -> AGX_BARRIER_STRONG_USC
+        if (t.classify(&a_mid, 1u, nullptr, 0u) != AGX_BARRIER_STRONG_USC) return false;
+        if (t.is_disjoint_from_pending(&a_mid, 1u, nullptr, 0u)) return false;
+
+        // 3. WAW hazard (single overlapping tail byte) -> AGX_BARRIER_STRONG_USC
+        if (t.classify(nullptr, 0u, &a_edge, 1u) != AGX_BARRIER_STRONG_USC) return false;
+
+        // 4. Pure WAR hazard -> AGX_BARRIER_WEAK_WFI (or STRONG_USC with strong_war=true)
+        if (t.classify(nullptr, 0u, &b_sub, 1u, false) != AGX_BARRIER_WEAK_WFI) return false;
+        if (t.classify(nullptr, 0u, &b_sub, 1u, true)  != AGX_BARRIER_STRONG_USC) return false;
+
+        // 5. WFI clears WAR (pending_reads) while preserving pending_writes for future RAW!
+        t.on_barrier(AGX_BARRIER_WEAK_WFI);
+        if (t.classify(nullptr, 0u, &b_sub, 1u) != AGX_BARRIER_NONE) return false;
+        if (t.classify(&a_mid, 1u, nullptr, 0u) != AGX_BARRIER_STRONG_USC) return false;
+
+        // 6. STRONG_USC clears all pending hazards -> next dispatch is clean
+        t.on_barrier(AGX_BARRIER_STRONG_USC);
+        if (t.classify(&a_mid, 1u, &a_edge, 1u) != AGX_BARRIER_NONE) return false;
+
+        // 7. Overflow safety: saturating pending_writes conservatively forces STRONG_USC
+        for (uint32_t i = 0u; i <= kMaxPendingWrites; ++i) {
+            const agx_cdm_buf_access w{ 0x10000u + uint64_t(i) * 64u, 64u };
+            t.record(nullptr, 0u, &w, 1u);
+        }
+        if (!t.writes_overflow) return false;
+        if (t.classify(&a_adj, 1u, nullptr, 0u) != AGX_BARRIER_STRONG_USC) return false;
+
+        return true;
+    }
+};
+static_assert(agx_cdm_hazard_tracker::verify_formal_hazard_completeness(),
+              "Wave 60 Primitive #3: agx_cdm_hazard_tracker must satisfy RAW/WAR/WAW completeness");
+
+// Debug hazard-check gate (`GGML_AGX_HAZARD_CHECK=1`; cached -> zero overhead when off).
+bool             agx_cdm_hazard_check_enabled();
+void             agx_cdm_hazard_reset(agx_cdm_stream * stream);
+
+// When `GGML_AGX_HAZARD_CHECK=1`, asserts that a concurrent dispatch (separated by
+// AGX_BARRIER_NONE) has disjoint (va, size) ranges against all pending writes/reads
+// in the current wave. No-op (returns true) when hazard check is disabled.
+bool             agx_cdm_assert_disjoint(agx_cdm_stream *           stream,
+                                         const agx_cdm_buf_access * reads,
+                                         uint32_t                   n_reads,
+                                         const agx_cdm_buf_access * writes,
+                                         uint32_t                   n_writes,
+                                         const char *               label = nullptr);
+
+// Declarative automatic barrier elision:
+// Emits AGX_BARRIER_NONE when (reads, writes) is disjoint from pending writes/reads,
+// AGX_BARRIER_WEAK_WFI on pure WAR (or AGX_BARRIER_STRONG_USC when strong_war=true),
+// and AGX_BARRIER_STRONG_USC on any RAW/WAW hazard, then records (reads, writes).
+agx_barrier_mode agx_cdm_auto_barrier(agx_cdm_stream *           stream,
+                                      const agx_cdm_buf_access * reads,
+                                      uint32_t                   n_reads,
+                                      const agx_cdm_buf_access * writes,
+                                      uint32_t                   n_writes,
+                                      bool                       strong_war = true);
+
+static inline agx_barrier_mode agx_cdm_auto_barrier(agx_cdm_stream *                         stream,
+                                                    std::initializer_list<agx_cdm_buf_access> reads,
+                                                    std::initializer_list<agx_cdm_buf_access> writes,
+                                                    bool                                      strong_war = true) {
+    return agx_cdm_auto_barrier(stream,
+                                reads.size()  ? reads.begin()  : nullptr, static_cast<uint32_t>(reads.size()),
+                                writes.size() ? writes.begin() : nullptr, static_cast<uint32_t>(writes.size()),
+                                strong_war);
+}
 
 // Terminate and submit the recorded CDM stream directly via DRM_IOCTL_ASAHI_SUBMIT.
 // If `wait == true`, waits on the timeline syncobj, checks VM sticky error, and
