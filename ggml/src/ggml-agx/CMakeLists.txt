@@ -16,7 +16,9 @@ set(GGML_AGX_SOURCES
 set(GGML_AGX_OPTIONAL_SOURCES
     agx-repack.cpp
     agx-gemm.cpp
-    agx-inkling2.cpp
+    agx-inkling2-discover.cpp
+    agx-inkling2-dspark.cpp
+    agx-inkling2-target.cpp
     agx-graph-exec.cpp
     agx-kv-hybrid.cpp
     agx-moe.cpp

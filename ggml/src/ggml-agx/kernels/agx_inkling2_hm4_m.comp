@@ -972,8 +972,8 @@ void main() {
     }
 
     // Reduce 32-row partial sum_sq -> barrier_va + 1024 + c*384 (72 floats/channel)
-    const uint64_t part_va = pc.barrier_va + 1024ul + uint64_t(c) * 384ul;
-    const uint64_t cnt_va  = pc.barrier_va + 256ul  + uint64_t(c) * 128ul;
+    const uint64_t part_va = pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S3_PART_OFF) + uint64_t(c) * uint64_t(AGX_HMSYNC_CH_PART_STRIDE);
+    const uint64_t cnt_va  = pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S3_CNT_OFF) + uint64_t(c) * uint64_t(AGX_HMSYNC_CNT_STRIDE);
     float s_sg = subgroupAdd(v2);
     if (ln == 0u) sh_red[sg] = s_sg;
     barrier();
@@ -1397,7 +1397,7 @@ void main() {
     }
     barrier();
 
-    CohBufF32 part_dm = CohBufF32(pc.barrier_va + 2816ul);
+    CohBufF32 part_dm = CohBufF32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_PART_OFF));
     if (run_dm && tid < S) {
         part_dm.v[(tid * 4u + 0u) * 9u + wg] = sh_dm[tid][0][0] + sh_dm[tid][0][1];
         part_dm.v[(tid * 4u + 1u) * 9u + wg] = sh_dm[tid][1][0] + sh_dm[tid][1][1];
@@ -1405,7 +1405,7 @@ void main() {
         if (Q >= 3u) part_dm.v[(tid * 4u + 3u) * 9u + wg] = sh_dm[tid][3][0] + sh_dm[tid][3][1];
     }
 #if HAS_LOOP == 1
-    CohBufF32 part_mm = CohBufF32(pc.barrier_va + 7808ul);
+    CohBufF32 part_mm = CohBufF32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_PART_OFF) + uint64_t(AGX_HMSYNC_HM4_PART_MM_REL));
     if (tid < 2u) {
         [[unroll]] for (uint k = 0u; k < 5u; ++k) {
             part_mm.v[(tid * 5u + k) * 9u + wg] = sh_mm[tid][k][0] + sh_mm[tid][k][1];
@@ -1418,12 +1418,12 @@ void main() {
 
     // 3. Atomic last-WG election (cnt0 @ barrier_va + 2560, 9 WGs)
     if (tid == 0u) {
-        const uint prev    = atomicAdd(CohBufU32(pc.barrier_va + 2560ul).v[0], 1u,
+        const uint prev    = atomicAdd(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_CNT_OFF)).v[0], 1u,
                                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
                                        gl_SemanticsAcquireRelease);
         const uint is_last = (prev + 1u == 9u) ? 1u : 0u;
         if (is_last != 0u) {
-            atomicStore(CohBufU32(pc.barrier_va + 2560ul).v[0], 0u,
+            atomicStore(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_CNT_OFF)).v[0], 0u,
                         gl_ScopeDevice, gl_StorageSemanticsBuffer,
                         gl_SemanticsRelease | gl_SemanticsMakeAvailable);
         }
@@ -1709,8 +1709,8 @@ void main() {
         v2 = out_v * out_v;
     }
 
-    const uint64_t part_va = pc.barrier_va + 1024ul + uint64_t(c) * 384ul;
-    const uint64_t cnt_va  = pc.barrier_va + 256ul  + uint64_t(c) * 128ul;
+    const uint64_t part_va = pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S3_PART_OFF) + uint64_t(c) * uint64_t(AGX_HMSYNC_CH_PART_STRIDE);
+    const uint64_t cnt_va  = pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S3_CNT_OFF) + uint64_t(c) * uint64_t(AGX_HMSYNC_CNT_STRIDE);
     float s_sg = subgroupAdd(v2);
     if (ln == 0u) sh_red[sg] = s_sg;
     barrier();
@@ -1952,7 +1952,7 @@ void main() {
     }
     barrier();
 
-    CohBufF32 part_dm = CohBufF32(pc.barrier_va + 2816ul);
+    CohBufF32 part_dm = CohBufF32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_PART_OFF));
     if (run_dm && tid < S) {
         part_dm.v[(tid * 4u + 0u) * 9u + wg] = sh_dm[tid][0][0] + sh_dm[tid][0][1];
         part_dm.v[(tid * 4u + 1u) * 9u + wg] = sh_dm[tid][1][0] + sh_dm[tid][1][1];
@@ -1960,7 +1960,7 @@ void main() {
         if (Q >= 3u) part_dm.v[(tid * 4u + 3u) * 9u + wg] = sh_dm[tid][3][0] + sh_dm[tid][3][1];
     }
 #if HAS_LOOP == 1
-    CohBufF32 part_mm = CohBufF32(pc.barrier_va + 7808ul);
+    CohBufF32 part_mm = CohBufF32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_PART_OFF) + uint64_t(AGX_HMSYNC_HM4_PART_MM_REL));
     if (tid < 2u) {
         [[unroll]] for (uint k = 0u; k < 5u; ++k) {
             part_mm.v[(tid * 5u + k) * 9u + wg] = sh_mm[tid][k][0] + sh_mm[tid][k][1];
@@ -1973,12 +1973,12 @@ void main() {
 
     // 3. Atomic last-WG election (cnt0 @ barrier_va + 2560, 9 WGs)
     if (tid == 0u) {
-        const uint prev    = atomicAdd(CohBufU32(pc.barrier_va + 2560ul).v[0], 1u,
+        const uint prev    = atomicAdd(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_CNT_OFF)).v[0], 1u,
                                        gl_ScopeDevice, gl_StorageSemanticsBuffer,
                                        gl_SemanticsAcquireRelease);
         const uint is_last = (prev + 1u == 9u) ? 1u : 0u;
         if (is_last != 0u) {
-            atomicStore(CohBufU32(pc.barrier_va + 2560ul).v[0], 0u,
+            atomicStore(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S0_CNT_OFF)).v[0], 0u,
                         gl_ScopeDevice, gl_StorageSemanticsBuffer,
                         gl_SemanticsRelease | gl_SemanticsMakeAvailable);
         }
@@ -2356,8 +2356,8 @@ void main() {
         v2 = out_v * out_v;
     }
 
-    const uint64_t part_va = pc.barrier_va + 1024ul + uint64_t(c) * 384ul;
-    const uint64_t cnt_va  = pc.barrier_va + 256ul  + uint64_t(c) * 128ul;
+    const uint64_t part_va = pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S3_PART_OFF) + uint64_t(c) * uint64_t(AGX_HMSYNC_CH_PART_STRIDE);
+    const uint64_t cnt_va  = pc.barrier_va + uint64_t(AGX_HMSYNC_HM4_S3_CNT_OFF) + uint64_t(c) * uint64_t(AGX_HMSYNC_CNT_STRIDE);
     float s_sg = subgroupAdd(v2);
     if (ln == 0u) sh_red[sg] = s_sg;
     barrier();

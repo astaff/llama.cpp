@@ -2,6 +2,7 @@
 
 #include "agx-cdm.h"
 #include "agx-compiler.h"
+#include "agx-inkling2-scratch.h"
 #include "agx-m48-shaders.h"
 #include "kernels/agx_inkling2_w4.h"
 
@@ -219,12 +220,12 @@ void main() {
     barrier();
 
     if (tid == 0u) {
-        const uint prev = atomicAdd(CohBufU32(pc.barrier_va + 256ul).v[0], 1u,
+        const uint prev = atomicAdd(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_RTR_CNT_OFF)).v[0], 1u,
                                     gl_ScopeDevice, gl_StorageSemanticsBuffer,
                                     gl_SemanticsAcquireRelease);
         const uint is_last = (prev + 1u == 64u) ? 1u : 0u;
         if (is_last != 0u) {
-            atomicStore(CohBufU32(pc.barrier_va + 256ul).v[0], 0u,
+            atomicStore(CohBufU32(pc.barrier_va + uint64_t(AGX_HMSYNC_HM3_RTR_CNT_OFF)).v[0], 0u,
                         gl_ScopeDevice, gl_StorageSemanticsBuffer,
                         gl_SemanticsRelease | gl_SemanticsMakeAvailable);
         }
@@ -468,8 +469,6 @@ struct agx_w17_hm3_kernels {
     const agx_kernel * k_stage3_rtr[6] = {};      // [m_bkt]:    Router GEMM (128 WGs x 128T; M=1 fuses Bitonic Top-8!)
     const agx_kernel * k_stage3_rtr_m1_w43 = nullptr; // Wave 43: M=1 64-WG x 512T Router + 1-barrier Top-8
     const agx_kernel * k_stage3_rtr_m1_w46 = nullptr; // Wave 46: M=1 64-WG x 256T Router + Top-8 (-1 barrier!)
-    const agx_kernel * k_stage3_rtr_m4_w50 = nullptr; // Wave 50: M=2..4 64-WG x 256T scalar-reg single-wave Router
-    const agx_kernel * k_stage3_rtr_m8_w50 = nullptr; // Wave 50: M=5..8 64-WG x 256T scalar-reg single-wave Router
     const agx_kernel * k_stage3_top8   = nullptr; //             Bitonic Top-8 + 9-WG WAR-safe cell_va[2] rollback
     const agx_kernel * k_w56_s3_rtr_top8_m4 = nullptr; // Wave 56 Bit 1: M=2..4 64-WG x 256T fused Router + last-WG Top-8
     const agx_kernel * k_w56_s3_rtr_top8_m8 = nullptr; // Wave 56 Bit 1: M=5..8 64-WG x 256T fused Router + last-WG Top-8
@@ -496,6 +495,7 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
         agx_compile_opts opts;
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
+        agx_hmsync_add_defines(opts);
         opts.defines.emplace_back("HM3_STAGE=" + std::to_string(stage));
         opts.defines.emplace_back("HAS_LOOP="  + std::to_string(has_loop));
         if (batch_m > 0) {
@@ -514,11 +514,13 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
         agx_compile_opts o0;
         o0.is_hot_kernel     = true;
         o0.strict_zero_spill = true;
+        agx_hmsync_add_defines(o0);
         o0.defines.emplace_back("HAS_LOOP=0");
         k->k_stage0_m28_w52[0] = agx_compiler_compile_glsl(comp, "agx_w52_hm3_s0_m28_nl", k_agx_w52_hm3_s0_m28_glsl, o0);
         agx_compile_opts o1;
         o1.is_hot_kernel     = true;
         o1.strict_zero_spill = true;
+        agx_hmsync_add_defines(o1);
         o1.defines.emplace_back("HAS_LOOP=1");
         k->k_stage0_m28_w52[1] = agx_compiler_compile_glsl(comp, "agx_w52_hm3_s0_m28_lp", k_agx_w52_hm3_s0_m28_glsl, o1);
     }
@@ -543,29 +545,19 @@ static inline bool agx_w17_hm3_compile(agx_compiler * comp, agx_w17_hm3_kernels 
     k->k_stage3_rtr[5] = compile_hm3("agx_w17_hm3_s3_rtr_m8",  3, 0, 8);
     k->k_stage3_rtr_m1_w43 = compile_hm3("agx_w43_hm3_s3_rtr_m1",  7, 0, 1);
     k->k_stage3_rtr_m1_w46 = compile_hm3("agx_w46_hm3_s3_rtr_m1", 12, 0, 1);
-    {
-        agx_compile_opts o4;
-        o4.is_hot_kernel     = true;
-        o4.strict_zero_spill = true;
-        o4.defines.emplace_back("BATCH_M=4");
-        k->k_stage3_rtr_m4_w50 = agx_compiler_compile_glsl(comp, "agx_w50_hm3_s3_rtr_m4_v2", k_agx_w50_hm3_s3_rtr_m28_glsl, o4);
-        agx_compile_opts o8;
-        o8.is_hot_kernel     = true;
-        o8.strict_zero_spill = true;
-        o8.defines.emplace_back("BATCH_M=8");
-        k->k_stage3_rtr_m8_w50 = agx_compiler_compile_glsl(comp, "agx_w50_hm3_s3_rtr_m8_v2", k_agx_w50_hm3_s3_rtr_m28_glsl, o8);
-    }
     k->k_stage3_top8   = compile_hm3("agx_w17_hm3_s3_top8_rb", 4, 0, 0);
     {
         agx_compile_opts o4;
         o4.is_hot_kernel     = true;
         o4.strict_zero_spill = true;
+        agx_hmsync_add_defines(o4);
         o4.defines.emplace_back("BATCH_M=4");
         k->k_w56_s3_rtr_top8_m4 = agx_compiler_compile_glsl(comp, "agx_w56_hm3_s3_rtr_top8_m4", k_agx_w56_hm3_s3_rtr_top8_m28_glsl, o4);
 
         agx_compile_opts o8;
         o8.is_hot_kernel     = true;
         o8.strict_zero_spill = true;
+        agx_hmsync_add_defines(o8);
         o8.defines.emplace_back("BATCH_M=8");
         k->k_w56_s3_rtr_top8_m8 = agx_compiler_compile_glsl(comp, "agx_w56_hm3_s3_rtr_top8_m8", k_agx_w56_hm3_s3_rtr_top8_m28_glsl, o8);
 
@@ -755,14 +747,6 @@ static inline bool agx_w17_hm3_dispatch(
             return false;
         }
         ppc.barrier_va = 0ull;
-    } else if (!fuse_m1 && M >= 2u && ((agx_w50_m48_mask() & 0x08u) != 0u) &&
-               ((M <= 4u) ? kernels->k_stage3_rtr_m4_w50 : kernels->k_stage3_rtr_m8_w50) != nullptr) {
-        const agx_kernel * k_rtr_w50 = (M <= 4u) ? kernels->k_stage3_rtr_m4_w50 : kernels->k_stage3_rtr_m8_w50;
-        ppc.n_wg = 64u;
-        if (!agx_cdm_dispatch(stream, k_rtr_w50,
-                              64u, 1u, 1u, &ppc, sizeof(ppc), AGX_BARRIER_STRONG_USC)) {
-            return false;
-        }
     } else {
         ppc.n_wg = 128u;
         if (!agx_cdm_dispatch(stream, kernels->k_stage3_rtr[m_bkt],

@@ -24,6 +24,7 @@
 
 #include "agx-cdm.h"
 #include "agx-compiler.h"
+#include "agx-inkling2-scratch.h"
 #include "agx-m48-shaders.h"
 #include "kernels/agx_inkling2_w4.h"
 
@@ -63,6 +64,7 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
         agx_compile_opts opts;
         opts.is_hot_kernel     = true;
         opts.strict_zero_spill = true;
+        agx_hmsync_add_defines(opts);
         for (const char * d : defs) {
             if (d && d[0]) {
                 opts.defines.emplace_back(d);
@@ -81,11 +83,13 @@ static inline bool agx_w17_hm4_compile(agx_compiler * comp, agx_w17_hm4_kernels 
         agx_compile_opts o0;
         o0.is_hot_kernel     = true;
         o0.strict_zero_spill = true;
+        agx_hmsync_add_defines(o0);
         o0.defines.emplace_back("HAS_LOOP=0");
         k->k_stage0_m28_w52[0] = agx_compiler_compile_glsl(comp, "agx_w52_hm4_s0_m28_nl", k_agx_w52_hm4_s0_m28_glsl, o0);
         agx_compile_opts o1;
         o1.is_hot_kernel     = true;
         o1.strict_zero_spill = true;
+        agx_hmsync_add_defines(o1);
         o1.defines.emplace_back("HAS_LOOP=1");
         k->k_stage0_m28_w52[1] = agx_compiler_compile_glsl(comp, "agx_w52_hm4_s0_m28_lp", k_agx_w52_hm4_s0_m28_glsl, o1);
     }

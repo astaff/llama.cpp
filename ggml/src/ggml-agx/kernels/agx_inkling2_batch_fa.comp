@@ -1,0 +1,417 @@
+#version 450
+
+// ============================================================================
+// Wave 5 Pillar 3 (Pass-5): agx_inkling2_hybrid_b1.comp
+// Lean <= 64-GPR32 Persistent 40-WG SENSE_BARRIER Hybrid Super-Stages for B=1
+// ============================================================================
+// Pairs with full-wire-speed (517/475 GB/s, 24-32 SGs/core) weight-streaming ops
+// (`agx_w5_attn_in_b1`, `Wo`, `MoE gate_up`, `MoE down`) while collapsing ALL
+// ~680 small, control, prep, FlashAttn, router, and post-conv ops into 3 lean
+// 40-WG x 256T (100% 40-core co-resident) SENSE_BARRIER stages:
+//
+//   HYBRID_MODE == 0 (local_size_x = 256, KV_Q8 = 0 | 1, ~6.8 KB SRAM, <= 60 GPR32):
+//     Fused qkv_prep_store (Q in SRAM + R + 256T/head RelBias -> sh_mask[1024]
+//     pinned in TG SRAM for n_kv <= 1024 + K/V conv/state/KV-store)
+//     -> sense_barrier -> 24-WG (8 sgs/head) FlashAttn + inline FWHT128 + Qgate!
+//
+//   HYBRID_MODE == 1 (local_size_x = 256, HAS_LOOP = 0 | 1, ~10.8 KB SRAM):
+//     Fused stage_post_attn (+ folded FFN ctrl norm_cat!) -> sense_barrier ->
+//     [optional FFN loop ctrl: 1-wave 40-core 4-SG/row ctrl_down[3] -> bar ->
+//      4x-prefetch ctrl_up_mix -> bar -> rmsnorm -> bar]
+//     -> 1-wave 40-core 2-SG/row 3x-unrolled router GEMM -> sense_barrier -> WG 0 bitonic Top-8!
+//
+//   HYBRID_MODE == 2 (local_size_x = 256, ~9.7 KB SRAM):
+//     Fused stage_post_ffn[v] -> sense_barrier -> pass[v+1] QKV loop ctrl
+//     (msg_mix + norm_cat -> bar -> 1-wave 40-core 1-SG/row 4x-unrolled 3x ctrl_down
+//      [0 WG barriers!] -> bar -> single-barrier flat 216-tile 3x ctrl_up_mix
+//      -> bar -> batch_rmsnorm)!
+// ============================================================================
+
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#pragma use_vulkan_memory_model
+
+#include "dequant_supertile.glsl"
+
+#ifndef HYBRID_MODE
+#define HYBRID_MODE 0
+#endif
+
+#ifndef HAS_LOOP
+#define HAS_LOOP 0
+#endif
+
+#ifndef KV_Q8
+#define KV_Q8 0
+#endif
+
+// ============================================================================
+// Wave 15d: 1-Dispatch Lock-Free Split-K GQA=3 Multi-Stream Flash-Decode (KV_Q8 = 0 | 1)
+//   - Grid: (8 /* Hkv */, M /* n_streams */, n_splits), Local: (32, 4, 1) = 128T
+//   - 3.0x KV DRAM reduction, back-to-back K+V+mask DRAM issue, 2,084 B SRAM!
+//   - Supports BOTH Banded RelBias (Full-Attn + tile64 skip + per-stream sinks)
+//     AND SWA 24-head inline kq_mask_f16 (zero-sink), F16 & Q8_0 KV, FWHT64,
+//     sigmoid(qgate), OUT_F16/F32, and self-resetting 128B-isolated atomic counters.
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer ConstBufF32   { float     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer ConstBufVec4  { vec4      v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer ConstBufI32   { int       v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly buffer ConstBufUvec2 { uvec2     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2)  readonly buffer ConstBufF16   { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2)  readonly buffer ConstBufU16   { uint16_t  v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8)  writeonly buffer BufUvec2W    { uvec2     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer BufVec4W     { vec4      v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  coherent buffer CohBufF32     { float     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) coherent buffer CohBufVec4    { vec4      v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  coherent buffer CohBufU32     { uint      v[]; };
+
+const uint BFA_FLAG_BANDED_REL     = 1u << 0;
+const uint BFA_FLAG_BMASK_F16      = 1u << 1;
+const uint BFA_FLAG_REL_TABLE_SINK = 1u << 2;
+const uint BFA_FLAG_FWHT64         = 1u << 3;
+const uint BFA_FLAG_OUT_F16        = 1u << 4;
+
+layout(push_constant) uniform PushBatchFA {
+    uint64_t q_va;
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t mask_va;
+    uint64_t rel_table_va;
+    uint64_t rel_pos_pack_va;
+    uint64_t sinks_va;
+    uint64_t q_gate_va;
+    uint64_t out_va;
+    uint64_t partial_va;
+    uint64_t done_cnt_va;
+
+    uint     n_streams;        // HM=5: M (2..8 streams); HM=6: M (2..4 verify tokens)
+    uint     n_kv;
+    uint     n_splits;
+    uint     flags;
+    uint     k_nb1;
+    uint     k_nb2;
+    uint     k_nb3;
+    uint     v_nb1;
+    uint     v_nb2;
+    uint     v_nb3;
+    uint     mask_nb3_B;
+    uint     mask_head_nb_B;
+    uint     rel_extent;
+    uint     rel_table_len;
+    float    kq_scale;
+    uint     pad0;
+} pc;
+
+shared float sh_m[4];
+shared float sh_l[4];
+shared vec4  sh_o[4][32];
+shared uint  sh_is_last;
+
+vec4 bfa_load_kv(uint64_t row_va, uint ln) {
+#if KV_Q8 == 1
+    const uint     blk    = ln >> 3u;
+    const uint     sub16  = (ln & 7u) * 2u;
+    const uint64_t blk_va = row_va + uint64_t(blk) * 34ul;
+    const float    sc     = float(ConstBufF16(blk_va).v[0]);
+    ConstBufU16    qb     = ConstBufU16(blk_va + 2ul);
+    const f16vec2  lo     = agx_q8_u16_magic_to_f16vec2(uint(qb.v[sub16 + 0u]));
+    const f16vec2  hi     = agx_q8_u16_magic_to_f16vec2(uint(qb.v[sub16 + 1u]));
+    return vec4(lo, hi) * sc;
+#else
+    const uvec2 p = ConstBufUvec2(row_va).v[ln];
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+#endif
+}
+
+vec4 bfa_fwht64_in_reg(vec4 v, uint ln) {
+    float a0 = v.x + v.y;
+    float a1 = v.x - v.y;
+    float a2 = v.z + v.w;
+    float a3 = v.z - v.w;
+    v = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    vec4 p;
+    p = subgroupShuffleXor(v, 1u); v = ((ln & 1u) != 0u) ? (p - v) : (v + p);
+    p = subgroupShuffleXor(v, 2u); v = ((ln & 2u) != 0u) ? (p - v) : (v + p);
+    p = subgroupShuffleXor(v, 4u); v = ((ln & 4u) != 0u) ? (p - v) : (v + p);
+    p = subgroupShuffleXor(v, 8u); v = ((ln & 8u) != 0u) ? (p - v) : (v + p);
+    return v * 0.125f;
+}
+
+void bfa_finalize_and_store(vec4 o_acc, float m_acc, float l_acc, uint s, uint h_q, uint ln) {
+    bool  has_sink = false;
+    float eff_sink = 0.0f;
+    if ((pc.flags & BFA_FLAG_REL_TABLE_SINK) != 0u) {
+        has_sink = true;
+        eff_sink = 0.0f;
+    } else if ((pc.flags & BFA_FLAG_BANDED_REL) != 0u && pc.sinks_va != 0ul) {
+        has_sink = true;
+        eff_sink = ConstBufF32(pc.sinks_va).v[s * 24u + h_q];
+    }
+    if (has_sink) {
+        const float m_fin = (l_acc > 0.0f) ? max(m_acc, eff_sink) : eff_sink;
+        const float w_o   = (l_acc > 0.0f) ? exp(m_acc - m_fin) : 0.0f;
+        const float w_s   = exp(eff_sink - m_fin);
+        o_acc = o_acc * w_o;
+        l_acc = l_acc * w_o + w_s;
+    }
+
+    vec4 out_v = (l_acc > 0.0f) ? (o_acc / l_acc) : vec4(0.0f);
+    if ((pc.flags & BFA_FLAG_FWHT64) != 0u) {
+        out_v = bfa_fwht64_in_reg(out_v, ln);
+    }
+
+    const uint head_vec_idx = (s * 24u + h_q) * 32u + ln;
+    if (pc.q_gate_va != 0ul) {
+        vec4 g;
+        if ((pc.q_gate_va & 15ul) == 0ul) {
+            g = ConstBufVec4(pc.q_gate_va).v[head_vec_idx];
+        } else {
+            ConstBufF32 gb = ConstBufF32(pc.q_gate_va);
+            const uint  qo = head_vec_idx * 4u;
+            g = vec4(gb.v[qo + 0u], gb.v[qo + 1u], gb.v[qo + 2u], gb.v[qo + 3u]);
+        }
+        out_v *= 1.0f / (1.0f + exp(-g));
+    }
+
+    if ((pc.flags & BFA_FLAG_OUT_F16) != 0u) {
+        BufUvec2W(pc.out_va).v[head_vec_idx] = uvec2(
+            packFloat2x16(f16vec2(out_v.xy)),
+            packFloat2x16(f16vec2(out_v.zw)));
+    } else {
+        BufVec4W(pc.out_va).v[head_vec_idx] = out_v;
+    }
+}
+
+void bfa_reduce_sg(vec4 o_i, float m_i, float l_i, uint sg, uint ln,
+                   out vec4 o_wg, out float m_wg, out float l_wg) {
+    if (ln == 0u) {
+        sh_m[sg] = m_i;
+        sh_l[sg] = l_i;
+    }
+    sh_o[sg][ln] = o_i;
+    barrier();
+
+    m_wg = -3.402823466e+38f * 0.5f;
+    l_wg = 0.0f;
+    o_wg = vec4(0.0f);
+    if (sg == 0u) {
+        for (uint u = 0u; u < 4u; ++u) {
+            if (sh_l[u] > 0.0f) {
+                m_wg = max(m_wg, sh_m[u]);
+            }
+        }
+        for (uint u = 0u; u < 4u; ++u) {
+            if (sh_l[u] > 0.0f) {
+                const float w = exp(sh_m[u] - m_wg);
+                l_wg += sh_l[u] * w;
+                o_wg += sh_o[u][ln] * w;
+            }
+        }
+    }
+    barrier();
+}
+
+void main() {
+    const uint ln    = gl_LocalInvocationID.x;
+    const uint sg    = gl_LocalInvocationID.y;
+    const uint h_kv  = gl_WorkGroupID.x;
+    const uint s     = gl_WorkGroupID.y;
+    const uint split = gl_WorkGroupID.z;
+
+    if (h_kv >= 8u || s >= pc.n_streams || split >= pc.n_splits) {
+        return;
+    }
+
+    const uint h_q0 = h_kv * 3u;
+    ConstBufVec4 qb = ConstBufVec4(pc.q_va);
+    const vec4 q0 = qb.v[(s * 24u + h_q0 + 0u) * 32u + ln] * pc.kq_scale;
+    const vec4 q1 = qb.v[(s * 24u + h_q0 + 1u) * 32u + ln] * pc.kq_scale;
+    const vec4 q2 = qb.v[(s * 24u + h_q0 + 2u) * 32u + ln] * pc.kq_scale;
+
+    // 4-key aligned split boundaries -> <= 1 SG-iter imbalance across all n_splits!
+    const uint n_kv4   = (pc.n_kv + 3u) >> 2u;
+    const uint k_start = (pc.n_splits == 1u) ? 0u : min(pc.n_kv, ((split * n_kv4) / pc.n_splits) << 2u);
+    const uint k_end   = (pc.n_splits == 1u) ? pc.n_kv : min(pc.n_kv, (((split + 1u) * n_kv4) / pc.n_splits) << 2u);
+
+    const uint64_t k_head_va  = pc.k_va + uint64_t(s) * uint64_t(pc.k_nb3) + uint64_t(h_kv) * uint64_t(pc.k_nb2);
+    const uint64_t v_head_va  = pc.v_va + uint64_t(s) * uint64_t(pc.v_nb3) + uint64_t(h_kv) * uint64_t(pc.v_nb2);
+    const bool     has_banded = (pc.flags & BFA_FLAG_BANDED_REL) != 0u;
+    const bool     bmask_f16  = (pc.flags & BFA_FLAG_BMASK_F16) != 0u;
+    const uint64_t m_step     = uint64_t(pc.mask_head_nb_B);
+    const uint64_t mask_va0   = pc.mask_va + uint64_t(s) * uint64_t(pc.mask_nb3_B)
+                              + (has_banded ? 0ul : uint64_t(h_q0) * m_step);
+
+    const uint     n_blk64   = (pc.n_kv + 63u) >> 6u;
+    const uint     cp_base   = s * pc.n_kv;
+    const uint     tm_base   = pc.n_streams * pc.n_kv + pc.n_streams + s * n_blk64 * 2u;
+    const int      b_pos_q   = has_banded ? ConstBufI32(pc.rel_pos_pack_va).v[pc.n_streams * pc.n_kv + s] : 0;
+    const uint64_t rt_h_step = uint64_t(pc.rel_table_len) * 4ul;
+    const uint64_t rt_va0    = has_banded ? (pc.rel_table_va + uint64_t(s * 24u + h_q0) * rt_h_step) : 0ul;
+    uint cur_b64          = 0xFFFFFFFFu;
+    bool cur_tile_has_rel = false;
+
+    const float neg_inf = -3.402823466e+38f * 0.5f;
+    float m0 = neg_inf, m1 = neg_inf, m2 = neg_inf;
+    float l0 = 0.0f,    l1 = 0.0f,    l2 = 0.0f;
+    vec4  o0 = vec4(0.0f), o1 = vec4(0.0f), o2 = vec4(0.0f);
+
+    for (uint kv = k_start + sg; kv < k_end; kv += 4u) {
+        const float mv0 = (!has_banded || bmask_f16)
+            ? float(ConstBufF16(mask_va0).v[kv])
+            : ConstBufF32(mask_va0).v[kv];
+        if (!(mv0 > -1.0e30f)) {
+            continue;
+        }
+
+        // Issue K + V (+ SWA mask1/2) back-to-back so BOTH DRAM latencies overlap 100%!
+        const vec4  k_reg = bfa_load_kv(k_head_va + uint64_t(kv) * uint64_t(pc.k_nb1), ln);
+        const vec4  v_reg = bfa_load_kv(v_head_va + uint64_t(kv) * uint64_t(pc.v_nb1), ln);
+        const float mv1   = has_banded ? mv0 : float(ConstBufF16(mask_va0 + m_step).v[kv]);
+        const float mv2   = has_banded ? mv0 : float(ConstBufF16(mask_va0 + m_step * 2ul).v[kv]);
+
+        float s0 = subgroupAdd(dot(q0, k_reg)) + mv0;
+        float s1 = subgroupAdd(dot(q1, k_reg)) + mv1;
+        float s2 = subgroupAdd(dot(q2, k_reg)) + mv2;
+
+        if (has_banded) {
+            const uint b64 = kv >> 6u;
+            if (b64 != cur_b64) {
+                cur_b64 = b64;
+                const int tmin = ConstBufI32(pc.rel_pos_pack_va).v[tm_base + b64 * 2u + 0u];
+                const int tmax = ConstBufI32(pc.rel_pos_pack_va).v[tm_base + b64 * 2u + 1u];
+                cur_tile_has_rel = (b_pos_q >= tmin) && (b_pos_q < tmax + int(pc.rel_extent));
+            }
+            if (cur_tile_has_rel) {
+                const int kp = ConstBufI32(pc.rel_pos_pack_va).v[cp_base + kv];
+                const int bd = b_pos_q - kp;
+                if (bd >= 0 && uint(bd) < pc.rel_extent && uint(bd) < pc.rel_table_len) {
+                    const uint ubd = uint(bd);
+                    s0 += ConstBufF32(rt_va0).v[ubd];
+                    s1 += ConstBufF32(rt_va0 + rt_h_step).v[ubd];
+                    s2 += ConstBufF32(rt_va0 + rt_h_step * 2ul).v[ubd];
+                }
+            }
+        }
+
+        const float m0n = max(m0, s0); const float a0 = exp(m0 - m0n); const float p0 = exp(s0 - m0n);
+        const float m1n = max(m1, s1); const float a1 = exp(m1 - m1n); const float p1 = exp(s1 - m1n);
+        const float m2n = max(m2, s2); const float a2 = exp(m2 - m2n); const float p2 = exp(s2 - m2n);
+
+        o0 = o0 * a0 + v_reg * p0; l0 = l0 * a0 + p0; m0 = m0n;
+        o1 = o1 * a1 + v_reg * p1; l1 = l1 * a1 + p1; m1 = m1n;
+        o2 = o2 * a2 + v_reg * p2; l2 = l2 * a2 + p2; m2 = m2n;
+    }
+
+    vec4  ow0, ow1, ow2;
+    float mw0, mw1, mw2;
+    float lw0, lw1, lw2;
+    bfa_reduce_sg(o0, m0, l0, sg, ln, ow0, mw0, lw0);
+    bfa_reduce_sg(o1, m1, l1, sg, ln, ow1, mw1, lw1);
+    bfa_reduce_sg(o2, m2, l2, sg, ln, ow2, mw2, lw2);
+
+    vec4  o_fin = vec4(0.0f);
+    float m_fin = neg_inf;
+    float l_fin = 0.0f;
+
+    if (pc.n_splits == 1u) {
+        if (sg == 0u) {
+            sh_o[0][ln] = ow0; sh_o[1][ln] = ow1; sh_o[2][ln] = ow2;
+            if (ln == 0u) {
+                sh_m[0] = mw0; sh_m[1] = mw1; sh_m[2] = mw2;
+                sh_l[0] = lw0; sh_l[1] = lw1; sh_l[2] = lw2;
+            }
+        }
+        barrier();
+        if (sg < 3u) {
+            o_fin = sh_o[sg][ln];
+            m_fin = sh_m[sg];
+            l_fin = sh_l[sg];
+        }
+    } else {
+        if (sg == 0u) {
+            CohBufVec4 pb4 = CohBufVec4(pc.partial_va);
+            CohBufF32  pbf = CohBufF32(pc.partial_va);
+            const uint b0 = ((s * 24u + h_q0 + 0u) * pc.n_splits + split) * 33u;
+            const uint b1 = ((s * 24u + h_q0 + 1u) * pc.n_splits + split) * 33u;
+            const uint b2 = ((s * 24u + h_q0 + 2u) * pc.n_splits + split) * 33u;
+            pb4.v[b0 + ln] = ow0;
+            pb4.v[b1 + ln] = ow1;
+            pb4.v[b2 + ln] = ow2;
+            if (ln == 0u) {
+                pbf.v[b0 * 4u + 128u] = mw0; pbf.v[b0 * 4u + 129u] = lw0;
+                pbf.v[b1 * 4u + 128u] = mw1; pbf.v[b1 * 4u + 129u] = lw1;
+                pbf.v[b2 * 4u + 128u] = mw2; pbf.v[b2 * 4u + 129u] = lw2;
+            }
+        }
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                      gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        barrier();
+        if (sg == 0u && ln == 0u) {
+            const uint cnt_off = (s * 8u + h_kv) * 32u;
+            const uint prev    = atomicAdd(CohBufU32(pc.done_cnt_va).v[cnt_off], 1u,
+                                           gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                                           gl_SemanticsAcquireRelease);
+            const uint is_last = (prev + 1u == pc.n_splits) ? 1u : 0u;
+            if (is_last != 0u) {
+                atomicStore(CohBufU32(pc.done_cnt_va).v[cnt_off], 0u,
+                            gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                            gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            }
+            sh_is_last = is_last;
+        }
+        barrier();
+        if (sh_is_last == 0u) {
+            return;
+        }
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                      gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+
+        if (sg < 3u) {
+            const uint h_q       = h_q0 + sg;
+            CohBufVec4 pb4       = CohBufVec4(pc.partial_va);
+            CohBufF32  pbf       = CohBufF32(pc.partial_va);
+            const uint head_base = (s * 24u + h_q) * pc.n_splits;
+            for (uint sp = 0u; sp < pc.n_splits; ++sp) {
+                const uint  base4 = (head_base + sp) * 33u;
+                const float l_sp  = pbf.v[base4 * 4u + 129u];
+                if (l_sp > 0.0f) {
+                    const float m_sp = pbf.v[base4 * 4u + 128u];
+                    const vec4  o_sp = pb4.v[base4 + ln];
+                    if (l_fin == 0.0f) {
+                        m_fin = m_sp;
+                        l_fin = l_sp;
+                        o_fin = o_sp;
+                    } else {
+                        const float m_new = max(m_fin, m_sp);
+                        const float w_old = exp(m_fin - m_new);
+                        const float w_new = exp(m_sp  - m_new);
+                        o_fin = o_fin * w_old + o_sp * w_new;
+                        l_fin = l_fin * w_old + l_sp * w_new;
+                        m_fin = m_new;
+                    }
+                }
+            }
+        }
+    }
+
+    // Single unified 3-way parallel epilogue (sg = 0, 1, 2): sink + FWHT64 + sigmoid(qgate) + F16/F32 store!
+    if (sg < 3u) {
+        bfa_finalize_and_store(o_fin, m_fin, l_fin, s, h_q0 + sg, ln);
+    }
+}
+
