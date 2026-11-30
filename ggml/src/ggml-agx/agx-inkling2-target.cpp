@@ -1,5 +1,6 @@
 #include "agx-inkling2-scratch.h"
 #include "agx-inkling2-shaders-target.h"
+#include "agx-inkling2-shaders-w61.h"
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -123,6 +124,7 @@ agx_inkling2_engine * agx_inkling2_engine_create(agx_backend_context *       ctx
 
 void agx_inkling2_engine_destroy(agx_inkling2_engine * eng) {
     if (!eng) return;
+    agx_w61_attnin_destroy_engine(eng);
     if (eng->ctx && eng->ctx->drm) {
         for (uint32_t i = 0; i < AGX_INKLING2_MAX_PHYS_LAYERS; ++i) {
             if (eng->w4_model.layers[i].valid) {
@@ -392,6 +394,20 @@ static bool ensure_w5_hybrid_m_kernels(agx_inkling2_engine * eng) {
         eng->k_w9_attn_in_m6_f16 = compile_ain_m("agx_w40_attn_in_m6_f16", { "BATCH_M=6" });
         eng->k_w9_attn_in_m7_f16 = compile_ain_m("agx_w40_attn_in_m7_f16", { "BATCH_M=7" });
         eng->k_w9_attn_in_m8_f16 = compile_ain_m("agx_w15_attn_in_m8_f16", { "BATCH_M=8" });
+
+        // Wave 61 Lane A: 256T 8-SG Split-K Direct-Reg f32matmad8x8 Q8_0 W_attn_in + concurrent tail
+        if (agx_w61_attnin_mma_mode() != 0u) {
+            if (auto * w61 = agx_w61_attnin_get_state(eng)) {
+                agx_compile_opts o_w61;
+                o_w61.is_hot_kernel     = true;
+                o_w61.strict_zero_spill = true;
+                w61->k_w61_attnin_mma_f16 = agx_compiler_compile_glsl(
+                    comp, "agx_w61_q8_attnin_m28_mma_f16", k_agx_w61_q8_attnin_m28_mma_f16_glsl, o_w61);
+                w61->k_w61_attnin_tail = agx_compiler_compile_glsl(
+                    comp, "agx_w61_attnin_tail_m18", k_agx_w61_attnin_tail_m18_glsl, o_w61);
+                w61->compiled = (w61->k_w61_attnin_mma_f16 != nullptr && w61->k_w61_attnin_tail != nullptr);
+            }
+        }
     }
     agx_w17_hm3_compile(comp, &eng->w17_hm3);
     agx_w17_hm4_compile(comp, &eng->w17_hm4);
@@ -978,6 +994,11 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                     : ((M == 6u && eng->k_w9_attn_in_m6_f16) ? eng->k_w9_attn_in_m6_f16
                                     : ((M == 7u && eng->k_w9_attn_in_m7_f16) ? eng->k_w9_attn_in_m7_f16
                                                                              : eng->k_w9_attn_in_m8_f16)))))))));
+        const uint32_t w61_attnin_mode = agx_w61_attnin_mma_mode();
+        const agx_w61_attnin_state * w61_st = (w61_attnin_mode != 0u) ? agx_w61_attnin_get_state(eng) : nullptr;
+        const bool w61_attnin_m_ok = (w61_st != nullptr && w61_st->compiled) &&
+                                     ((w61_attnin_mode == 1u && M >= 2u && M <= 8u) ||
+                                      (w61_attnin_mode >= 2u && M >= 1u && M <= 8u));
         for (uint32_t v = 0u; v < 48u; ++v) {
             const auto & P     = G.passes[v];
             const auto & layer = W.layers[P.ip];
@@ -1012,42 +1033,95 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                 const uint32_t dk_wt   = !P.is_swa     ? agx_inkling2_tensor_wtype(layer.attn_k_conv_proj, &dk_rb) : 0u;
                 const uint32_t dv_wt   = !P.is_swa     ? agx_inkling2_tensor_wtype(layer.attn_v_conv_proj, &dv_rb) : 0u;
 
-                agx_w5_attn_in_push apc{};
-                apc.w_attn_in_va    = C.w_attn_in.gpu_va;
-                apc.x_q_va          = L.x_q;
-                apc.x_k_va          = same_qkv_inp ? L.x_q : L.x_k;
-                apc.x_v_va          = same_qkv_inp ? L.x_q : L.x_v;
-                apc.qkv_buf_va      = slc->qkv_buf;
-                apc.k_raw_va        = k_va_out;
-                apc.v_raw_va        = v_va_out;
-                apc.sink_proj_va    = !C.in_coal[3] ? agx_tensor_gpu_va(layer.attn_sink_proj) : 0ull;
-                apc.sinks_va        = !C.in_coal[3] ? raw_va[3] : 0ull;
-                apc.k_conv_proj_va  = !P.is_swa ? agx_tensor_gpu_va(layer.attn_k_conv_proj) : 0ull;
-                apc.v_conv_proj_va  = !P.is_swa ? agx_tensor_gpu_va(layer.attn_v_conv_proj) : 0ull;
-                apc.k_dyn_va        = !P.is_swa ? L.k_dyn : 0ull;
-                apc.v_dyn_va        = !P.is_swa ? L.v_dyn : 0ull;
-                apc.q_prefix_rows   = C.q_prefix_rows;
-                apc.wk_rows         = C.row_cnt[4];
-                apc.wv_rows         = C.row_cnt[5];
-                apc.total_coal_rows = C.total_coal_rows;
-                apc.sink_wtype      = sink_wt;
-                apc.sink_row_B      = sink_rb;
-                apc.dyn_k_wtype     = dk_wt;
-                apc.dyn_k_row_B     = dk_rb;
-                apc.dyn_v_wtype     = dv_wt;
-                apc.dyn_v_row_B     = dv_rb;
-                apc.n_tokens        = M;
-                apc.x_is_f16        = 1u;
-                apc.x_q_f16_va      = L.x_q_f16;
-                apc.x_k_f16_va      = same_qkv_inp ? L.x_q_f16 : L.x_k_f16;
-                apc.x_v_f16_va      = same_qkv_inp ? L.x_q_f16 : L.x_v_f16;
-                const uint32_t tot_rows = C.total_coal_rows + (!C.in_coal[3] ? 24u : 0u) + (!P.is_swa ? 64u : 0u);
-                const uint32_t attn_gx  = use_w48_attn_1024t ? ((tot_rows + 63u) / 64u)
-                                        : ((use_w46_attn_512t || use_w52_attn_m48) ? ((tot_rows + 31u) / 32u)
-                                        : (use_w46_attn_256t ? ((tot_rows + 15u) / 16u) : ((tot_rows + 7u) / 8u)));
-                if (!agx_cdm_dispatch(stream, k_attn_m, attn_gx, 1u, 1u,
-                                      &apc, sizeof(apc), AGX_BARRIER_STRONG_USC)) {
-                    return false;
+                const bool use_w61_mma = w61_attnin_m_ok && w61_st->layers[P.ip].valid;
+                if (use_w61_mma) {
+                    const auto & T = w61_st->layers[P.ip];
+                    const uint32_t tail_rows = (!C.in_coal[3] ? 24u : 0u) + (!P.is_swa ? 64u : 0u);
+
+                    agx_w61_attnin_mma_push mpc{};
+                    mpc.w_tile_va     = T.gpu_va;
+                    mpc.x_q_f16_va    = L.x_q_f16;
+                    mpc.x_k_f16_va    = same_qkv_inp ? L.x_q_f16 : L.x_k_f16;
+                    mpc.x_v_f16_va    = same_qkv_inp ? L.x_q_f16 : L.x_v_f16;
+                    mpc.qkv_buf_va    = slc->qkv_buf;
+                    mpc.k_raw_va      = k_va_out;
+                    mpc.v_raw_va      = v_va_out;
+                    mpc.q_prefix_rows = C.q_prefix_rows;
+                    mpc.wk_rows       = C.row_cnt[4];
+                    mpc.wv_rows       = C.row_cnt[5];
+                    mpc.n_tiles_q     = T.n_tiles_q;
+                    mpc.n_tiles_k     = T.n_tiles_k;
+                    mpc.total_tiles   = T.total_tiles;
+                    mpc.M             = M;
+                    mpc.pad0          = 0u;
+
+                    const agx_barrier_mode mma_barr = (tail_rows > 0u) ? AGX_BARRIER_NONE : AGX_BARRIER_STRONG_USC;
+                    if (!agx_cdm_dispatch(stream, w61_st->k_w61_attnin_mma_f16, T.total_tiles, 1u, 1u,
+                                          &mpc, sizeof(mpc), mma_barr)) {
+                        return false;
+                    }
+                    if (tail_rows > 0u) {
+                        agx_w61_attnin_tail_push tpc{};
+                        tpc.x_q_va         = L.x_q;
+                        tpc.x_k_va         = same_qkv_inp ? L.x_q : L.x_k;
+                        tpc.x_v_va         = same_qkv_inp ? L.x_q : L.x_v;
+                        tpc.sink_proj_va   = !C.in_coal[3] ? agx_tensor_gpu_va(layer.attn_sink_proj) : 0ull;
+                        tpc.sinks_va       = !C.in_coal[3] ? raw_va[3] : 0ull;
+                        tpc.k_conv_proj_va = !P.is_swa ? agx_tensor_gpu_va(layer.attn_k_conv_proj) : 0ull;
+                        tpc.v_conv_proj_va = !P.is_swa ? agx_tensor_gpu_va(layer.attn_v_conv_proj) : 0ull;
+                        tpc.k_dyn_va       = !P.is_swa ? L.k_dyn : 0ull;
+                        tpc.v_dyn_va       = !P.is_swa ? L.v_dyn : 0ull;
+                        tpc.sink_wtype     = sink_wt;
+                        tpc.sink_row_B     = sink_rb;
+                        tpc.dyn_k_wtype    = dk_wt;
+                        tpc.dyn_k_row_B    = dk_rb;
+                        tpc.dyn_v_wtype    = dv_wt;
+                        tpc.dyn_v_row_B    = dv_rb;
+                        tpc.n_tokens       = M;
+                        tpc.pad0           = 0u;
+                        if (!agx_cdm_dispatch(stream, w61_st->k_w61_attnin_tail, (tail_rows + 7u) / 8u, 1u, 1u,
+                                              &tpc, sizeof(tpc), AGX_BARRIER_STRONG_USC)) {
+                            return false;
+                        }
+                    }
+                } else {
+                    agx_w5_attn_in_push apc{};
+                    apc.w_attn_in_va    = C.w_attn_in.gpu_va;
+                    apc.x_q_va          = L.x_q;
+                    apc.x_k_va          = same_qkv_inp ? L.x_q : L.x_k;
+                    apc.x_v_va          = same_qkv_inp ? L.x_q : L.x_v;
+                    apc.qkv_buf_va      = slc->qkv_buf;
+                    apc.k_raw_va        = k_va_out;
+                    apc.v_raw_va        = v_va_out;
+                    apc.sink_proj_va    = !C.in_coal[3] ? agx_tensor_gpu_va(layer.attn_sink_proj) : 0ull;
+                    apc.sinks_va        = !C.in_coal[3] ? raw_va[3] : 0ull;
+                    apc.k_conv_proj_va  = !P.is_swa ? agx_tensor_gpu_va(layer.attn_k_conv_proj) : 0ull;
+                    apc.v_conv_proj_va  = !P.is_swa ? agx_tensor_gpu_va(layer.attn_v_conv_proj) : 0ull;
+                    apc.k_dyn_va        = !P.is_swa ? L.k_dyn : 0ull;
+                    apc.v_dyn_va        = !P.is_swa ? L.v_dyn : 0ull;
+                    apc.q_prefix_rows   = C.q_prefix_rows;
+                    apc.wk_rows         = C.row_cnt[4];
+                    apc.wv_rows         = C.row_cnt[5];
+                    apc.total_coal_rows = C.total_coal_rows;
+                    apc.sink_wtype      = sink_wt;
+                    apc.sink_row_B      = sink_rb;
+                    apc.dyn_k_wtype     = dk_wt;
+                    apc.dyn_k_row_B     = dk_rb;
+                    apc.dyn_v_wtype     = dv_wt;
+                    apc.dyn_v_row_B     = dv_rb;
+                    apc.n_tokens        = M;
+                    apc.x_is_f16        = 1u;
+                    apc.x_q_f16_va      = L.x_q_f16;
+                    apc.x_k_f16_va      = same_qkv_inp ? L.x_q_f16 : L.x_k_f16;
+                    apc.x_v_f16_va      = same_qkv_inp ? L.x_q_f16 : L.x_v_f16;
+                    const uint32_t tot_rows = C.total_coal_rows + (!C.in_coal[3] ? 24u : 0u) + (!P.is_swa ? 64u : 0u);
+                    const uint32_t attn_gx  = use_w48_attn_1024t ? ((tot_rows + 63u) / 64u)
+                                            : ((use_w46_attn_512t || use_w52_attn_m48) ? ((tot_rows + 31u) / 32u)
+                                            : (use_w46_attn_256t ? ((tot_rows + 15u) / 16u) : ((tot_rows + 7u) / 8u)));
+                    if (!agx_cdm_dispatch(stream, k_attn_m, attn_gx, 1u, 1u,
+                                          &apc, sizeof(apc), AGX_BARRIER_STRONG_USC)) {
+                        return false;
+                    }
                 }
                 if (!prof_flush(prof_attn_in_ns)) return false;
             }

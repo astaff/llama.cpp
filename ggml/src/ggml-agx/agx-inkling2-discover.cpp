@@ -1,4 +1,7 @@
 #include "agx-inkling2-scratch.h"
+#include "agx-inkling2-shaders-w61.h"
+#include <mutex>
+#include <unordered_map>
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -1049,6 +1052,168 @@ static inline uint16_t agx_f32_to_bf16_rne(float x) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+// ============================================================================
+// Wave 61 Lane A: Load-Time 16x256 Tile Repack of Coalesced Q8_0 W_attn_in
+// ============================================================================
+namespace {
+std::mutex g_w61_attnin_mu;
+std::unordered_map<const agx_inkling2_engine *, agx_w61_attnin_state> g_w61_attnin_states;
+
+void w61_pack_q8_8blk_segment_to_t16(const uint8_t * src_base,
+                                     uint32_t        row_start,
+                                     uint32_t        n_rows,
+                                     uint8_t *       dst_tiles) {
+    const uint32_t n_tiles = (n_rows + 15u) / 16u;
+    for (uint32_t t = 0u; t < n_tiles; ++t) {
+        uint8_t * tile_dst = dst_tiles + static_cast<size_t>(t) * AGX_W61_ATTNIN_TILE_B;
+        for (uint32_t c = 0u; c < 9u; ++c) {
+            uint8_t *  chk_dst = tile_dst + static_cast<size_t>(c) * AGX_W61_ATTNIN_CHUNK_B;
+            uint16_t * d_dst   = reinterpret_cast<uint16_t *>(chk_dst);
+            uint8_t *  qs_dst  = chk_dst + 256u;
+            for (uint32_t r16 = 0u; r16 < 16u; ++r16) {
+                const uint32_t r_local = t * 16u + r16;
+                const uint32_t half    = r16 >> 3u;
+                const uint32_t fm      = r16 & 7u;
+                if (r_local < n_rows) {
+                    const uint8_t *  src_chk = src_base + static_cast<size_t>(row_start + r_local) * 2448u
+                                             + static_cast<size_t>(c) * 272u;
+                    const uint16_t * src_d   = reinterpret_cast<const uint16_t *>(src_chk);
+                    const uint8_t *  src_qs  = src_chk + 16u;
+                    for (uint32_t sg = 0u; sg < 8u; ++sg) {
+                        d_dst[sg * 16u + r16] = src_d[sg];
+                        std::memcpy(qs_dst + sg * 512u + half * 256u + fm * 32u,
+                                    src_qs + sg * 32u, 32u);
+                    }
+                } else {
+                    for (uint32_t sg = 0u; sg < 8u; ++sg) {
+                        d_dst[sg * 16u + r16] = 0u;
+                        std::memset(qs_dst + sg * 512u + half * 256u + fm * 32u, 0, 32u);
+                    }
+                }
+            }
+        }
+    }
+}
+} // namespace
+
+agx_w61_attnin_state * agx_w61_attnin_get_state(const agx_inkling2_engine * eng) {
+    if (!eng) return nullptr;
+    std::lock_guard<std::mutex> lk(g_w61_attnin_mu);
+    return &g_w61_attnin_states[eng];
+}
+
+void agx_w61_attnin_free_model(agx_inkling2_engine * eng) {
+    if (!eng) return;
+    agx_bo * bo_to_free = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_w61_attnin_mu);
+        auto it = g_w61_attnin_states.find(eng);
+        if (it != g_w61_attnin_states.end()) {
+            bo_to_free = it->second.tile_bo;
+            it->second.tile_bo = nullptr;
+            for (uint32_t ip = 0u; ip < 24u; ++ip) {
+                it->second.layers[ip] = agx_w61_attnin_layer_tile{};
+            }
+        }
+    }
+    if (bo_to_free && eng->ctx && eng->ctx->drm) {
+        agx_bo_free(eng->ctx->drm, bo_to_free);
+    }
+}
+
+void agx_w61_attnin_destroy_engine(agx_inkling2_engine * eng) {
+    if (!eng) return;
+    agx_w61_attnin_free_model(eng);
+    std::lock_guard<std::mutex> lk(g_w61_attnin_mu);
+    g_w61_attnin_states.erase(eng);
+}
+
+void agx_w61_attnin_build_model(agx_inkling2_engine * eng) {
+    if (!eng || !eng->ctx || !eng->ctx->drm) return;
+    agx_w61_attnin_free_model(eng);
+    if (agx_w61_attnin_mma_mode() == 0u) return;
+
+    uint32_t layer_nq[24] = {};
+    uint32_t layer_nk[24] = {};
+    uint32_t layer_nv[24] = {};
+    bool     layer_ok[24] = {};
+    size_t   total_tiles_all = 0u;
+    uint32_t n_layers_ok     = 0u;
+
+    for (uint32_t ip = 0u; ip < 24u; ++ip) {
+        const auto & C = eng->w4_model.layers[ip];
+        if (!C.valid || !C.w_attn_in.cpu_ptr ||
+            C.w_attn_in.K != 2304u || C.w_attn_in.row_stride_b != 2448u) {
+            continue;
+        }
+        const uint32_t rq = C.q_prefix_rows;
+        const uint32_t rk = C.row_cnt[4];
+        const uint32_t rv = C.row_cnt[5];
+        if (rq == 0u || rk == 0u || rv == 0u || (rq + rk + rv) != C.total_coal_rows) {
+            continue;
+        }
+        layer_nq[ip] = (rq + 15u) / 16u;
+        layer_nk[ip] = (rk + 15u) / 16u;
+        layer_nv[ip] = (rv + 15u) / 16u;
+        layer_ok[ip] = true;
+        total_tiles_all += static_cast<size_t>(layer_nq[ip] + layer_nk[ip] + layer_nv[ip]);
+        ++n_layers_ok;
+    }
+
+    if (total_tiles_all == 0u) return;
+
+    const size_t total_bytes = total_tiles_all * AGX_W61_ATTNIN_TILE_B;
+    agx_bo * bo = agx_bo_alloc(eng->ctx->drm, total_bytes,
+                               AGX_BO_SLC_STREAM | AGX_BO_READONLY, "w61_attnin_t16");
+    if (!bo || !bo->cpu_ptr || bo->gpu_va == 0ull) {
+        if (bo) agx_bo_free(eng->ctx->drm, bo);
+        AGX_LOG_WARN("agx-inkling2: w61_attnin_t16 BO alloc (%.1f MiB) failed; falling back to Wave 52 attn_in",
+                     static_cast<double>(total_bytes) / (1024.0 * 1024.0));
+        return;
+    }
+
+    auto * dst_u8  = static_cast<uint8_t *>(bo->cpu_ptr);
+    size_t cur_off = 0u;
+    agx_w61_attnin_layer_tile built[24] = {};
+
+    for (uint32_t ip = 0u; ip < 24u; ++ip) {
+        if (!layer_ok[ip]) continue;
+        const auto &    C        = eng->w4_model.layers[ip];
+        const uint8_t * src_base = static_cast<const uint8_t *>(C.w_attn_in.cpu_ptr);
+        const uint32_t  rq       = C.q_prefix_rows;
+        const uint32_t  rk       = C.row_cnt[4];
+        const uint32_t  rv       = C.row_cnt[5];
+
+        built[ip].gpu_va      = bo->gpu_va + static_cast<uint64_t>(cur_off);
+        built[ip].n_tiles_q   = layer_nq[ip];
+        built[ip].n_tiles_k   = layer_nk[ip];
+        built[ip].n_tiles_v   = layer_nv[ip];
+        built[ip].total_tiles = layer_nq[ip] + layer_nk[ip] + layer_nv[ip];
+        built[ip].valid       = true;
+
+        w61_pack_q8_8blk_segment_to_t16(src_base, 0u,      rq, dst_u8 + cur_off);
+        cur_off += static_cast<size_t>(layer_nq[ip]) * AGX_W61_ATTNIN_TILE_B;
+
+        w61_pack_q8_8blk_segment_to_t16(src_base, rq,      rk, dst_u8 + cur_off);
+        cur_off += static_cast<size_t>(layer_nk[ip]) * AGX_W61_ATTNIN_TILE_B;
+
+        w61_pack_q8_8blk_segment_to_t16(src_base, rq + rk, rv, dst_u8 + cur_off);
+        cur_off += static_cast<size_t>(layer_nv[ip]) * AGX_W61_ATTNIN_TILE_B;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_w61_attnin_mu);
+        auto & st = g_w61_attnin_states[eng];
+        st.tile_bo = bo;
+        for (uint32_t ip = 0u; ip < 24u; ++ip) {
+            st.layers[ip] = built[ip];
+        }
+    }
+
+    AGX_LOG_INFO("agx-inkling2: Wave 61 16x256 Q8_0 W_attn_in tile repack active (%u/24 layers, %zu tiles, %.1f MiB)",
+                 n_layers_ok, total_tiles_all, static_cast<double>(total_bytes) / (1024.0 * 1024.0));
+}
+
 bool agx_i2_ensure_w4_bound_model(agx_inkling2_engine * eng, const agx_inkling2_model_tensors & W) {
     const uint64_t tok_va = agx_tensor_gpu_va(W.tok_embd);
     const uint64_t out_va = agx_tensor_gpu_va(W.output);
@@ -1057,6 +1222,7 @@ bool agx_i2_ensure_w4_bound_model(agx_inkling2_engine * eng, const agx_inkling2_
     }
 
     // Free any previously bound model's coalesced W_attn_in BOs and BF16 loop controllers
+    agx_w61_attnin_free_model(eng);
     for (uint32_t ip = 0; ip < AGX_INKLING2_MAX_PHYS_LAYERS; ++ip) {
         if (eng->w4_model.layers[ip].valid) {
             agx_repack_coalesced_free(eng->ctx->drm, &eng->w4_model.layers[ip].w_attn_in);
@@ -1116,6 +1282,9 @@ bool agx_i2_ensure_w4_bound_model(agx_inkling2_engine * eng, const agx_inkling2_
             }
         }
     }
+
+    // Wave 61 Lane A: Load-time 16x256 tile repack of coalesced Q8_0 W_attn_in for f32matmad8x8
+    agx_w61_attnin_build_model(eng);
 
     // Wave 37A: Load-time F32 -> BF16 (RNE) conversion of all 12 * 4 loop controllers (54.0 MiB SLC-stream RO BO)
     {
