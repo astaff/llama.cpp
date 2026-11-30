@@ -2715,6 +2715,8 @@ struct W5PassDescS6 {
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W5PassDescS6Buf {
     W5PassDescS6 d;
 };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly  buffer AgxBufS6Vec3R { vec3 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer AgxBufS6Vec3W { vec3 v[]; };
 
 void s6_m24_post_conv_store(uint64_t desc_va, uint row, float x0) {
     W5PassDescS6Buf db = W5PassDescS6Buf(desc_va);
@@ -2722,23 +2724,18 @@ void s6_m24_post_conv_store(uint64_t desc_va, uint row, float x0) {
     const uint64_t past_va   = db.d.r_l_va
                              + uint64_t(src_cell0) * uint64_t(db.d.r_nb1_f32) * 4ul
                              + uint64_t((4352u + row) * 3u) * 4ul;
-    AgxBufF32R pb = AgxBufF32R(past_va);
-    const float p0 = pb.v[0];
-    const float p1 = pb.v[1];
-    const float p2 = pb.v[2];
-    const vec4  cw = AgxBufVec4R(db.d.ffn_post_conv_w_va).v[row];
+    const vec3  p     = AgxBufS6Vec3R(past_va).v[0];
+    const vec4  cw    = AgxBufVec4R(db.d.ffn_post_conv_w_va).v[row];
     const float res_v = AgxBufF32R(db.d.ffn_inp_va).v[row];
-    const float out_v = (x0 + (p0 * cw.x + p1 * cw.y + p2 * cw.z + x0 * cw.w)) * db.d.post_conv_res_scale + res_v;
+    const float out_v = (x0 + (p.x * cw.x + p.y * cw.y + p.z * cw.z + x0 * cw.w)) * db.d.post_conv_res_scale + res_v;
     AgxBufF32RW(db.d.next_cur_va).v[row] = out_v;
-    if (db.d.export_l_out_va != 0ul) {
-        AgxBufF32RW(db.d.export_l_out_va).v[row] = out_v;
+    const uint64_t exp_va = db.d.export_l_out_va;
+    if (exp_va != 0ul) {
+        AgxBufF32RW(exp_va).v[row] = out_v;
     }
     const uint64_t cell3_va = db.d.cell_va[3];
     if (cell3_va != 0ul && (((db.d.flags & (1u << 21)) != 0u) || db.d.rollback_slots >= 1u)) {
-        AgxBufF32RW cb = AgxBufF32RW(cell3_va + uint64_t(row * 3u) * 4ul);
-        cb.v[0] = p1;
-        cb.v[1] = p2;
-        cb.v[2] = x0;
+        AgxBufS6Vec3W(cell3_va + uint64_t(row * 3u) * 4ul).v[0] = vec3(p.y, p.z, x0);
     }
 }
 
@@ -2781,71 +2778,64 @@ void main() {
         float acc = 0.0f;
         const uint nb_k = pc.K >> 6;
         if (valid_eid && nb_k > 0u) {
-            const uint st_b   = (wg_row >> 1) * nb_k;
-            const uint st_end = st_b + nb_k;
-            const uint l_idx  = (wg_row & 1u) * 32u + lane;
-            const uint x_slot = tok * pc.top_k + sg_id;
-            AgxBufM24U4R  x_buf8 = AgxBufM24U4R(pc.x_va + uint64_t(x_slot) * uint64_t(pc.K) * 2ul);
-            AgxBufNvfp4ST st_buf = AgxBufNvfp4ST(pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B);
-            uint     col8 = (lane & 1u) * 4u;
-            uint16_t dp   = st_buf.st[st_b].d[l_idx];
-            uvec4    qs   = st_buf.st[st_b].qs[l_idx];
-            for (uint st = st_b; st < st_end; ++st) {
-                float16_t d0 = moe_m24_dn_dot_e2m1_u32_u4(qs.x, x_buf8.v[col8 + 0u]);
-                d0 += moe_m24_dn_dot_e2m1_u32_u4(qs.y, x_buf8.v[col8 + 1u]);
+            const uint     st_b   = (wg_row >> 1) * nb_k;
+            const uint     l_idx  = (wg_row & 1u) * 32u + lane;
+            const uint     x_slot = tok * pc.top_k + sg_id;
+            uint64_t       x_va   = pc.x_va + uint64_t(x_slot) * uint64_t(pc.K) * 2ul + uint64_t((lane & 1u) * 64u);
+            uint64_t       st_va  = pc.w_gate_va + uint64_t(raw_eid) * pc.w_slice_B + uint64_t(st_b) * 1152ul;
+            [[dont_unroll]] for (uint tk = 0u; tk < nb_k; ++tk) {
+                const uint16_t dp = AgxBufNvfp4ST(st_va).st[0].d[l_idx];
+                const uvec4    qs = AgxBufNvfp4ST(st_va).st[0].qs[l_idx];
+                st_va += 1152ul;
+
+                AgxBufM24U4R xb = AgxBufM24U4R(x_va);
+                x_va += 128ul;
+                float16_t d0 = moe_m24_dn_dot_e2m1_u32_u4(qs.x, xb.v[0]);
+                d0 += moe_m24_dn_dot_e2m1_u32_u4(qs.y, xb.v[1]);
                 acc = fma(float(d0), agx_ue4m3_to_f32(uint(dp) & 0xFFu), acc);
 
-                const uint qz  = qs.z;
-                const uint qw  = qs.w;
-                const uint dhi = uint(dp) >> 8;
-                if (st + 1u < st_end) {
-                    dp = st_buf.st[st + 1u].d[l_idx];
-                    qs = st_buf.st[st + 1u].qs[l_idx];
-                }
-                float16_t d1 = moe_m24_dn_dot_e2m1_u32_u4(qz, x_buf8.v[col8 + 2u]);
-                d1 += moe_m24_dn_dot_e2m1_u32_u4(qw, x_buf8.v[col8 + 3u]);
-                acc = fma(float(d1), agx_ue4m3_to_f32(dhi), acc);
-                col8 += 8u;
+                float16_t d1 = moe_m24_dn_dot_e2m1_u32_u4(qs.z, xb.v[2]);
+                d1 += moe_m24_dn_dot_e2m1_u32_u4(qs.w, xb.v[3]);
+                acc = fma(float(d1), agx_ue4m3_to_f32(uint(dp) >> 8), acc);
             }
         }
         acc += subgroupShuffleXor(acc, 1u);
-        const uint ep_lane = gl_SubgroupInvocationID;
-        if ((ep_lane & 1u) == 0u) {
-            const uint ep_sg  = gl_SubgroupID;
-            const uint ep_tok = gl_WorkGroupID.x;
-            float s2 = 1.0f;
-            if (pc.w_scale_va != 0ul) {
-                const uint ids_str = (pc.ids_row_stride != 0u) ? pc.ids_row_stride : pc.top_k;
-                const int  eid_ep  = BufI32R(pc.buckets_va).d[ep_tok * ids_str + ep_sg];
-                if (eid_ep >= 0 && uint(eid_ep) < pc.n_ff) {
-                    s2 = AgxBufF32R(pc.w_scale_va).v[uint(eid_ep)];
-                }
-            }
-            const float wt = ((pc.sorted_w_va != 0ul) ? AgxBufF32R(pc.sorted_w_va).v[ep_tok * pc.top_k + ep_sg] : 1.0f)
+        if ((lane & 1u) == 0u) {
+            const float s2 = (pc.w_scale_va != 0ul && valid_eid) ? AgxBufF32R(pc.w_scale_va).v[uint(raw_eid)] : 1.0f;
+            const float wt = ((pc.sorted_w_va != 0ul) ? AgxBufF32R(pc.sorted_w_va).v[tok * pc.top_k + sg_id] : 1.0f)
                            * ((pc.situ_beta != 0.0f) ? pc.situ_beta : 1.0f);
             precise float scaled = acc * s2;
             precise float prod   = scaled * wt;
-            sh_exp[ep_sg][ep_lane >> 1] = prod;
+            sh_exp[sg_id][lane >> 1] = prod;
         }
     }
     barrier();
 
-    const uint ep_lane = gl_SubgroupInvocationID;
-    const uint ep_rih  = ep_lane >> 1;
-    const uint ep_row  = gl_WorkGroupID.z * 16u + ep_rih;
-    if (gl_SubgroupID == 0u && (ep_lane & 1u) == 0u && ep_row < pc.N) {
-        precise float total = sh_exp[0][ep_rih];
-        for (uint k = 1u; k < pc.top_k; ++k) {
-            total = total + sh_exp[k][ep_rih];
-        }
-        if (pc.header_va != 0ul) {
-            s6_m24_post_conv_store(pc.header_va, ep_row, total);
-        } else {
-            const uint ep_tok = gl_WorkGroupID.x;
-            if (pc.w_up_va != 0ul) {
-                total = total + AgxBufF32R(pc.w_up_va).v[ep_tok * pc.N + ep_row];
+    if (sg_id == 0u && lane < 16u) {
+        const uint ep_row = wg_row * 16u + lane;
+        if (ep_row < pc.N) {
+            precise float total = sh_exp[0][lane];
+            if (pc.top_k == 8u) {
+                total = total + sh_exp[1][lane];
+                total = total + sh_exp[2][lane];
+                total = total + sh_exp[3][lane];
+                total = total + sh_exp[4][lane];
+                total = total + sh_exp[5][lane];
+                total = total + sh_exp[6][lane];
+                total = total + sh_exp[7][lane];
+            } else {
+                for (uint k = 1u; k < pc.top_k; ++k) {
+                    total = total + sh_exp[k][lane];
+                }
             }
-            AgxBufF32RW(pc.y_va).v[ep_tok * pc.N + ep_row] = total;
+            if (pc.header_va != 0ul) {
+                s6_m24_post_conv_store(pc.header_va, ep_row, total);
+            } else {
+                if (pc.w_up_va != 0ul) {
+                    total = total + AgxBufF32R(pc.w_up_va).v[tok * pc.N + ep_row];
+                }
+                AgxBufF32RW(pc.y_va).v[tok * pc.N + ep_row] = total;
+            }
         }
     }
 
