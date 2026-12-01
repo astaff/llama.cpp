@@ -227,6 +227,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // (optional) reset per-seq transient state at request/slot boundary
+    virtual void reset(llama_seq_id /*seq_id*/) {}
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -1474,10 +1477,26 @@ struct dspark_width_planner {
     static bool w55_prop_lat_scale()   { return (w55_dspark_mask() & 0x08u) != 0u; }
 
     // Wave 61: Silicon-calibrated priors + empirical survival curve (eliminates Jensen bias on bursty code)
-    // + 4-tier {2,3,5,7} regime selector with faster warmup & direct 3->7 jump (default ON; set 0 for W55 baseline).
+    // + 3-tier {3,5,7} regime selector with faster warmup & direct 3->7 jump (default ON; set 0 for W55 baseline).
     static bool w61_planner_enabled() {
         static const bool enabled = []() {
             const char * v = std::getenv("GGML_AGX_W61_PLANNER");
+            if (!v || !v[0]) {
+                return true;
+            }
+            return std::atoi(v) != 0;
+        }();
+        return enabled;
+    }
+
+    // Wave 62: Surgical fixes on top of W61 planner (default ON when W61_PLANNER=1; set 0 for exact W61 A/B):
+    //   1. Additive context-length latency shift for delta > 0 (j >= 1) + round_ms[0] >= priors[0] floor
+    //      (prevents 32k round_ms[7] inflation and 1k round_ms[0] underflow).
+    //   2. Sustained-low bypass gate (n_rounds >= 8 fast / >= 12 std, p_hat < 0.36) + n_acc >= 1 probe grace
+    //      (stops novel_4096 & code_16384 hard-opening false k=0 lock-in while unseen_prose_1 still bypasses).
+    static bool w62_planner_enabled() {
+        static const bool enabled = []() {
+            const char * v = std::getenv("GGML_AGX_W62_PLANNER");
             if (!v || !v[0]) {
                 return true;
             }
@@ -1929,16 +1948,27 @@ struct dspark_width_planner {
                 round_ms[k] = std::max(prior_floor(k), round_ms[k] + alpha * delta);
                 obs_count[k]++;
 
-                // Coupled shift for unvisited widths (W55 bit 3: proportional context-length scaling)
+                // Coupled shift for unvisited widths:
+                //   - W62: for long-context positive delta > 0, use additive KV scaling (ratio=1.0 for j>=1,
+                //     0.75 for j==0) so 8k/16k/32k don't inflate round_ms[7] or under-shift round_ms[0];
+                //     for delta <= 0 (1k fast path), keep proportional scaling and never push unvisited
+                //     round_ms[0] below its 1k silicon prior floor.
+                //   - W55 bit 3: legacy proportional scaling.
+                const bool  w62_lat = w61_planner_enabled() && w62_planner_enabled();
                 const float pk = std::max(prior_val(k), 1.0f);
                 for (int32_t j = 0; j <= K_MAX; ++j) {
                     if (j == k) {
                         continue;
                     }
-                    if (w55_prop_lat_scale()) {
-                        const float ratio   = std::clamp(prior_val(j) / pk, 0.45f, 1.65f);
+                    if (w62_lat && delta > 0.0f) {
+                        const float ratio   = (j == 0) ? 0.75f : 1.00f;
                         const float c_alpha = (obs_count[j] == 0) ? std::min(alpha, 0.55f) : 0.02f;
                         round_ms[j] = std::max(prior_floor(j), round_ms[j] + c_alpha * delta * ratio);
+                    } else if (w55_prop_lat_scale()) {
+                        const float ratio   = std::clamp(prior_val(j) / pk, 0.45f, 1.65f);
+                        const float c_alpha = (obs_count[j] == 0) ? std::min(alpha, 0.55f) : 0.02f;
+                        const float floor_j = (w62_lat && j == 0 && obs_count[0] == 0) ? prior_val(0) : prior_floor(j);
+                        round_ms[j] = std::max(floor_j, round_ms[j] + c_alpha * delta * ratio);
                     } else {
                         const float dist    = (float) std::abs(j - k);
                         const float c_alpha = (obs_count[j] == 0) ? (std::min(alpha, 0.35f) / (1.0f + 0.50f * dist)) : 0.02f;
@@ -1967,6 +1997,7 @@ struct dspark_width_planner {
 
         if (v3) {
             const bool    w61   = w61_planner_enabled();
+            const bool    w62   = w61 && w62_planner_enabled();
             const int32_t k_mid = std::min<int32_t>(3, cap_max);
             const double  tps_0 = 1.0 / (double) std::max(round_ms[0], 0.5f);
             auto exp_tok_fn = [&](int32_t kc) -> double {
@@ -1982,23 +2013,27 @@ struct dspark_width_planner {
             // True k=0 Plain M=1 bypass:
             //   - W55 Bit 2 (w55_bypass_guard): adds recovery grace window (4 rounds on n_acc>=2,
             //     1 confirmation round on n_acc==1) so short hard prefixes on Code 1k/16k never
-            //     lock into exponential bypass while true prose (Novel 1k/4k, unseen_prose_1) still
-            //     hits full 16->32->64 bypass!
+            //     lock into exponential bypass while true prose (unseen_prose_1) still hits bypass.
+            //   - W62: gates k=0 bypass to genuinely dead speculation (n_rounds>=12, p_hat<0.20, 1.10x margin)
+            //     and grants 2-round probe grace on any n_acc>=1, because Wave 61/62 M=4 (k=3) beats Plain M=1
+            //     down to ~30% acceptance once round-trip M-switch cost is included (recovers novel_1024,
+            //     novel_4096, unseen_prose_1, and code_16384 from false k=0 bypass lock-in).
             if (w55_bypass_guard()) {
                 const bool from_probe = probe_after_bypass;
                 probe_after_bypass = false;
                 if (from_probe && (n_acc >= 2 || n_acc >= active_k)) {
                     bypass_grace = 4;
                     bypass_len   = 10;
-                } else if (from_probe && n_acc == 1 && p_hat >= 0.35f) {
-                    bypass_grace = 1;
+                } else if (from_probe && n_acc == 1 && (w62 || p_hat >= 0.35f)) {
+                    bypass_grace = w62 ? 2 : 1;
                     bypass_len   = std::min<int32_t>(bypass_len, 12);
                 } else if (bypass_grace > 0) {
                     bypass_grace--;
                 }
-                const bool fast_prose_byp = (n_rounds >= 5u && p_hat < 0.28f);
-                const bool std_prose_byp  = (n_rounds >= 8u && p_hat < 0.44f);
-                if (bypass_grace == 0 && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * 1.04) {
+                const bool   fast_prose_byp = w62 ? (n_rounds >= 12u && p_hat < 0.20f) : (n_rounds >= 5u && p_hat < 0.28f);
+                const bool   std_prose_byp  = w62 ? false : (n_rounds >= 8u && p_hat < 0.44f);
+                const double byp_margin     = w62 ? 1.10 : 1.04;
+                if (bypass_grace == 0 && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * byp_margin) {
                     bypass_rem         = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : std::max<int32_t>(bypass_len, 10);
                     if ((w49_host_mask & 0x08u) != 0u) {
                         bypass_len     = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 64 : 32);
@@ -2533,12 +2568,13 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
         }
 
-        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, has_confidence_head=%s, planner=%s, w61_planner=%s, copy_proposer=%s, fixed_n=%d\n", __func__,
+        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, has_confidence_head=%s, planner=%s, w61_planner=%s, w62_planner=%s, copy_proposer=%s, fixed_n=%d\n", __func__,
                 sample_from_anchor ? "true" : "false",
                 has_markov_context ? "true" : "false",
                 has_confidence_head ? "true" : "false",
                 planner_enabled ? "true" : "false",
                 dspark_width_planner::w61_planner_enabled() ? "true" : "false",
+                (dspark_width_planner::w61_planner_enabled() && dspark_width_planner::w62_planner_enabled()) ? "true" : "false",
                 copy_proposer_enabled ? "true" : "false",
                 fixed_n);
 
@@ -2621,6 +2657,25 @@ protected:
     }
 
 public:
+    void reset(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        if (has_markov_context) {
+            draw_seed[seq_id] = -1;
+            if (ctx_rows > 0) {
+                const size_t base = (size_t) seq_id * ctx_rows;
+                if (base + ctx_rows <= ctx_pos.size()) {
+                    std::fill(ctx_pos.begin() + base, ctx_pos.begin() + base + ctx_rows, (llama_pos) -1);
+                }
+            }
+        }
+        reset_adaptive(seq_id);
+        if (copy_proposer_enabled && seq_id < (llama_seq_id) copy_proposers.size()) {
+            copy_proposers[seq_id].reset({});
+        }
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // the markov context draws: reseed per request rather than per round, or two identical requests differ
@@ -4962,6 +5017,26 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
+    }
+}
+
+void common_speculative_reset(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    const llama_seq_id n_seq = (llama_seq_id) spec->dparams.size();
+    const llama_seq_id s_beg = (seq_id >= 0 && seq_id < n_seq) ? seq_id : 0;
+    const llama_seq_id s_end = (seq_id >= 0 && seq_id < n_seq) ? (seq_id + 1) : n_seq;
+
+    for (llama_seq_id s = s_beg; s < s_end; ++s) {
+        spec->dparams[s].drafting = false;
+        if (s < (llama_seq_id) spec->impl_last.size()) {
+            spec->impl_last[s] = nullptr;
+        }
+        for (auto & impl : spec->impls) {
+            impl->reset(s);
+        }
     }
 }
 
