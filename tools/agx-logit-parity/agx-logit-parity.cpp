@@ -798,12 +798,13 @@ int run_dspark_replay(
     }
 
     const int32_t req_ctx_dft = (cfg.dspark_ctx_dft > 0) ? cfg.dspark_ctx_dft : req_ctx;
+    const uint32_t dft_ubatch = (uint32_t) std::min<int32_t>(std::max(cfg.n_ubatch, cfg.dspark_n_draft + 1), 512);
     llama_context_params dcparams = llama_context_default_params();
     dcparams.n_ctx           = (uint32_t) req_ctx_dft;
-    dcparams.n_batch         = (uint32_t) std::max(cfg.n_batch, cfg.dspark_n_draft + 1);
-    dcparams.n_ubatch        = (uint32_t) std::max(cfg.n_ubatch, cfg.dspark_n_draft + 1);
+    dcparams.n_batch         = std::max<uint32_t>((uint32_t) std::max(cfg.n_batch, cfg.dspark_n_draft + 1), dft_ubatch);
+    dcparams.n_ubatch        = dft_ubatch;
     dcparams.n_seq_max       = 1;
-    dcparams.n_outputs_max   = 0;
+    dcparams.n_outputs_max   = (uint32_t) (cfg.dspark_n_draft + 1);
     dcparams.flash_attn_type = cfg.flash_attn;
     dcparams.type_k          = cfg.kv_type;
     dcparams.type_v          = cfg.kv_type;
@@ -1246,7 +1247,8 @@ int main(int argc, char ** argv) {
     cparams.type_k          = cfg.kv_type;
     cparams.type_v          = cfg.kv_type;
     if (mode_dspark) {
-        cparams.n_rs_seq = (uint32_t) cfg.dspark_n_draft;
+        cparams.n_rs_seq      = (uint32_t) cfg.dspark_n_draft;
+        cparams.n_outputs_max = (uint32_t) (cfg.dspark_n_draft + 1);
     }
     cparams.no_perf         = true;
 
