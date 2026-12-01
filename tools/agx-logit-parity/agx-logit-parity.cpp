@@ -807,6 +807,7 @@ int run_dspark_replay(
     dcparams.flash_attn_type = cfg.flash_attn;
     dcparams.type_k          = cfg.kv_type;
     dcparams.type_v          = cfg.kv_type;
+    dcparams.ctx_other       = ctx_tgt;
     dcparams.no_perf         = true;
 
     llama_context * ctx_dft = llama_init_from_model(model_dft, dcparams);
