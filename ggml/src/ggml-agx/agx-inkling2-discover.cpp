@@ -704,9 +704,29 @@ bool agx_i2_discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
                 w4_tensor_in_va_range(nd, P.r_l_va, r_size_B)) {
                 // Skip zero-size extra-state copy (`states_extra` when n_rs == n_seqs)
                 if (ggml_nelements(nd) == 0) continue;
-                // Non-empty `states_extra` (ne[0] == 6656*3, n_rs > n_seqs): fall back cleanly for WAR safety!
+                // Non-empty `states_extra` (ne[0] == 6656*3, n_rs > n_seqs):
+                // Wave 64: handle via 2-slot ping-pong gather (before attn_in barrier) + scatter (after hm4).
                 if (nd->op == GGML_OP_CPY && nd->ne[0] == 6656 * 3) {
-                    W4_MK_FAIL("v=%u states_extra non-empty ne1=%lld (n_rs > n_seqs)", v, (long long) nd->ne[1]);
+                    static const bool w64_states_extra = []() {
+                        const char * e = std::getenv("GGML_AGX_W64_STATES_EXTRA");
+                        return !(e && e[0] == '0' && e[1] == '\0');
+                    }();
+                    if (!w64_states_extra) {
+                        W4_MK_FAIL("v=%u states_extra non-empty ne1=%lld (GGML_AGX_W64_STATES_EXTRA=0)", v, (long long) nd->ne[1]);
+                    }
+                    const uint32_t n_extra = (uint32_t) nd->ne[1];
+                    const uint32_t n_elems = (uint32_t) nd->ne[0];
+                    const uint64_t dst_va  = nd->src[1] ? agx_tensor_gpu_va(nd->src[1]) : 0ull;
+                    if (!dst_va || n_extra == 0u || n_extra > w4_pass_runtime::MAX_STATES_EXTRA ||
+                        n_elems != P.r_nb1_f32 || nd->nb[1] != (size_t) P.r_nb1_f32 * sizeof(float) ||
+                        P.states_extra_dst_va != 0ull) {
+                        W4_MK_FAIL("v=%u states_extra unsupported dst=%llu n=%u elems=%u r_nb1=%u nb1=%zu",
+                                   v, (unsigned long long) dst_va, n_extra, n_elems, P.r_nb1_f32, nd->nb[1]);
+                    }
+                    P.states_extra_dst_va = dst_va;
+                    P.states_extra_n      = n_extra;
+                    P.states_extra_elems  = n_elems;
+                    continue;
                 }
                 if (n_conv_stores >= 4) continue;
                 const uint64_t cva = agx_tensor_gpu_va(nd);
@@ -749,10 +769,34 @@ bool agx_i2_discover_inkling2_cgraph(const struct ggml_cgraph * cgraph, w4_disco
             W4_MK_FAIL("v=%u multi_seq requires rollback_slots==1 (got %u)", v, P.rollback_slots);
         }
     }
-    if ((int64_t) expected_n_seqs != rs_s_copy->ne[0]) {
-        W4_MK_FAIL("n_rs=%lld != n_seqs=%u", (long long) rs_s_copy->ne[0], expected_n_seqs);
+    const uint32_t n_seqs_eff = expected_n_seqs ? expected_n_seqs : 1u;
+    if (rs_s_copy->ne[0] < (int64_t) n_seqs_eff) {
+        W4_MK_FAIL("n_rs=%lld < n_seqs=%u", (long long) rs_s_copy->ne[0], n_seqs_eff);
     }
-    out.n_seqs       = expected_n_seqs ? expected_n_seqs : 1u;
+    const uint32_t expected_extra = (uint32_t) (rs_s_copy->ne[0] - (int64_t) n_seqs_eff);
+    if (expected_extra > 0u) {
+        static const bool w64_states_extra = []() {
+            const char * e = std::getenv("GGML_AGX_W64_STATES_EXTRA");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        if (!w64_states_extra || expected_extra > w4_pass_runtime::MAX_STATES_EXTRA) {
+            W4_MK_FAIL("n_rs=%lld n_seqs=%u extra=%u unsupported",
+                       (long long) rs_s_copy->ne[0], n_seqs_eff, expected_extra);
+        }
+        for (uint32_t v = 0; v < 48u; ++v) {
+            if (out.passes[v].states_extra_n != expected_extra || out.passes[v].states_extra_dst_va == 0ull) {
+                W4_MK_FAIL("v=%u states_extra mismatch got=%u expected=%u",
+                           v, out.passes[v].states_extra_n, expected_extra);
+            }
+        }
+    } else {
+        for (uint32_t v = 0; v < 48u; ++v) {
+            if (out.passes[v].states_extra_n != 0u) {
+                W4_MK_FAIL("v=%u unexpected states_extra=%u with n_rs==n_seqs", v, out.passes[v].states_extra_n);
+            }
+        }
+    }
+    out.n_seqs       = n_seqs_eff;
     out.is_multi_seq = (out.n_seqs == out.n_tokens && out.n_tokens > 1u);
     out.n_stream     = expected_n_stream ? expected_n_stream : 1u;
 

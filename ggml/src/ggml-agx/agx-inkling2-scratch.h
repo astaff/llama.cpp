@@ -712,6 +712,8 @@ struct agx_inkling2_engine {
     agx_bo *                  batch_fa_bo       = nullptr;
     uint64_t                  va_batch_fa_part  = 0;
     uint64_t                  va_batch_fa_cnt   = 0;
+    agx_bo *                  states_extra_bo   = nullptr; // Wave 64: 2-slot ping-pong BO for build_rs states_extra (n_rs > n_seqs)
+    uint64_t                  va_states_extra   = 0;
 
     struct {
         agx_bo * w2_q4_bo                                 = nullptr; // 28.81 MB Q4_32 SLC-pinned!
@@ -882,13 +884,17 @@ struct w4_pass_runtime {
     uint32_t rel_extent      = 0; // fa->op_params[6]
 
     // Recurrent shortconv state (llama.cpp's r_l[il])
-    uint64_t r_l_va        = 0;
-    uint32_t r_nb1_f32     = 0;
-    uint64_t cell_va[4]    = {}; // [0]=k, [1]=v, [2]=attn_post, [3]=ffn_post
+    static constexpr uint32_t MAX_STATES_EXTRA = 7u;
+    uint64_t r_l_va              = 0;
+    uint32_t r_nb1_f32           = 0;
+    uint64_t cell_va[4]          = {}; // [0]=k, [1]=v, [2]=attn_post, [3]=ffn_post
     uint32_t rollback_slots      = 1;
     uint32_t rollback_stride_f32 = 0;
-    uint64_t rs_zero_va    = 0;
-    uint32_t rs_zero_elems = 0;
+    uint64_t rs_zero_va          = 0;
+    uint32_t rs_zero_elems       = 0;
+    uint64_t states_extra_dst_va = 0; // Wave 64: build_rs states_extra destination in r_l[il]
+    uint32_t states_extra_n      = 0; // n_rs - n_seqs (0 when n_rs == n_seqs)
+    uint32_t states_extra_elems  = 0; // state_size (6656 * 3)
 
     // Optional DSpark target feature export (l_out of this pass: host OUTPUT or GPU layer_inp_dev SET_ROWS)
     uint64_t export_l_out_va = 0;

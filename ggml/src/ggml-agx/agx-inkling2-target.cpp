@@ -150,6 +150,7 @@ void agx_inkling2_engine_destroy(agx_inkling2_engine * eng) {
         }
         if (eng->dspark_scratch_bo) agx_bo_free(eng->ctx->drm, eng->dspark_scratch_bo);
         if (eng->batch_fa_bo)       agx_bo_free(eng->ctx->drm, eng->batch_fa_bo);
+        if (eng->states_extra_bo)   agx_bo_free(eng->ctx->drm, eng->states_extra_bo);
         if (eng->prof_args_bo)      agx_bo_free(eng->ctx->drm, eng->prof_args_bo);
         if (eng->slc_bo)            agx_bo_free(eng->ctx->drm, eng->slc_bo);
     }
@@ -1076,11 +1077,51 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                                      ((w61_attnin_mode == 1u && M >= 4u && M <= 8u) ||
                                       (w61_attnin_mode == 3u && M >= 2u && M <= 8u) ||
                                       (w61_attnin_mode == 2u && M >= 1u && M <= 8u));
+        const uint64_t states_extra_slot_B = agx_align_up(
+            (uint64_t) w4_pass_runtime::MAX_STATES_EXTRA * (6656ull * 3ull) * sizeof(float),
+            AGX_CACHE_LINE_BYTES);
+        if (G.passes[0].states_extra_n > 0u) {
+            if (!eng->k_w4_gather_f32 || !eng->k_copy_f32) {
+                return false;
+            }
+            if (!eng->states_extra_bo) {
+                eng->states_extra_bo = agx_bo_alloc(eng->ctx->drm, 2u * states_extra_slot_B,
+                                                    AGX_BO_WRITEBACK | AGX_BO_ZERO,
+                                                    "inkling2-w64-states-extra");
+                if (!eng->states_extra_bo) {
+                    AGX_LOG_ERROR("agx_inkling2_try_execute: failed to allocate %zu B states_extra BO",
+                                  (size_t) (2u * states_extra_slot_B));
+                    return false;
+                }
+                eng->va_states_extra = eng->states_extra_bo->gpu_va;
+            }
+        }
         for (uint32_t v = 0u; v < 48u; ++v) {
             const auto & P     = G.passes[v];
             const auto & layer = W.layers[P.ip];
             const auto & C     = eng->w4_model.layers[P.ip];
             const bool same_qkv_inp = (P.is_swa && !P.has_loop);
+
+            // Wave 64 Phase A: Gather build_rs states_extra into ping-pong slot (v & 1) BEFORE attn_in's STRONG_USC barrier.
+            // Overlaps 100% with attn_in (AGX_BARRIER_NONE) and completes before qkv_prep/hm3/hm4 mutate r_l[il].
+            const uint64_t extra_buf_va = (P.states_extra_n > 0u)
+                ? (eng->va_states_extra + (uint64_t) (v & 1u) * states_extra_slot_B)
+                : 0ull;
+            if (P.states_extra_n > 0u) {
+                w4_gather_f32_push ep{};
+                ep.src_va     = P.r_l_va;
+                ep.ids_va     = G.s_copy_va + (uint64_t) G.n_seqs * sizeof(int32_t);
+                ep.dst_va     = extra_buf_va;
+                ep.dst2_va    = 0ull;
+                ep.n_embd     = P.states_extra_elems;
+                ep.n_out      = P.states_extra_n;
+                ep.dst_f16_va = 0ull;
+                if (!agx_cdm_dispatch(stream, eng->k_w4_gather_f32,
+                                      (P.states_extra_elems + 255u) / 256u, P.states_extra_n, 1u,
+                                      &ep, sizeof(ep), AGX_BARRIER_NONE)) {
+                    return false;
+                }
+            }
 
             // Stage 0b: 1-Dispatch Direct-L1 FP16 Coalesced W_attn_in (+ sinks + dyn_conv)
             uint64_t raw_va[6]     = {};
@@ -1730,6 +1771,16 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             }
             if (!emit_layer_inp_stores(P.layer_inp_stores, mdescs[v].next_cur_va)) {
                 return false;
+            }
+            // Wave 64 Phase B: Scatter ping-pong slot (v & 1) to P.states_extra_dst_va (disjoint rows of r_l[il]).
+            // Overlaps with next visit's attn_in (which uses slot ((v + 1) & 1) and r_l[il']), drained before lm_head/graph exit.
+            if (P.states_extra_n > 0u) {
+                const uint32_t n_extra_elems = P.states_extra_n * P.states_extra_elems;
+                copy_f32_push cp{ extra_buf_va, P.states_extra_dst_va, n_extra_elems, 0u };
+                if (!agx_cdm_dispatch(stream, eng->k_copy_f32, (n_extra_elems + 255u) / 256u, 1u, 1u,
+                                      &cp, sizeof(cp), AGX_BARRIER_NONE)) {
+                    return false;
+                }
             }
             if (v == 47u && !emit_layer_inp_stores(G.out_norm_stores, L.x_q)) {
                 return false;
