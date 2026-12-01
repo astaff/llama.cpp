@@ -2014,10 +2014,10 @@ struct dspark_width_planner {
             //   - W55 Bit 2 (w55_bypass_guard): adds recovery grace window (4 rounds on n_acc>=2,
             //     1 confirmation round on n_acc==1) so short hard prefixes on Code 1k/16k never
             //     lock into exponential bypass while true prose (unseen_prose_1) still hits bypass.
-            //   - W62: requires sustained low acceptance (n_rounds>=8 fast, n_rounds>=12 std, p_hat<0.36)
-            //     and grants 2-round probe grace on any n_acc>=1 so novel_4096 (p_hat=0.195 at rnd=4,
-            //     recovering to 0.336 at rnd=8 and 0.635 steady-state) & code_16384 never lock into k=0,
-            //     while genuine low-acc prose (unseen_prose_1) still hits full 16->32->64 bypass!
+            //   - W62: gates k=0 bypass to genuinely dead speculation (n_rounds>=12, p_hat<0.20, 1.10x margin)
+            //     and grants 2-round probe grace on any n_acc>=1, because Wave 61/62 M=4 (k=3) beats Plain M=1
+            //     down to ~30% acceptance once round-trip M-switch cost is included (recovers novel_1024,
+            //     novel_4096, unseen_prose_1, and code_16384 from false k=0 bypass lock-in).
             if (w55_bypass_guard()) {
                 const bool from_probe = probe_after_bypass;
                 probe_after_bypass = false;
@@ -2030,9 +2030,10 @@ struct dspark_width_planner {
                 } else if (bypass_grace > 0) {
                     bypass_grace--;
                 }
-                const bool fast_prose_byp = w62 ? (n_rounds >= 8u && p_hat < 0.28f) : (n_rounds >= 5u && p_hat < 0.28f);
-                const bool std_prose_byp  = w62 ? (n_rounds >= 12u && p_hat < 0.36f) : (n_rounds >= 8u && p_hat < 0.44f);
-                if (bypass_grace == 0 && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * 1.04) {
+                const bool   fast_prose_byp = w62 ? (n_rounds >= 12u && p_hat < 0.20f) : (n_rounds >= 5u && p_hat < 0.28f);
+                const bool   std_prose_byp  = w62 ? false : (n_rounds >= 8u && p_hat < 0.44f);
+                const double byp_margin     = w62 ? 1.10 : 1.04;
+                if (bypass_grace == 0 && n_min_cfg <= 0 && (fast_prose_byp || std_prose_byp) && tps_0 > best_draft_tps * byp_margin) {
                     bypass_rem         = fast_prose_byp ? std::max<int32_t>(bypass_len, 16) : std::max<int32_t>(bypass_len, 10);
                     if ((w49_host_mask & 0x08u) != 0u) {
                         bypass_len     = std::min<int32_t>(bypass_rem * 2, fast_prose_byp ? 64 : 32);
