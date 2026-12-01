@@ -817,15 +817,13 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
     //     through agx_graph_compute's CPU encode phase!
     bool is_large_pp = false;
     if ((w60_async_pp || (agx_w45_pp_mask() & 0x1u) != 0u) && cgraph->n_nodes >= 1024) {
-        const int scan_lim = std::min(cgraph->n_nodes, 64);
+        const int scan_lim = std::min(cgraph->n_nodes, 128);
         for (int i = 0; i < scan_lim; ++i) {
             const struct ggml_tensor * nd = cgraph->nodes[i];
-            if (nd && nd->op == GGML_OP_GET_ROWS && nd->src[1] && nd->src[1]->ne[0] > 8) {
-                is_large_pp = true;
-                break;
-            }
-            if (nd && nd->op == GGML_OP_MUL_MAT && nd->src[1] && nd->src[1]->ne[1] > 8) {
-                is_large_pp = true;
+            if (!nd || !nd->src[0] || !nd->src[1]) continue;
+            if (nd->op == GGML_OP_GET_ROWS &&
+                std::strcmp(nd->src[0]->name, "token_embd.weight") == 0) {
+                is_large_pp = (nd->src[1]->ne[0] > 8);
                 break;
             }
         }
