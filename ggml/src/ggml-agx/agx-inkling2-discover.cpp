@@ -1804,6 +1804,8 @@ bool agx_i2_discover_dspark_draft_cgraph(const struct ggml_cgraph * cgraph, w7_d
             if (root == final_out || root == final_h_nextn || root == hid_t || root == base_t) {
                 continue;
             }
+            // Skip unselected ggml_build_forward_select sampler branches (marked OUTPUT for host lifetime, COMPUTE == 0!)
+            if ((nd->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
             if (nd->op == GGML_OP_TOP_K && nd->type == GGML_TYPE_I32 &&
                 nd->ne[0] >= 1 && nd->ne[0] <= 64 && ggml_nelements(nd) == nd->ne[0]) {
                 uint32_t r = 0u;
