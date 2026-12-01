@@ -1217,6 +1217,20 @@ static bool agx_deterministic_mode() {
     return enabled;
 }
 
+// Wave 62 Lane 3: MoE s5/s6 NVFP4 64T 2-SG/WG (`GGML_AGX_W62_MOE`, default 1 = ON; 0 = W61 32T baseline)
+//   - 64T 2-SG/WG = 32 rows/WG = 1 full 128B-aligned NVFP4 supertile/WG (full 32 ActSG/core, 100% coalesced 128B scales)
+static bool agx_w62_moe_64t_enabled() {
+    static const bool enabled = []() -> bool {
+        const char * v = std::getenv("GGML_AGX_W62_MOE");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+static uint32_t agx_w62_moe_nvfp4_lx() {
+    return agx_w62_moe_64t_enabled() ? 64u : 32u;
+}
+
 static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
                                               uint32_t          stage,
                                               agx_weight_layout layout,
@@ -1300,8 +1314,15 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
         if (use_m1f16) {
             opts.defines.push_back("MOE_M1_F16=1");
         }
+        uint32_t w62_lx = 32u;
         if (use_m8grp) {
             opts.defines.push_back("MOE_M8_GRP=1");
+            if (layout == AGX_WEIGHT_NVFP4_REPACKED) {
+                w62_lx = agx_w62_moe_nvfp4_lx();
+                if (w62_lx != 32u) {
+                    opts.defines.push_back("MOE_M8_GRP_LX=" + std::to_string(w62_lx));
+                }
+            }
         }
         if (use_m24) {
             opts.defines.push_back("MOE_M24=1");
@@ -1355,7 +1376,8 @@ static const agx_kernel * get_moe_exec_kernel(agx_moe_runner *  r,
                                 + (use_rmmid ? "_rmmid" : "")
                                 + (use_ka ? "_ka" : "")
                                 + (use_bf16 ? "_bf16" : "")
-                                + (w48_pp ? "_tk64v5" : (w47_tk64 ? "_tk64v4" : ""));
+                                + (w48_pp ? "_tk64v5" : (w47_tk64 ? "_tk64v4" : ""))
+                                + ((use_m8grp && w62_lx != 32u) ? ("_w62lx" + std::to_string(w62_lx)) : "");
         *slot = agx_compiler_compile_file(
             r->compiler, kname.c_str(), "fused_moe_gate_up_situ_down.comp", opts);
     }
@@ -1663,15 +1685,17 @@ bool agx_moe_prepare_m8_grp(agx_moe_runner *      r,
     if (!ensure_meta_bo(r, 512u) || !ensure_down_bo(r, std::max<size_t>(total_assigns, 64u), n_embd, false)) {
         return false;
     }
-    const uint32_t gu_pairs_wg = (gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 16u : 8u;
-    const uint32_t dn_rows_wg  = (down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 16u : 8u;
+    const uint32_t nv_lx       = agx_w62_moe_nvfp4_lx();
+    const uint32_t nv_rows     = nv_lx >> 1u;
+    const uint32_t gu_pairs_wg = (gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? nv_rows : 8u;
+    const uint32_t dn_rows_wg  = (down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? nv_rows : 8u;
     out_meta->header_va  = r->meta_bo->gpu_va;
     out_meta->groups_va  = r->meta_bo->gpu_va + r->off_vecmat_buckets;
     out_meta->down_bo_va = r->down_bo->gpu_va;
     out_meta->gu_grid_z  = (n_ff   + gu_pairs_wg - 1u) / gu_pairs_wg;
     out_meta->dn_grid_z  = (n_embd + dn_rows_wg  - 1u) / dn_rows_wg;
-    out_meta->s5_lx      = (gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
-    out_meta->s6_lx      = (down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
+    out_meta->s5_lx      = (gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? nv_lx : 128u;
+    out_meta->s6_lx      = (down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? nv_lx : 128u;
     return true;
 }
 
@@ -1714,12 +1738,14 @@ static bool try_dispatch_grouped_m8(agx_moe_runner *           r,
     const uint64_t base_va    = r->meta_bo->gpu_va;
     const uint64_t groups_va  = base_va + r->off_vecmat_buckets;
 
-    const uint32_t gu_pairs_wg = (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 16u : 8u;
-    const uint32_t dn_rows_wg  = (args.down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 16u : 8u;
+    const uint32_t nv_lx       = agx_w62_moe_nvfp4_lx();
+    const uint32_t nv_rows     = nv_lx >> 1u;
+    const uint32_t gu_pairs_wg = (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? nv_rows : 8u;
+    const uint32_t dn_rows_wg  = (args.down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? nv_rows : 8u;
     const uint32_t gu_grid_z   = (args.n_ff   + gu_pairs_wg - 1u) / gu_pairs_wg;
     const uint32_t dn_grid_z   = (args.n_embd + dn_rows_wg  - 1u) / dn_rows_wg;
-    const uint32_t s5_lx       = (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
-    const uint32_t s6_lx       = (args.down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? 32u : 128u;
+    const uint32_t s5_lx       = (args.gate_up_layout == AGX_WEIGHT_NVFP4_REPACKED) ? nv_lx : 128u;
+    const uint32_t s6_lx       = (args.down_layout    == AGX_WEIGHT_NVFP4_REPACKED) ? nv_lx : 128u;
 
     // 1. 1-WG (32T/64T) unique-expert grouping -> SLC groups[n_uniq] + indirect grids
     //    Wave 61: skipped when hm3_rtr last-WG epilogue already precomputed meta_bo!
