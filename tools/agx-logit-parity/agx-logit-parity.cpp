@@ -1,7 +1,9 @@
 #include "common.h"
 #include "llama.h"
+#include "speculative.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +18,17 @@ namespace {
 
 constexpr char     DUMP_MAGIC[4] = { 'A', 'G', 'X', 'L' };
 constexpr uint32_t DUMP_VERSION  = 1;
+
+constexpr char     TOK_MAGIC[4]  = { 'A', 'G', 'X', 'T' };
+constexpr uint32_t TOK_VERSION   = 1;
+
+struct TokenDumpHeader {
+    char     magic[4];
+    uint32_t version;
+    int32_t  n_prompt;
+    int32_t  n_tokens;
+    int32_t  n_vocab;
+};
 
 struct DumpHeader {
     char     magic[4];
@@ -32,6 +45,16 @@ struct Config {
     std::string prompt_text;
     std::string dump_logits_path;
     std::string compare_logits_path;
+
+    // Mode C: Teacher-forced / greedy DSpark acceptance replay
+    std::string draft_model_path;
+    std::string dump_tokens_path;
+    std::string replay_tokens_path;
+    bool        dspark_replay   = false;
+    int32_t     dspark_n_draft  = 7;
+    int32_t     dspark_ctx_dft  = 0;
+    int32_t     replay_step     = 0; // 0 = advance by n_acc + 1; >0 = fixed stride S
+    enum ggml_type kv_type      = GGML_TYPE_F16;
 
     int32_t n_tokens        = 32;
     int32_t batch_m         = 8;
@@ -63,6 +86,9 @@ void print_usage(const char * prog) {
         "  Mode A (default): single-process M=1 greedy vs M=<batch-m> teacher-forced.\n"
         "  Mode B (dump):    --dump-logits <bin>   (generates M=1 tokens, evaluates at --batch-m, dumps bin)\n"
         "  Mode B (compare): --compare-logits <bin> (replays exact prompt + tokens from bin at --batch-m)\n"
+        "  Mode C (dspark):  --dspark-replay --draft-model <path> [options]\n"
+        "                    Runs greedy or teacher-forced (--replay-tokens) DSpark acceptance replay,\n"
+        "                    logging per-round target argmax, DSpark draft d[0..k-1], first_rej, and acc.\n"
         "\n"
         "Options:\n"
         "  -m, --model <path>          GGUF model path (required)\n"
@@ -84,6 +110,14 @@ void print_usage(const char * prog) {
         "  --strict-global             Also fail if global max|diff| > --max-tol at any t > 0\n"
         "  --dump-logits <file>        Write binary reference dump\n"
         "  --compare-logits <file>     Compare against binary reference dump\n"
+        "  --dspark-replay             Enable DSpark acceptance replay mode (requires --draft-model)\n"
+        "  --draft-model <path>        GGUF draft model path for --dspark-replay\n"
+        "  --dspark-n-draft <K>        Max draft tokens per round (default: 7)\n"
+        "  --dspark-ctx-dft <C>        Draft context size (default: auto = target ctx)\n"
+        "  --dump-tokens <file>        Write prompt + generated token stream for teacher-forced replay\n"
+        "  --replay-tokens <file>      Teacher-force exact prompt + target tokens during --dspark-replay\n"
+        "  --replay-step <S>           Fixed stride S for --replay-tokens (0 = natural n_acc+1, >0 = fixed S)\n"
+        "  --kv-type <f16|q8_0>        KV cache dtype for target & draft (default: f16)\n"
         "  --fresh-kv                  Clear full KV and re-prefill instead of seq_rm rollback\n"
         "  --quiet-ok                  Only print summary and mismatch/exceed positions\n"
         "  -h, --help                  Show this help\n",
@@ -168,6 +202,35 @@ bool parse_args(int argc, char ** argv, Config & cfg) {
         } else if (a == "--compare-logits") {
             const char * v = need_val(a.c_str()); if (!v) return false;
             cfg.compare_logits_path = v;
+        } else if (a == "--dspark-replay") {
+            cfg.dspark_replay = true;
+        } else if (a == "--draft-model") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            cfg.draft_model_path = v;
+        } else if (a == "--dspark-n-draft") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            cfg.dspark_n_draft = std::atoi(v);
+        } else if (a == "--dspark-ctx-dft") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            cfg.dspark_ctx_dft = std::atoi(v);
+        } else if (a == "--dump-tokens") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            cfg.dump_tokens_path = v;
+        } else if (a == "--replay-tokens") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            cfg.replay_tokens_path = v;
+        } else if (a == "--replay-step") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            cfg.replay_step = std::atoi(v);
+        } else if (a == "--kv-type") {
+            const char * v = need_val(a.c_str()); if (!v) return false;
+            std::string s = v;
+            if (s == "f16" || s == "F16")       cfg.kv_type = GGML_TYPE_F16;
+            else if (s == "q8_0" || s == "Q8_0") cfg.kv_type = GGML_TYPE_Q8_0;
+            else {
+                std::fprintf(stderr, "error: invalid --kv-type '%s' (expected f16 or q8_0)\n", v);
+                return false;
+            }
         } else if (a == "--fresh-kv") {
             cfg.fresh_kv = true;
         } else if (a == "--quiet-ok") {
@@ -186,12 +249,21 @@ bool parse_args(int argc, char ** argv, Config & cfg) {
         std::fprintf(stderr, "error: --dump-logits and --compare-logits are mutually exclusive\n");
         return false;
     }
-    if (cfg.compare_logits_path.empty() && cfg.prompt_file.empty() && cfg.prompt_text.empty()) {
+    if (cfg.dspark_replay && cfg.draft_model_path.empty()) {
+        std::fprintf(stderr, "error: --dspark-replay requires --draft-model <path>\n");
+        return false;
+    }
+    if (cfg.dspark_replay && (!cfg.dump_logits_path.empty() || !cfg.compare_logits_path.empty())) {
+        std::fprintf(stderr, "error: --dspark-replay cannot be combined with --dump-logits/--compare-logits\n");
+        return false;
+    }
+    if (cfg.compare_logits_path.empty() && cfg.replay_tokens_path.empty() &&
+        cfg.prompt_file.empty() && cfg.prompt_text.empty()) {
         std::fprintf(stderr, "error: --prompt-file or --prompt is required\n");
         return false;
     }
-    if (cfg.n_tokens <= 0 || cfg.batch_m <= 0) {
-        std::fprintf(stderr, "error: --n-tokens and --batch-m must be > 0\n");
+    if (cfg.n_tokens <= 0 || cfg.batch_m <= 0 || cfg.dspark_n_draft <= 0) {
+        std::fprintf(stderr, "error: --n-tokens, --batch-m, and --dspark-n-draft must be > 0\n");
         return false;
     }
     if (cfg.max_tol < 0.0f) {
@@ -273,6 +345,75 @@ bool read_dump(
         return false;
     }
     return true;
+}
+
+bool write_token_dump(
+    const std::string & path,
+    const std::vector<llama_token> & prompt_tokens,
+    const std::vector<llama_token> & gen_tokens,
+    int32_t n_vocab) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) {
+        std::fprintf(stderr, "error: failed to open '%s' for writing\n", path.c_str());
+        return false;
+    }
+    TokenDumpHeader hdr {};
+    std::memcpy(hdr.magic, TOK_MAGIC, 4);
+    hdr.version  = TOK_VERSION;
+    hdr.n_prompt = (int32_t) prompt_tokens.size();
+    hdr.n_tokens = (int32_t) gen_tokens.size();
+    hdr.n_vocab  = n_vocab;
+
+    f.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    f.write(reinterpret_cast<const char *>(prompt_tokens.data()), prompt_tokens.size() * sizeof(llama_token));
+    f.write(reinterpret_cast<const char *>(gen_tokens.data()), gen_tokens.size() * sizeof(llama_token));
+    if (!f) {
+        std::fprintf(stderr, "error: failed writing token dump '%s'\n", path.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool read_token_dump(
+    const std::string & path,
+    TokenDumpHeader & hdr,
+    std::vector<llama_token> & prompt_tokens,
+    std::vector<llama_token> & gen_tokens) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        std::fprintf(stderr, "error: failed to open token dump '%s'\n", path.c_str());
+        return false;
+    }
+    f.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    if (!f || std::memcmp(hdr.magic, TOK_MAGIC, 4) != 0 || hdr.version != TOK_VERSION) {
+        std::fprintf(stderr, "error: invalid token dump header in '%s'\n", path.c_str());
+        return false;
+    }
+    if (hdr.n_prompt <= 0 || hdr.n_tokens <= 0 || hdr.n_vocab <= 0) {
+        std::fprintf(stderr, "error: corrupt token dump header in '%s'\n", path.c_str());
+        return false;
+    }
+    prompt_tokens.resize((size_t) hdr.n_prompt);
+    gen_tokens.resize((size_t) hdr.n_tokens);
+    f.read(reinterpret_cast<char *>(prompt_tokens.data()), prompt_tokens.size() * sizeof(llama_token));
+    f.read(reinterpret_cast<char *>(gen_tokens.data()), gen_tokens.size() * sizeof(llama_token));
+    if (!f) {
+        std::fprintf(stderr, "error: truncated token dump '%s'\n", path.c_str());
+        return false;
+    }
+    return true;
+}
+
+uint64_t hash_tokens_fnv1a(const std::vector<llama_token> & toks) {
+    uint64_t h = 14695981039346656037ull;
+    for (llama_token t : toks) {
+        uint32_t u = (uint32_t) t;
+        for (int b = 0; b < 4; ++b) {
+            h ^= (uint64_t) ((u >> (b * 8)) & 0xFFu);
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
 }
 
 llama_token argmax_logits(const float * logits, int32_t n_vocab) {
@@ -633,6 +774,370 @@ int compare_and_report(
     return pass ? 0 : 1;
 }
 
+int run_dspark_replay(
+    llama_context * ctx_tgt,
+    const llama_vocab * vocab,
+    const std::vector<llama_token> & prompt_tokens,
+    const std::vector<llama_token> & ref_gen_tokens,
+    int32_t n_batch,
+    int32_t req_ctx,
+    const Config & cfg) {
+
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    const int32_t P       = (int32_t) prompt_tokens.size();
+    const bool    tf_mode = !ref_gen_tokens.empty();
+    const int32_t target_n = tf_mode ? (int32_t) ref_gen_tokens.size() : cfg.n_tokens;
+
+    llama_model_params dmparams = llama_model_default_params();
+    dmparams.n_gpu_layers = cfg.n_gpu_layers;
+
+    llama_model * model_dft = llama_model_load_from_file(cfg.draft_model_path.c_str(), dmparams);
+    if (!model_dft) {
+        std::fprintf(stderr, "error: failed to load draft model '%s'\n", cfg.draft_model_path.c_str());
+        return 2;
+    }
+
+    const int32_t req_ctx_dft = (cfg.dspark_ctx_dft > 0) ? cfg.dspark_ctx_dft : req_ctx;
+    llama_context_params dcparams = llama_context_default_params();
+    dcparams.n_ctx           = (uint32_t) req_ctx_dft;
+    dcparams.n_batch         = (uint32_t) std::max(cfg.n_batch, cfg.dspark_n_draft + 1);
+    dcparams.n_ubatch        = (uint32_t) std::max(cfg.n_ubatch, cfg.dspark_n_draft + 1);
+    dcparams.n_seq_max       = 1;
+    dcparams.n_outputs_max   = 0;
+    dcparams.flash_attn_type = cfg.flash_attn;
+    dcparams.type_k          = cfg.kv_type;
+    dcparams.type_v          = cfg.kv_type;
+    dcparams.no_perf         = true;
+
+    llama_context * ctx_dft = llama_init_from_model(model_dft, dcparams);
+    if (!ctx_dft) {
+        std::fprintf(stderr, "error: failed to create draft llama_context\n");
+        llama_model_free(model_dft);
+        return 2;
+    }
+
+    common_params_speculative sparams;
+    sparams.types = common_speculative_types_from_gguf(cfg.draft_model_path);
+    if (sparams.types.empty() ||
+        (sparams.types.size() == 1 && sparams.types[0] == COMMON_SPECULATIVE_TYPE_NONE)) {
+        sparams.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+    }
+    sparams.draft.ctx_tgt          = ctx_tgt;
+    sparams.draft.ctx_dft          = ctx_dft;
+    sparams.draft.n_max            = cfg.dspark_n_draft;
+    sparams.draft.n_min            = 0;
+    sparams.draft.p_min            = 0.0f;
+    sparams.draft.probabilistic    = false;
+    sparams.draft.backend_sampling = true;
+    sparams.draft.cache_type_k     = cfg.kv_type;
+    sparams.draft.cache_type_v     = cfg.kv_type;
+
+    common_speculative * spec = common_speculative_init(sparams, 1);
+    if (!spec) {
+        std::fprintf(stderr, "error: common_speculative_init failed\n");
+        llama_free(ctx_dft);
+        llama_model_free(model_dft);
+        return 2;
+    }
+
+    std::printf(
+        "dspark-replay: mode=%s prompt_tokens=%d target_tokens=%d n_draft=%d replay_step=%d n_ctx=%d n_ctx_dft=%d n_rs_seq=%u\n",
+        tf_mode ? "teacher-forced" : "greedy-spec",
+        P, target_n, cfg.dspark_n_draft, cfg.replay_step, req_ctx, req_ctx_dft,
+        (unsigned) llama_n_rs_seq(ctx_tgt));
+    std::fflush(stdout);
+
+    // 1. Prefill prompt on target + inject features into draft chunk by chunk
+    llama_memory_clear(llama_get_memory(ctx_tgt), true);
+    llama_memory_clear(llama_get_memory(ctx_dft), true);
+    common_batch batch_tgt(ctx_tgt);
+
+    for (int32_t i = 0; i < P; i += n_batch) {
+        const int32_t n = std::min(n_batch, P - i);
+        batch_tgt.clear();
+        for (int32_t j = 0; j < n; ++j) {
+            const bool out = (i + j == P - 1);
+            batch_tgt.add(prompt_tokens[i + j], i + j, 0, out);
+        }
+        if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
+            std::fprintf(stderr, "error: prefill target llama_process failed at off=%d n=%d\n", i, n);
+            common_speculative_free(spec);
+            llama_free(ctx_dft);
+            llama_model_free(model_dft);
+            return 2;
+        }
+        if (!common_speculative_process(spec, batch_tgt)) {
+            std::fprintf(stderr, "error: prefill common_speculative_process failed at off=%d n=%d\n", i, n);
+            common_speculative_free(spec);
+            llama_free(ctx_dft);
+            llama_model_free(model_dft);
+            return 2;
+        }
+    }
+    llama_synchronize(ctx_tgt);
+
+    const float * p_logits = llama_get_logits_ith(ctx_tgt, -1);
+    if (!p_logits) {
+        std::fprintf(stderr, "error: NULL prefill logits\n");
+        common_speculative_free(spec);
+        llama_free(ctx_dft);
+        llama_model_free(model_dft);
+        return 2;
+    }
+    llama_token prefill_first = argmax_logits(p_logits, n_vocab);
+    if (tf_mode && prefill_first != ref_gen_tokens[0]) {
+        std::fprintf(stderr, "note: prefill argmax differs (cur=%d vs ref=%d); teacher-forcing ref[0]\n",
+                     (int) prefill_first, (int) ref_gen_tokens[0]);
+    }
+
+    common_speculative_begin(spec, 0, prompt_tokens);
+
+    std::vector<llama_token> all_tokens = prompt_tokens;
+    std::vector<llama_token> gen_tokens;
+    gen_tokens.reserve((size_t) target_n + 16u);
+
+    std::array<uint32_t, 16> pos_acc {};
+    std::array<uint32_t, 16> pos_trials {};
+    uint32_t n_rounds      = 0;
+    uint32_t total_acc     = 0;
+    uint32_t total_drafted = 0;
+
+    llama_token id_last = tf_mode ? ref_gen_tokens[0] : prefill_first;
+    int32_t     pos_next = P;
+    int32_t     n_gen    = 0;
+
+    auto * mem_tgt = llama_get_memory(ctx_tgt);
+    auto * mem_dft = llama_get_memory(ctx_dft);
+
+    while (n_gen < target_n) {
+        ++n_rounds;
+        llama_tokens draft;
+        const int32_t rem = target_n - n_gen;
+        const int32_t k_req = std::min<int32_t>(cfg.dspark_n_draft, std::max<int32_t>(0, rem - 1));
+
+        if (k_req > 0) {
+            auto & dp = common_speculative_get_draft_params(spec, 0);
+            dp.drafting = true;
+            dp.n_max    = k_req;
+            dp.pos0     = pos_next;
+            dp.id_last  = id_last;
+            dp.prompt   = &all_tokens;
+            dp.result   = &draft;
+            dp.result_q = nullptr;
+            dp.temp     = 0.0f;
+            dp.seed     = LLAMA_DEFAULT_SEED;
+
+            common_speculative_draft(spec);
+
+            // Rollback temporary noise block written to draft KV
+            if (!llama_memory_seq_rm(mem_dft, 0, pos_next, -1)) {
+                std::fprintf(stderr, "error: draft llama_memory_seq_rm(0, %d, -1) failed at round %u\n", pos_next, n_rounds);
+                common_speculative_free(spec);
+                llama_free(ctx_dft);
+                llama_model_free(model_dft);
+                return 2;
+            }
+        }
+
+        const int32_t k_dft = (int32_t) draft.size();
+        total_drafted += (uint32_t) k_dft;
+
+        std::vector<llama_token> tgt_argmax;
+        int32_t n_acc     = 0;
+        int32_t first_rej = -1;
+        llama_token next_id = LLAMA_TOKEN_NULL;
+
+        if (tf_mode) {
+            // Teacher-forced comparison against exact ref_gen_tokens
+            const int32_t k_cmp = std::min<int32_t>(k_dft, std::max<int32_t>(0, target_n - (n_gen + 1)));
+            tgt_argmax.resize((size_t) k_cmp);
+            for (int32_t j = 0; j < k_cmp; ++j) {
+                tgt_argmax[j] = ref_gen_tokens[n_gen + 1 + j];
+            }
+            while (n_acc < k_cmp && draft[n_acc] == tgt_argmax[n_acc]) {
+                ++n_acc;
+            }
+            if (n_acc < k_cmp) {
+                first_rej = n_acc;
+            }
+
+            const int32_t stride = (cfg.replay_step > 0)
+                ? std::min<int32_t>(cfg.replay_step, target_n - n_gen)
+                : std::min<int32_t>(n_acc + 1, target_n - n_gen);
+
+            batch_tgt.clear();
+            for (int32_t j = 0; j < stride; ++j) {
+                const llama_token tok = ref_gen_tokens[n_gen + j];
+                batch_tgt.add(tok, pos_next + j, 0, j == stride - 1);
+            }
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0 ||
+                !common_speculative_process(spec, batch_tgt)) {
+                std::fprintf(stderr, "error: teacher-forced advance failed at round %u pos=%d\n", n_rounds, pos_next);
+                common_speculative_free(spec);
+                llama_free(ctx_dft);
+                llama_model_free(model_dft);
+                return 2;
+            }
+            common_speculative_accept(spec, 0, (uint16_t) n_acc);
+
+            for (int32_t j = 0; j < stride; ++j) {
+                const llama_token tok = ref_gen_tokens[n_gen + j];
+                gen_tokens.push_back(tok);
+                all_tokens.push_back(tok);
+            }
+
+            for (int32_t j = 0; j < k_cmp && j < 16; ++j) {
+                pos_trials[j]++;
+                if (j < n_acc) pos_acc[j]++;
+            }
+            total_acc += (uint32_t) n_acc;
+
+            std::printf("  R=%3u pos=%5d id=%6d | draft=[", n_rounds, pos_next, (int) id_last);
+            for (int32_t j = 0; j < k_dft; ++j) std::printf("%s%d", j > 0 ? "," : "", (int) draft[j]);
+            std::printf("] | ref=[");
+            for (int32_t j = 0; j < k_cmp; ++j) std::printf("%s%d", j > 0 ? "," : "", (int) tgt_argmax[j]);
+            std::printf("] | acc=%d/%d first_rej=%d", n_acc, k_cmp, first_rej);
+            if (first_rej >= 0) {
+                std::printf(" (dft=%d\"%s\" vs ref=%d\"%s\")",
+                            (int) draft[first_rej], sanitize_piece(vocab, draft[first_rej]).c_str(),
+                            (int) tgt_argmax[first_rej], sanitize_piece(vocab, tgt_argmax[first_rej]).c_str());
+            }
+            std::printf("\n");
+
+            pos_next += stride;
+            n_gen    += stride;
+            if (n_gen < target_n) {
+                id_last = ref_gen_tokens[n_gen];
+            }
+        } else {
+            // Greedy speculative verify on target
+            batch_tgt.clear();
+            batch_tgt.add(id_last, pos_next, 0, true);
+            for (int32_t j = 0; j < k_dft; ++j) {
+                batch_tgt.add(draft[j], pos_next + 1 + j, 0, true);
+            }
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0 ||
+                !common_speculative_process(spec, batch_tgt)) {
+                std::fprintf(stderr, "error: verify decode failed at round %u pos=%d\n", n_rounds, pos_next);
+                common_speculative_free(spec);
+                llama_free(ctx_dft);
+                llama_model_free(model_dft);
+                return 2;
+            }
+
+            tgt_argmax.resize((size_t) (k_dft + 1));
+            for (int32_t j = 0; j <= k_dft; ++j) {
+                const float * lg = llama_get_logits_ith(ctx_tgt, j);
+                if (!lg) {
+                    std::fprintf(stderr, "error: NULL verify logits at round %u j=%d\n", n_rounds, j);
+                    common_speculative_free(spec);
+                    llama_free(ctx_dft);
+                    llama_model_free(model_dft);
+                    return 2;
+                }
+                tgt_argmax[j] = argmax_logits(lg, n_vocab);
+            }
+
+            while (n_acc < k_dft && draft[n_acc] == tgt_argmax[n_acc]) {
+                ++n_acc;
+            }
+            if (n_acc < k_dft) {
+                first_rej = n_acc;
+            }
+            next_id = tgt_argmax[n_acc];
+
+            // Rollback rejected positions in both target and draft KV
+            const int32_t keep_end = pos_next + n_acc + 1;
+            if (n_acc < k_dft) {
+                if (!llama_memory_seq_rm(mem_tgt, 0, keep_end, -1)) {
+                    std::fprintf(stderr, "error: target llama_memory_seq_rm(0, %d, -1) failed (n_rs_seq=%u)\n",
+                                 keep_end, (unsigned) llama_n_rs_seq(ctx_tgt));
+                    common_speculative_free(spec);
+                    llama_free(ctx_dft);
+                    llama_model_free(model_dft);
+                    return 2;
+                }
+                if (!llama_memory_seq_rm(mem_dft, 0, keep_end, -1)) {
+                    std::fprintf(stderr, "error: draft llama_memory_seq_rm(0, %d, -1) failed\n", keep_end);
+                    common_speculative_free(spec);
+                    llama_free(ctx_dft);
+                    llama_model_free(model_dft);
+                    return 2;
+                }
+            }
+            common_speculative_accept(spec, 0, (uint16_t) n_acc);
+
+            for (int32_t j = 0; j < k_dft && j < 16; ++j) {
+                pos_trials[j]++;
+                if (j < n_acc) pos_acc[j]++;
+            }
+            total_acc += (uint32_t) n_acc;
+
+            std::printf("  R=%3u pos=%5d id=%6d | draft=[", n_rounds, pos_next, (int) id_last);
+            for (int32_t j = 0; j < k_dft; ++j) std::printf("%s%d", j > 0 ? "," : "", (int) draft[j]);
+            std::printf("] | tgt=[");
+            for (int32_t j = 0; j <= k_dft; ++j) std::printf("%s%d", j > 0 ? "," : "", (int) tgt_argmax[j]);
+            std::printf("] | acc=%d/%d first_rej=%d", n_acc, k_dft, first_rej);
+            if (first_rej >= 0) {
+                std::printf(" (dft=%d\"%s\" vs tgt=%d\"%s\")",
+                            (int) draft[first_rej], sanitize_piece(vocab, draft[first_rej]).c_str(),
+                            (int) tgt_argmax[first_rej], sanitize_piece(vocab, tgt_argmax[first_rej]).c_str());
+            }
+            std::printf("\n");
+
+            gen_tokens.push_back(id_last);
+            all_tokens.push_back(id_last);
+            for (int32_t j = 0; j < n_acc && (int32_t) gen_tokens.size() < target_n; ++j) {
+                gen_tokens.push_back(draft[j]);
+                all_tokens.push_back(draft[j]);
+            }
+            pos_next = keep_end;
+            n_gen    = (int32_t) gen_tokens.size();
+            id_last  = next_id;
+        }
+    }
+
+    if (!cfg.dump_tokens_path.empty()) {
+        if (!write_token_dump(cfg.dump_tokens_path, prompt_tokens, gen_tokens, n_vocab)) {
+            common_speculative_free(spec);
+            llama_free(ctx_dft);
+            llama_model_free(model_dft);
+            return 2;
+        }
+        std::printf("Wrote token dump to %s (%zu prompt + %zu gen tokens)\n",
+                    cfg.dump_tokens_path.c_str(), prompt_tokens.size(), gen_tokens.size());
+    }
+
+    const double acc_per_step = (n_rounds > 0u) ? ((double) total_acc / (double) n_rounds) : 0.0;
+    const double acc_rate     = (total_drafted > 0u) ? (100.0 * (double) total_acc / (double) total_drafted) : 0.0;
+    const uint64_t tok_hash   = hash_tokens_fnv1a(gen_tokens);
+
+    std::printf(
+        "\n=== DSPARK REPLAY SUMMARY ===\n"
+        "  mode          : %s\n"
+        "  rounds        : %u\n"
+        "  tokens        : %zu\n"
+        "  acc_total     : %u / %u (%.2f%%, acc/step=%.3f)\n"
+        "  fnv1a64       : %016llx\n"
+        "  pos_acc       : [",
+        tf_mode ? "teacher-forced" : "greedy-spec",
+        n_rounds, gen_tokens.size(), total_acc, total_drafted, acc_rate, acc_per_step,
+        (unsigned long long) tok_hash);
+    const int32_t n_pos_show = std::min<int32_t>(cfg.dspark_n_draft, 16);
+    for (int32_t j = 0; j < n_pos_show; ++j) {
+        std::printf("%s%u/%u(%.2f)", j > 0 ? ", " : "",
+                    pos_acc[j], pos_trials[j],
+                    pos_trials[j] > 0u ? ((double) pos_acc[j] / (double) pos_trials[j]) : 0.0);
+    }
+    std::printf("]\n");
+    std::fflush(stdout);
+
+    common_speculative_free(spec);
+    llama_free(ctx_dft);
+    llama_model_free(model_dft);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -644,11 +1149,16 @@ int main(int argc, char ** argv) {
 
     const bool mode_dump    = !cfg.dump_logits_path.empty();
     const bool mode_compare = !cfg.compare_logits_path.empty();
+    const bool mode_dspark  = cfg.dspark_replay;
+    const bool mode_replay_toks = !cfg.replay_tokens_path.empty();
 
     DumpHeader ref_hdr {};
     std::vector<llama_token> ref_prompt_tokens;
     std::vector<llama_token> ref_in_tokens;
     std::vector<float>       ref_logits;
+
+    TokenDumpHeader tok_hdr {};
+    std::vector<llama_token> ref_gen_tokens;
 
     if (mode_compare) {
         if (!read_dump(cfg.compare_logits_path, ref_hdr, ref_prompt_tokens, ref_in_tokens, ref_logits)) {
@@ -658,6 +1168,11 @@ int main(int argc, char ** argv) {
             cfg.batch_m = ref_hdr.batch_m;
         }
         cfg.n_tokens = ref_hdr.n_tokens;
+    } else if (mode_replay_toks) {
+        if (!read_token_dump(cfg.replay_tokens_path, tok_hdr, ref_prompt_tokens, ref_gen_tokens)) {
+            return 2;
+        }
+        cfg.n_tokens = tok_hdr.n_tokens;
     }
 
     std::string prompt_text = cfg.prompt_text;
@@ -683,9 +1198,10 @@ int main(int argc, char ** argv) {
     const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
 
     std::vector<llama_token> prompt_tokens;
-    if (mode_compare) {
-        if (ref_hdr.n_vocab != n_vocab) {
-            std::fprintf(stderr, "error: vocab mismatch (dump=%d vs model=%d)\n", ref_hdr.n_vocab, n_vocab);
+    if (mode_compare || mode_replay_toks) {
+        const int32_t expected_vocab = mode_compare ? ref_hdr.n_vocab : tok_hdr.n_vocab;
+        if (expected_vocab != n_vocab) {
+            std::fprintf(stderr, "error: vocab mismatch (dump=%d vs model=%d)\n", expected_vocab, n_vocab);
             llama_model_free(model);
             llama_backend_free();
             return 2;
@@ -721,11 +1237,16 @@ int main(int argc, char ** argv) {
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = (uint32_t) req_ctx;
-    cparams.n_batch         = (uint32_t) std::max(cfg.n_batch, cfg.batch_m);
-    cparams.n_ubatch        = (uint32_t) std::max(cfg.n_ubatch, cfg.batch_m);
+    cparams.n_batch         = (uint32_t) std::max(cfg.n_batch, std::max(cfg.batch_m, cfg.dspark_n_draft + 1));
+    cparams.n_ubatch        = (uint32_t) std::max(cfg.n_ubatch, std::max(cfg.batch_m, cfg.dspark_n_draft + 1));
     cparams.n_seq_max       = 1;
     cparams.n_outputs_max   = 0;
     cparams.flash_attn_type = cfg.flash_attn;
+    cparams.type_k          = cfg.kv_type;
+    cparams.type_v          = cfg.kv_type;
+    if (mode_dspark) {
+        cparams.n_rs_seq = (uint32_t) cfg.dspark_n_draft;
+    }
     cparams.no_perf         = true;
 
     llama_context * ctx = llama_init_from_model(model, cparams);
@@ -743,7 +1264,11 @@ int main(int argc, char ** argv) {
     common_batch batch(ctx);
     int exit_code = 0;
 
-    if (mode_compare) {
+    if (mode_dspark) {
+        exit_code = run_dspark_replay(
+            ctx, vocab, prompt_tokens, ref_gen_tokens,
+            (int32_t) cparams.n_batch, req_ctx, cfg);
+    } else if (mode_compare) {
         llama_token first_tok = 0;
         if (!prefill_prompt(ctx, batch, prompt_tokens, (int32_t) cparams.n_batch, first_tok)) {
             exit_code = 2;

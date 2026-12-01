@@ -2507,6 +2507,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     mutable std::vector<uint32_t>        pos_printed_rounds;
     std::vector<std::array<uint32_t, 7>> pos_acc;
 
+    // Wave 63: opt-in per-round DSpark trace (LLAMA_DSPARK_TRACE=1)
+    bool                                 trace_enabled = false;
+    std::vector<llama_pos>               trace_pos0;
+    std::vector<llama_token>             trace_id_last;
+    std::vector<llama_tokens>            trace_draft;
+
     using agx_set_active_drafts_fn = void (*)(uint32_t);
     agx_set_active_drafts_fn agx_set_active_drafts = nullptr;
 
@@ -2547,6 +2553,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         }
         if (const char * env = getenv("LLAMA_DSPARK_COPY_PROPOSER")) {
             copy_proposer_enabled = atoi(env) != 0;
+        }
+        if (const char * env = getenv("LLAMA_DSPARK_TRACE")) {
+            trace_enabled = atoi(env) != 0;
         }
 
         if (has_markov_context) {
@@ -2603,6 +2612,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         pos_rounds        .assign(n_seq, 0u);
         pos_printed_rounds.assign(n_seq, 0u);
         pos_acc           .assign(n_seq, {});
+        if (trace_enabled) {
+            trace_pos0   .assign(n_seq, -1);
+            trace_id_last.assign(n_seq, LLAMA_TOKEN_NULL);
+            trace_draft  .assign(n_seq, {});
+        }
 
         planners.resize(n_seq);
         for (uint32_t s = 0; s < n_seq; ++s) {
@@ -2733,6 +2747,11 @@ public:
                 continue;
             }
             adapt_n_draft_last[seq_id] = 0;
+            if (trace_enabled) {
+                trace_pos0[seq_id]    = dp.pos0;
+                trace_id_last[seq_id] = dp.id_last;
+                trace_draft[seq_id].clear();
+            }
 
             if (copy_proposer_enabled) {
                 copy_proposers[seq_id].on_draft_begin(dp.pos0, dp.id_last);
@@ -2996,6 +3015,11 @@ public:
             if (copy_proposer_enabled) {
                 copy_proposers[seq_id].record_dspark_draft(result);
             }
+            if (trace_enabled) {
+                trace_pos0[seq_id]    = dp.pos0;
+                trace_id_last[seq_id] = dp.id_last;
+                trace_draft[seq_id]   = result;
+            }
         }
         if (spec_timer) {
             st.dft_sample_us = ggml_time_us() - t_draft_dec_end_us;
@@ -3010,6 +3034,20 @@ public:
         pos_rounds[seq_id]++;
         for (uint32_t i = 0; i < 7u && i < (uint32_t) n_accepted; ++i) {
             pos_acc[seq_id][i]++;
+        }
+
+        if (trace_enabled) {
+            const auto & d = trace_draft[seq_id];
+            const int32_t k_dft = (int32_t) d.size();
+            const int32_t first_rej = ((int32_t) n_accepted < k_dft) ? (int32_t) n_accepted : -1;
+            std::fprintf(stderr, "[DSPARK_TRACE] seq=%d rnd=%u pos=%d id=%d k=%d acc=%u first_rej=%d draft=[",
+                         (int) seq_id, pos_rounds[seq_id], (int) trace_pos0[seq_id], (int) trace_id_last[seq_id],
+                         k_dft, (unsigned) n_accepted, first_rej);
+            for (int32_t j = 0; j < k_dft; ++j) {
+                std::fprintf(stderr, "%s%d", j > 0 ? "," : "", (int) d[j]);
+            }
+            std::fprintf(stderr, "]\n");
+            std::fflush(stderr);
         }
 
         if (copy_proposer_enabled && seq_id < (llama_seq_id) copy_proposers.size()) {
