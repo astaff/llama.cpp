@@ -801,7 +801,7 @@ int run_dspark_replay(
     const uint32_t dft_ubatch = (uint32_t) std::min<int32_t>(std::max(cfg.n_ubatch, cfg.dspark_n_draft + 1), 512);
     llama_context_params dcparams = llama_context_default_params();
     dcparams.n_ctx           = (uint32_t) req_ctx_dft;
-    dcparams.n_batch         = std::max<uint32_t>((uint32_t) std::max(cfg.n_batch, cfg.dspark_n_draft + 1), dft_ubatch);
+    dcparams.n_batch         = dft_ubatch;
     dcparams.n_ubatch        = dft_ubatch;
     dcparams.n_seq_max       = 1;
     dcparams.n_outputs_max   = (uint32_t) (cfg.dspark_n_draft + 1);
@@ -843,9 +843,9 @@ int run_dspark_replay(
     }
 
     std::printf(
-        "dspark-replay: mode=%s prompt_tokens=%d target_tokens=%d n_draft=%d replay_step=%d n_ctx=%d n_ctx_dft=%d n_rs_seq=%u\n",
+        "dspark-replay: mode=%s prompt_tokens=%d target_tokens=%d n_draft=%d spec_n_max=%d replay_step=%d n_ctx=%d n_ctx_dft=%d n_rs_seq=%u\n",
         tf_mode ? "teacher-forced" : "greedy-spec",
-        P, target_n, cfg.dspark_n_draft, cfg.replay_step, req_ctx, req_ctx_dft,
+        P, target_n, cfg.dspark_n_draft, common_speculative_n_max(spec), cfg.replay_step, req_ctx, req_ctx_dft,
         (unsigned) llama_n_rs_seq(ctx_tgt));
     std::fflush(stdout);
 
@@ -1247,6 +1247,8 @@ int main(int argc, char ** argv) {
     cparams.type_k          = cfg.kv_type;
     cparams.type_v          = cfg.kv_type;
     if (mode_dspark) {
+        cparams.n_batch       = std::min<uint32_t>(cparams.n_batch, 512u);
+        cparams.n_ubatch      = std::min<uint32_t>(cparams.n_ubatch, 512u);
         cparams.n_rs_seq      = (uint32_t) cfg.dspark_n_draft;
         cparams.n_outputs_max = (uint32_t) (cfg.dspark_n_draft + 1);
     }

@@ -2647,6 +2647,10 @@ protected:
         }
         const float * state = llama_get_embeddings_nextn(params.ctx_dft);
         if (!state) {
+            if (trace_enabled) {
+                std::fprintf(stderr, "[DSPARK_TRACE] seq=%d store_context_features: llama_get_embeddings_nextn returned NULL (n_chunk=%d)\n",
+                             (int) seq_id, (int) n_chunk);
+            }
             return;
         }
         const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
@@ -2777,6 +2781,10 @@ public:
             // the Markov head reads the context state of the token before the block, no draft without it
             const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
             if (has_markov_context && !state) {
+                if (trace_enabled) {
+                    std::fprintf(stderr, "[DSPARK_TRACE] seq=%d skip draft: missing context state for pos0-1=%d\n",
+                                 (int) seq_id, (int) (dp.pos0 - 1));
+                }
                 continue;
             }
 
@@ -2799,6 +2807,10 @@ public:
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
             if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+                if (trace_enabled) {
+                    std::fprintf(stderr, "[DSPARK_TRACE] seq=%d skip draft: pos0(%d)+blk(%d) > n_ctx_seq(%u)\n",
+                                 (int) seq_id, (int) dp.pos0, (int) n_block_tokens, (unsigned) llama_n_ctx_seq(ctx_dft));
+                }
                 continue;
             }
 
@@ -2868,6 +2880,9 @@ public:
             st.dft_decode_us = t_draft_dec_end_us - t_draft_start_us;
         }
         if (ret != 0) {
+            if (trace_enabled) {
+                std::fprintf(stderr, "[DSPARK_TRACE] draft llama_process(ctx_dft) failed ret=%d\n", ret);
+            }
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
