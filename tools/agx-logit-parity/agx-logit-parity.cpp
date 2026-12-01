@@ -803,9 +803,10 @@ int run_dspark_replay(
     dcparams.n_ctx           = (uint32_t) req_ctx_dft;
     dcparams.n_batch         = dft_ubatch;
     dcparams.n_ubatch        = dft_ubatch;
-    dcparams.n_seq_max       = 1;
-    dcparams.n_outputs_max   = (uint32_t) (cfg.dspark_n_draft + 1);
-    dcparams.flash_attn_type = cfg.flash_attn;
+    dcparams.n_seq_max             = 1;
+    dcparams.n_outputs_max         = (uint32_t) (cfg.dspark_n_draft + 1);
+    dcparams.n_outputs_max_per_seq = (uint32_t) (cfg.dspark_n_draft + 1);
+    dcparams.flash_attn_type       = cfg.flash_attn;
     dcparams.type_k          = cfg.kv_type;
     dcparams.type_v          = cfg.kv_type;
     dcparams.ctx_other       = ctx_tgt;
@@ -1247,10 +1248,11 @@ int main(int argc, char ** argv) {
     cparams.type_k          = cfg.kv_type;
     cparams.type_v          = cfg.kv_type;
     if (mode_dspark) {
-        cparams.n_batch       = std::min<uint32_t>(cparams.n_batch, 512u);
-        cparams.n_ubatch      = std::min<uint32_t>(cparams.n_ubatch, 512u);
-        cparams.n_rs_seq      = (uint32_t) cfg.dspark_n_draft;
-        cparams.n_outputs_max = (uint32_t) (cfg.dspark_n_draft + 1);
+        cparams.n_batch               = std::min<uint32_t>(cparams.n_batch, 512u);
+        cparams.n_ubatch              = std::min<uint32_t>(cparams.n_ubatch, 512u);
+        cparams.n_rs_seq              = (uint32_t) cfg.dspark_n_draft;
+        cparams.n_outputs_max         = (uint32_t) (cfg.dspark_n_draft + 1);
+        cparams.n_outputs_max_per_seq = (uint32_t) (cfg.dspark_n_draft + 1);
     }
     cparams.no_perf         = true;
 
