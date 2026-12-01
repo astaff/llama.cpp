@@ -125,6 +125,13 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // Fast-path direct argmax when the sampler chain is mathematically identical to pure greedy
+    // (no grammar, no reasoning budget, no penalties/DRY/XTC/infill, temp <= 0, small logit_bias list e.g. ignore_eos).
+    bool                          fast_greedy = false;
+    bool                          fast_greedy_has_pos_bias = false;
+    std::vector<llama_logit_bias> fast_greedy_biases;
+    uint64_t                      fast_greedy_hits = 0;
+
     void reset() {
         prev.clear();
 
@@ -439,16 +446,57 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
+    // Determine whether the sampler chain is mathematically identical to pure greedy argmax
+    bool is_fast_greedy = false;
+    bool fg_has_pos_bias = false;
+    std::vector<llama_logit_bias> fg_biases;
+    if (params.mirostat == 0 && params.n_probs == 0 && !grmr && !rbudget && !params.samplers.empty()) {
+        fg_biases = params.logit_bias;
+        int32_t n_suppress = 0;
+        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        for (int32_t i = 0; i < n_suppress; ++i) {
+            fg_biases.push_back({ suppress[i], -INFINITY });
+        }
+        for (const auto & b : fg_biases) {
+            if (b.bias > 0.0f) {
+                fg_has_pos_bias = true;
+            }
+        }
+        const bool small_bias = fg_biases.size() <= 64;
+        const bool no_penalty = (params.penalty_last_n == 0) ||
+                                (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f);
+        const bool no_dry     = (params.dry_multiplier == 0.0f);
+        const bool no_xtc     = (params.xtc_probability == 0.0f);
+        const bool is_greedy_end =
+            (params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp <= 0.0f && params.dynatemp_range == 0.0f) ||
+            (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1);
+        bool has_special = false;
+        for (const auto & cnstr : params.samplers) {
+            if (cnstr == COMMON_SAMPLER_TYPE_INFILL || cnstr == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+                has_special = true;
+                break;
+            }
+        }
+        is_fast_greedy = small_bias && no_penalty && no_dry && no_xtc && is_greedy_end && !has_special;
+        if (!is_fast_greedy) {
+            fg_biases.clear();
+        }
+    }
+
     auto * result = new common_sampler {
-        /* .params  = */ params,
-        /* .grmr    = */ grmr,
-        /* .rbudget = */ rbudget,
-        /* .chain   = */ chain,
-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .params                   = */ params,
+        /* .grmr                     = */ grmr,
+        /* .rbudget                  = */ rbudget,
+        /* .chain                    = */ chain,
+        /* .prev                     = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur                      = */ {},
+        /* .cur_p                    = */ {},
         // mix it, the chain and the draft are seeded from this one too
-        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .rng                      = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .fast_greedy              = */ is_fast_greedy,
+        /* .fast_greedy_has_pos_bias = */ fg_has_pos_bias,
+        /* .fast_greedy_biases       = */ std::move(fg_biases),
+        /* .fast_greedy_hits         = */ 0,
     };
 
     return result;
@@ -457,6 +505,14 @@ struct common_sampler * common_sampler_init(
 void common_sampler_free(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;
+    }
+    if (gsmpl->fast_greedy_hits > 0) {
+        const char * st = std::getenv("GGML_AGX_STATS");
+        if (st && st[0] && st[0] != '0') {
+            std::fprintf(stderr, "[common_sampler] fast_greedy_hits=%llu biases=%zu\n",
+                         (unsigned long long) gsmpl->fast_greedy_hits,
+                         gsmpl->fast_greedy_biases.size());
+        }
     }
 
     llama_sampler_free(gsmpl->grmr);
@@ -532,7 +588,11 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
-        /* .rng     = */ gsmpl->rng,
+        /* .rng                      = */ gsmpl->rng,
+        /* .fast_greedy              = */ gsmpl->fast_greedy,
+        /* .fast_greedy_has_pos_bias = */ gsmpl->fast_greedy_has_pos_bias,
+        /* .fast_greedy_biases       = */ gsmpl->fast_greedy_biases,
+        /* .fast_greedy_hits         = */ 0,
     };
 }
 
@@ -623,6 +683,60 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // Fast-path pure greedy argmax directly over logits (skips allocating/sorting n_vocab llama_token_data structs)
+    if (gsmpl->fast_greedy && !grammar_should_apply(gsmpl)) {
+        id = llama_get_sampled_token_ith(ctx, idx);
+        if (id != LLAMA_TOKEN_NULL) {
+            return id;
+        }
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        if (logits) {
+            const llama_model * model = llama_get_model(ctx);
+            const llama_vocab * vocab = llama_model_get_vocab(model);
+            const int n_vocab = llama_vocab_n_tokens(vocab);
+            if (n_vocab > 0) {
+                int   best_id = 0;
+                float best_v  = logits[0];
+                for (int i = 1; i < n_vocab; ++i) {
+                    const float v = logits[i];
+                    if (v > best_v) {
+                        best_v  = v;
+                        best_id = i;
+                    }
+                }
+                // Verify bias list (e.g. ignore_eos={EOG,-INF}): if no positive bias and best_id is unbiased, done!
+                bool need_bias_rescan = false;
+                if (!gsmpl->fast_greedy_biases.empty()) {
+                    for (const auto & b : gsmpl->fast_greedy_biases) {
+                        if (b.token == best_id) {
+                            need_bias_rescan = true;
+                            break;
+                        }
+                    }
+                    if (!need_bias_rescan && gsmpl->fast_greedy_has_pos_bias) {
+                        for (const auto & b : gsmpl->fast_greedy_biases) {
+                            if (b.token >= 0 && b.token < n_vocab) {
+                                const float bv = logits[b.token] + b.bias;
+                                if (bv > best_v || (bv == best_v && b.token < best_id)) {
+                                    best_v  = bv;
+                                    best_id = b.token;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!need_bias_rescan) {
+                    gsmpl->fast_greedy_hits++;
+                    gsmpl->cur.resize(1);
+                    gsmpl->cur[0] = llama_token_data { best_id, best_v, 1.0f };
+                    cur_p = { gsmpl->cur.data(), 1, 0, true };
+                    return best_id;
+                }
+                // Rare case (0.1%): argmax hit a biased/EOG token -> fall through to standard chain
+            }
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 

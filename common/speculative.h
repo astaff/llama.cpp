@@ -86,6 +86,9 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
+// reset per-sequence transient speculative state (planner, cached features, last impl) at request/slot boundaries
+void common_speculative_reset(common_speculative * spec, llama_seq_id seq_id = -1);
+
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
@@ -101,6 +104,24 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
+
+// print per-position DSpark acceptance stats ([DSPARK_POS]) when LLAMA_DSPARK_POS_STATS=1 or LLAMA_DSPARK_PLANNER_DEBUG=1
+void common_speculative_print_pos_stats(const common_speculative * spec, llama_seq_id seq_id = -1);
+
+// Wave 50: opt-in per-round speculative phase timer (GGML_AGX_SPEC_TIMER=1)
+struct common_speculative_round_timing {
+    int64_t dft_prep_us   = 0;
+    int64_t dft_decode_us = 0;
+    int64_t dft_sample_us = 0;
+    int64_t inj_prep_us   = 0;
+    int64_t inj_decode_us = 0;
+    int64_t inj_store_us  = 0;
+    int32_t inj_dev_feat  = 0;
+};
+
+bool common_speculative_timer_enabled();
+common_speculative_round_timing & common_speculative_round_timing_state();
+bool common_speculative_needs_prompt(const common_speculative * spec);
 
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }

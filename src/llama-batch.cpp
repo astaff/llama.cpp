@@ -8,6 +8,7 @@
 #include "llama-context.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <sstream>
@@ -710,6 +711,21 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     // we are done
     if (n_seqs == 0) {
         return {};
+    }
+
+    // When recurrent speculative rollback is active (n_keep_tail > 0, e.g. Inkling-2 DSpark),
+    // splitting multi-sequence batches into 1-sequence ubatches keeps every slot on the
+    // fast B=1 megakernel (~2x faster than falling back to the generic graph for n_seqs > 1
+    // with rollback_slots > 1). Non-speculative CB (n_keep_tail == 0) stays batched.
+    if (n_keep_tail > 0 && n_seqs > 1) {
+        static const bool split_spec_seq = []() {
+            const char * env = std::getenv("GGML_AGX_SPLIT_MULTI_SEQ_SPEC");
+            return !env || std::atoi(env) != 0;
+        }();
+        if (split_spec_seq) {
+            cur_seq_set.resize(1);
+            n_seqs = 1;
+        }
     }
 
     // the current batch index of each sequence set
