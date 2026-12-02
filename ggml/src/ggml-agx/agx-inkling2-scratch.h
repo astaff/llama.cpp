@@ -596,6 +596,13 @@ struct agx_w4_bound_model {
     uint64_t ctrl_down_bf16_va[12][4]  = {};
     uint64_t ctrl_gain_bf16_va[12][4]  = {};
     uint64_t ctrl_forget_bf16_va[12][4] = {};
+
+    // Load-time lossless Q8_0 -> F32 dequantization of full-attention attn_{k,v}_conv_proj.weight
+    agx_bo * conv_proj_f32_bo                                  = nullptr;
+    uint64_t k_conv_proj_f32_va[AGX_INKLING2_MAX_PHYS_LAYERS]  = {};
+    uint64_t v_conv_proj_f32_va[AGX_INKLING2_MAX_PHYS_LAYERS]  = {};
+    uint32_t k_conv_proj_f32_rb[AGX_INKLING2_MAX_PHYS_LAYERS]  = {};
+    uint32_t v_conv_proj_f32_rb[AGX_INKLING2_MAX_PHYS_LAYERS]  = {};
 };
 
 // Wave 7: DSpark Draft Megakernel max supported layers

@@ -137,6 +137,14 @@ void agx_inkling2_engine_destroy(agx_inkling2_engine * eng) {
             eng->w4_model.ctrl_bf16_bo    = nullptr;
             eng->w4_model.ctrl_bf16_valid = false;
         }
+        if (eng->w4_model.conv_proj_f32_bo) {
+            agx_bo_free(eng->ctx->drm, eng->w4_model.conv_proj_f32_bo);
+            eng->w4_model.conv_proj_f32_bo = nullptr;
+            std::memset(eng->w4_model.k_conv_proj_f32_va, 0, sizeof(eng->w4_model.k_conv_proj_f32_va));
+            std::memset(eng->w4_model.v_conv_proj_f32_va, 0, sizeof(eng->w4_model.v_conv_proj_f32_va));
+            std::memset(eng->w4_model.k_conv_proj_f32_rb, 0, sizeof(eng->w4_model.k_conv_proj_f32_rb));
+            std::memset(eng->w4_model.v_conv_proj_f32_rb, 0, sizeof(eng->w4_model.v_conv_proj_f32_rb));
+        }
         if (eng->dspark_bound.w2_q4_bo) {
             agx_bo_free(eng->ctx->drm, eng->dspark_bound.w2_q4_bo);
         }
@@ -823,9 +831,11 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
             if (!C.in_coal[3] && (!layer.attn_sink_proj || agx_inkling2_tensor_wtype(layer.attn_sink_proj, &rb_tmp) > 2u)) {
                 return false;
             }
+            const bool has_k_cp_f32 = eng->w4_model.k_conv_proj_f32_va[P.ip] != 0ull;
+            const bool has_v_cp_f32 = eng->w4_model.v_conv_proj_f32_va[P.ip] != 0ull;
             if (!P.is_swa && (!layer.attn_k_conv_proj || !layer.attn_v_conv_proj ||
-                              agx_inkling2_tensor_wtype(layer.attn_k_conv_proj, &rb_tmp) > 2u ||
-                              agx_inkling2_tensor_wtype(layer.attn_v_conv_proj, &rb_tmp) > 2u)) {
+                              (!has_k_cp_f32 && agx_inkling2_tensor_wtype(layer.attn_k_conv_proj, &rb_tmp) > 2u) ||
+                              (!has_v_cp_f32 && agx_inkling2_tensor_wtype(layer.attn_v_conv_proj, &rb_tmp) > 2u))) {
                 return false;
             }
             if (P.has_loop) {
@@ -1148,8 +1158,26 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
 
                 uint32_t sink_rb = 0u, dk_rb = 0u, dv_rb = 0u;
                 const uint32_t sink_wt = !C.in_coal[3] ? agx_inkling2_tensor_wtype(layer.attn_sink_proj, &sink_rb) : 0u;
-                const uint32_t dk_wt   = !P.is_swa     ? agx_inkling2_tensor_wtype(layer.attn_k_conv_proj, &dk_rb) : 0u;
-                const uint32_t dv_wt   = !P.is_swa     ? agx_inkling2_tensor_wtype(layer.attn_v_conv_proj, &dv_rb) : 0u;
+                uint32_t dk_wt = 0u, dv_wt = 0u;
+                uint64_t dk_va = 0ull, dv_va = 0ull;
+                if (!P.is_swa) {
+                    if (eng->w4_model.k_conv_proj_f32_va[P.ip] != 0ull) {
+                        dk_va = eng->w4_model.k_conv_proj_f32_va[P.ip];
+                        dk_rb = eng->w4_model.k_conv_proj_f32_rb[P.ip];
+                        dk_wt = AGX_WTYPE_F32;
+                    } else {
+                        dk_va = agx_tensor_gpu_va(layer.attn_k_conv_proj);
+                        dk_wt = agx_inkling2_tensor_wtype(layer.attn_k_conv_proj, &dk_rb);
+                    }
+                    if (eng->w4_model.v_conv_proj_f32_va[P.ip] != 0ull) {
+                        dv_va = eng->w4_model.v_conv_proj_f32_va[P.ip];
+                        dv_rb = eng->w4_model.v_conv_proj_f32_rb[P.ip];
+                        dv_wt = AGX_WTYPE_F32;
+                    } else {
+                        dv_va = agx_tensor_gpu_va(layer.attn_v_conv_proj);
+                        dv_wt = agx_inkling2_tensor_wtype(layer.attn_v_conv_proj, &dv_rb);
+                    }
+                }
 
                 const bool use_w61_mma = w61_attnin_m_ok && w61_st->layers[P.ip].valid;
                 if (use_w61_mma) {
@@ -1164,8 +1192,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                         tpc.x_v_va         = same_qkv_inp ? L.x_q : L.x_v;
                         tpc.sink_proj_va   = !C.in_coal[3] ? agx_tensor_gpu_va(layer.attn_sink_proj) : 0ull;
                         tpc.sinks_va       = !C.in_coal[3] ? raw_va[3] : 0ull;
-                        tpc.k_conv_proj_va = !P.is_swa ? agx_tensor_gpu_va(layer.attn_k_conv_proj) : 0ull;
-                        tpc.v_conv_proj_va = !P.is_swa ? agx_tensor_gpu_va(layer.attn_v_conv_proj) : 0ull;
+                        tpc.k_conv_proj_va = dk_va;
+                        tpc.v_conv_proj_va = dv_va;
                         tpc.k_dyn_va       = !P.is_swa ? L.k_dyn : 0ull;
                         tpc.v_dyn_va       = !P.is_swa ? L.v_dyn : 0ull;
                         tpc.sink_wtype     = sink_wt;
@@ -1214,8 +1242,8 @@ extern "C" bool agx_inkling2_try_execute(agx_backend_context * ctx, struct ggml_
                     apc.v_raw_va        = v_va_out;
                     apc.sink_proj_va    = !C.in_coal[3] ? agx_tensor_gpu_va(layer.attn_sink_proj) : 0ull;
                     apc.sinks_va        = !C.in_coal[3] ? raw_va[3] : 0ull;
-                    apc.k_conv_proj_va  = !P.is_swa ? agx_tensor_gpu_va(layer.attn_k_conv_proj) : 0ull;
-                    apc.v_conv_proj_va  = !P.is_swa ? agx_tensor_gpu_va(layer.attn_v_conv_proj) : 0ull;
+                    apc.k_conv_proj_va  = dk_va;
+                    apc.v_conv_proj_va  = dv_va;
                     apc.k_dyn_va        = !P.is_swa ? L.k_dyn : 0ull;
                     apc.v_dyn_va        = !P.is_swa ? L.v_dyn : 0ull;
                     apc.q_prefix_rows   = C.q_prefix_rows;

@@ -1281,6 +1281,14 @@ bool agx_i2_ensure_w4_bound_model(agx_inkling2_engine * eng, const agx_inkling2_
     std::memset(eng->w4_model.ctrl_down_bf16_va,   0, sizeof(eng->w4_model.ctrl_down_bf16_va));
     std::memset(eng->w4_model.ctrl_gain_bf16_va,   0, sizeof(eng->w4_model.ctrl_gain_bf16_va));
     std::memset(eng->w4_model.ctrl_forget_bf16_va, 0, sizeof(eng->w4_model.ctrl_forget_bf16_va));
+    if (eng->w4_model.conv_proj_f32_bo) {
+        agx_bo_free(eng->ctx->drm, eng->w4_model.conv_proj_f32_bo);
+        eng->w4_model.conv_proj_f32_bo = nullptr;
+    }
+    std::memset(eng->w4_model.k_conv_proj_f32_va, 0, sizeof(eng->w4_model.k_conv_proj_f32_va));
+    std::memset(eng->w4_model.v_conv_proj_f32_va, 0, sizeof(eng->w4_model.v_conv_proj_f32_va));
+    std::memset(eng->w4_model.k_conv_proj_f32_rb, 0, sizeof(eng->w4_model.k_conv_proj_f32_rb));
+    std::memset(eng->w4_model.v_conv_proj_f32_rb, 0, sizeof(eng->w4_model.v_conv_proj_f32_rb));
     eng->w4_model.bound = false;
 
     for (uint32_t ip = 0; ip < 24u; ++ip) {
@@ -1386,6 +1394,76 @@ bool agx_i2_ensure_w4_bound_model(agx_inkling2_engine * eng, const agx_inkling2_
             } else {
                 if (bo) agx_bo_free(eng->ctx->drm, bo);
                 AGX_LOG_WARN("agx-inkling2: w37_ctrl_bf16 BO alloc failed; falling back to F32 loop controllers");
+            }
+        }
+    }
+
+    // Load-time lossless Q8_0 -> F32 dequantization of full-attention attn_{k,v}_conv_proj.weight
+    // (2.25 MiB for 4 full-attn layers x 2 x [2304, 32] F32; 0-ULP bit-exact with ggml Q8_0).
+    {
+        const int64_t q8_blk = ggml_blck_size(GGML_TYPE_Q8_0);
+        auto is_q8_conv_proj = [q8_blk](const ggml_tensor * t) -> bool {
+            return t && t->type == GGML_TYPE_Q8_0 && t->data && ggml_is_contiguous(t) &&
+                   t->ne[0] > 0 && t->ne[1] > 0 && t->ne[2] == 1 && t->ne[3] == 1 &&
+                   q8_blk > 0 && (t->ne[0] % q8_blk) == 0;
+        };
+
+        size_t total_bytes = 0u;
+        uint32_t n_tensors = 0u;
+        for (uint32_t ip = 0; ip < AGX_INKLING2_MAX_PHYS_LAYERS; ++ip) {
+            const ggml_tensor * pair[2] = { W.layers[ip].attn_k_conv_proj, W.layers[ip].attn_v_conv_proj };
+            for (const ggml_tensor * t : pair) {
+                if (is_q8_conv_proj(t)) {
+                    const size_t f32_bytes = static_cast<size_t>(t->ne[0]) * static_cast<size_t>(t->ne[1]) * sizeof(float);
+                    total_bytes += agx_align_up(f32_bytes, AGX_CACHE_LINE_BYTES);
+                    ++n_tensors;
+                }
+            }
+        }
+
+        const auto * q8_traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        if (total_bytes > 0u && q8_traits && q8_traits->to_float) {
+            agx_bo * bo = agx_bo_alloc(eng->ctx->drm, total_bytes,
+                                       AGX_BO_SLC_STREAM | AGX_BO_READONLY, "i2_conv_proj_f32");
+            if (bo && bo->cpu_ptr && bo->gpu_va != 0ull) {
+                auto * dst_u8 = static_cast<uint8_t *>(bo->cpu_ptr);
+                size_t cur_off = 0u;
+                std::vector<uint8_t> raw_buf;
+
+                auto dequant_tensor = [&](const ggml_tensor * t, uint64_t * out_va, uint32_t * out_rb) {
+                    const size_t nbytes = ggml_nbytes(t);
+                    raw_buf.resize(nbytes);
+                    if (agx_tensor_is_repacked(t)) {
+                        agx_repack_get_tensor(t, raw_buf.data(), 0, nbytes);
+                    } else {
+                        std::memcpy(raw_buf.data(), t->data, nbytes);
+                    }
+                    const int64_t n_elems = t->ne[0] * t->ne[1];
+                    auto * dst_f32 = reinterpret_cast<float *>(dst_u8 + cur_off);
+                    q8_traits->to_float(raw_buf.data(), dst_f32, n_elems);
+                    *out_va = bo->gpu_va + static_cast<uint64_t>(cur_off);
+                    *out_rb = static_cast<uint32_t>(static_cast<size_t>(t->ne[0]) * sizeof(float));
+                    cur_off += agx_align_up(static_cast<size_t>(n_elems) * sizeof(float), AGX_CACHE_LINE_BYTES);
+                };
+
+                for (uint32_t ip = 0; ip < AGX_INKLING2_MAX_PHYS_LAYERS; ++ip) {
+                    if (is_q8_conv_proj(W.layers[ip].attn_k_conv_proj)) {
+                        dequant_tensor(W.layers[ip].attn_k_conv_proj,
+                                       &eng->w4_model.k_conv_proj_f32_va[ip],
+                                       &eng->w4_model.k_conv_proj_f32_rb[ip]);
+                    }
+                    if (is_q8_conv_proj(W.layers[ip].attn_v_conv_proj)) {
+                        dequant_tensor(W.layers[ip].attn_v_conv_proj,
+                                       &eng->w4_model.v_conv_proj_f32_va[ip],
+                                       &eng->w4_model.v_conv_proj_f32_rb[ip]);
+                    }
+                }
+                eng->w4_model.conv_proj_f32_bo = bo;
+                AGX_LOG_INFO("agx-inkling2: dequantized %u Q8_0 attn_{k,v}_conv_proj tensors to F32 (%.2f MiB)",
+                             n_tensors, static_cast<double>(total_bytes) / (1024.0 * 1024.0));
+            } else {
+                if (bo) agx_bo_free(eng->ctx->drm, bo);
+                AGX_LOG_WARN("agx-inkling2: i2_conv_proj_f32 BO alloc failed; Q8_0 conv_proj layers will use fallback");
             }
         }
     }
