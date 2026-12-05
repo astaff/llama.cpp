@@ -58,12 +58,20 @@
 #define BATCH_Z1 1
 #endif
 
+#ifndef SPLIT_K
+#define SPLIT_K 0
+#endif
+
 #ifndef W46_BF16_F32_FAST
 #define W46_BF16_F32_FAST 0
 #endif
 
-#define PF_T0_64X32 (TILE_MODE == 0 && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2))
-#define M8_DIRECT   ((TILE_MODE == 3 || TILE_MODE == 4) && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2))
+#ifndef EPILOGUE
+#define EPILOGUE 0
+#endif
+
+#define PF_T0_64X32 (TILE_MODE == 0 && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2 || WEIGHT_MODE == 11 || WEIGHT_MODE == 12 || (WEIGHT_MODE == 6 && K_ALIGNED64 == 1)))
+#define M8_DIRECT   ((TILE_MODE == 3 || TILE_MODE == 4) && PREC_F32 == 0 && (WEIGHT_MODE == 0 || WEIGHT_MODE == 2 || WEIGHT_MODE == 6 || WEIGHT_MODE == 11 || WEIGHT_MODE == 12))
 
 #if M8_DIRECT
   // Zero-sh_w Direct-Register RT=1 (8M) K_PAIRS=2 (TILE_K=128) 8x8 MMA:
@@ -157,7 +165,27 @@ layout(push_constant, scalar) uniform PushArgs {
     uint     y_slice_elems;
     uint     w_bcast_div;
     uint     _pad;
+    uint64_t ep_aux_va;
+    uint     ep_aux_stride;
+    uint     ep_split_n;
+    float    ep_scale;
+    float    ep_bias;
+    uint     ep_flags;
+    uint     _ep_pad;
 } pc;
+
+void agx_store_y(AgxBufF32RW y_buf, uint m, uint n, float val) {
+#if EPILOGUE == 1
+    const float v = val * pc.ep_scale + pc.ep_bias;
+    if (n < pc.ep_split_n) {
+        y_buf.v[m * pc.y_stride + n] = v / (1.0f + exp(-v));
+    } else if (pc.ep_aux_va != 0ul) {
+        AgxBufF32RW(pc.ep_aux_va).v[m * pc.ep_aux_stride + (n - pc.ep_split_n)] = v;
+    }
+#else
+    y_buf.v[m * pc.y_stride + n] = val;
+#endif
+}
 
 #if (M8_DIRECT || PF_T0_64X32)
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer AgxBufUvec4FlatR { uvec4   v[]; };
@@ -182,6 +210,9 @@ void decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f1
 #if M8_DIRECT
 
   shared f16vec4 sh_x[8][M8_SH_K4 + 2]; // 2,176 B @ KP=2, zero bank conflicts -> 15 WGs/core!
+  #if EPILOGUE == 2
+  shared float   sh_hc[3][8][16];       // 1,536 B (total 3,712 B -> 8 WGs/core = 32 ActSGs!)
+  #endif
 
 #elif PF_T0_64X32
 
@@ -335,6 +366,60 @@ void decode_e2m1_u32_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f1
       const float16_t v1 = (k0 + 1u < pc.K) ? w_buf.v[k0 + 1u] : float16_t(0.0);
       return MAT_VEC2(MAT_T(v0), MAT_T(v1));
 
+    #elif WEIGHT_MODE == 9
+      const uint nb_k   = pc.K >> 8;
+      AgxBufQ4_KRaw w_buf = AgxBufQ4_KRaw(w_base);
+      const vec2 pair = agx_q4_k_decode_pair(w_buf, row * nb_k + (k0 >> 8), k0 & 255u);
+      return MAT_VEC2(pair);
+
+    #elif WEIGHT_MODE == 10
+      const uint nb_k   = pc.K >> 5;
+      AgxBufQ4_0Raw w_buf = AgxBufQ4_0Raw(w_base);
+      const vec2 pair = agx_q4_0_decode_pair(w_buf, row * nb_k + (k0 >> 5), k0 & 31u);
+      return MAT_VEC2(pair);
+
+    #elif WEIGHT_MODE == 11
+      const uint nb64   = pc.K >> 6u;
+      const uint tn     = row >> 5u;
+      const uint lr_st  = row & 31u;
+      const uint sub_s  = lr_st >> 4u;
+      const uint r_h    = lr_st & 15u;
+      const uint tk     = k0 >> 6u;
+      const uint k_in   = k0 & 63u;
+      const uint kh     = k_in >> 5u;
+      const uint k32    = k_in & 31u;
+      const uint l_idx  = sub_s * 32u + r_h * 2u + kh;
+      AgxBufQ4_0ST st_b = AgxBufQ4_0ST(w_base);
+      const uint st_i   = tn * nb64 + tk;
+      const float d     = float(unpackFloat2x16(uint(st_b.st[st_i].d[l_idx])).x);
+      const uint word   = st_b.st[st_i].qs[l_idx][k32 >> 3u];
+      const uint sh     = (k32 & 7u) * 4u;
+      const float v0    = float(int((word >> sh) & 0xFu) - 8) * d;
+      const float v1    = float(int((word >> (sh + 4u)) & 0xFu) - 8) * d;
+      return MAT_VEC2(MAT_T(v0), MAT_T(v1));
+
+    #elif WEIGHT_MODE == 12
+      const uint nb_k   = pc.K >> 8u;
+      const uint tn     = row >> 5u;
+      const uint lr_st  = row & 31u;
+      const uint tk     = k0 >> 8u;
+      const uint k256   = k0 & 255u;
+      const uint sb     = k256 >> 5u;
+      const uint k32    = k256 & 31u;
+      AgxBufQ4_KPlanarST st_b = AgxBufQ4_KPlanarST(w_base);
+      const uint st_i   = tn * nb_k + tk;
+      const f16vec2 dd  = unpackFloat2x16(st_b.st[st_i].dm[lr_st]);
+      float sc_f, mn_f;
+      agx_q4_k_scale_min(st_b.st[st_i].sc[0][lr_st], st_b.st[st_i].sc[1][lr_st], st_b.st[st_i].sc[2][lr_st],
+                         sb, sc_f, mn_f);
+      const float ds    = float(dd.x) * sc_f;
+      const float dm    = float(dd.y) * mn_f;
+      const uint word   = st_b.st[st_i].qs[sb][lr_st][k32 >> 3u];
+      const uint sh     = (k32 & 7u) * 4u;
+      const float v0    = fma(ds, float((word >> sh) & 0xFu), -dm);
+      const float v1    = fma(ds, float((word >> (sh + 4u)) & 0xFu), -dm);
+      return MAT_VEC2(MAT_T(v0), MAT_T(v1));
+
     #else
       const uint64_t row_va = w_base + uint64_t(row) * uint64_t(pc.K) * 4ul;
       if ((k0 + 1u < pc.K) && ((k0 & 1u) == 0u) && ((row_va & 7ul) == 0ul)) {
@@ -374,7 +459,11 @@ void main() {
   #if BATCH_Z1 == 1
     const uint64_t w_va_u = pc.w_va;
     const uint64_t x_va_u = pc.x_va;
+    #if (PF_T0_64X32 || M8_DIRECT) && SPLIT_K == 1
+    const uint64_t y_va_u = pc.y_va + uint64_t(gl_WorkGroupID.z) * uint64_t(pc.y_slice_elems) * 4ul;
+    #else
     const uint64_t y_va_u = pc.y_va;
+    #endif
   #else
     const uint slice      = gl_WorkGroupID.z;
     const uint w_slice    = slice / max(1u, pc.w_bcast_div);
@@ -402,18 +491,38 @@ void main() {
 
     {
         AgxBufVec4R x_buf4     = AgxBufVec4R(x_va_u);
+#if EPILOGUE == 2
+        const uint  sg_n0      = sg_id * pc.ep_split_n + gl_WorkGroupID.x * 16u;
+#else
         const uint  sg_n0      = gl_WorkGroupID.x * WG_N + sg_id * 16u;
+#endif
         const uint  K4         = pc.K >> 2u;
         const bool  full_x_m8  = (pc.M >= 8u) && ((pc.K & (TILE_K - 1u)) == 0u);
 #if WEIGHT_MODE == 0
         AgxBufUvec2FlatR w_q2 = AgxBufUvec2FlatR(w_va_u);
         AgxBufU8FlatR    w_d8 = AgxBufU8FlatR(w_va_u);
-#else
+#elif WEIGHT_MODE == 2
         AgxBufUvec4FlatR w_q4 = AgxBufUvec4FlatR(w_va_u);
         AgxBufU32FlatR   w_d4 = AgxBufU32FlatR(w_va_u);
+#elif WEIGHT_MODE == 11
+        AgxBufUvec2FlatR w_q2  = AgxBufUvec2FlatR(w_va_u);
+        AgxBufU16R       w_d16 = AgxBufU16R(w_va_u);
+#elif WEIGHT_MODE == 12
+        AgxBufUvec4FlatR w_u4  = AgxBufUvec4FlatR(w_va_u);
+        AgxBufU32FlatR   w_u32 = AgxBufU32FlatR(w_va_u);
+        uvec4 q4k_h = uvec4(0u);
+#else
+        AgxBufUvec4FlatR w_u4 = AgxBufUvec4FlatR(w_va_u);
 #endif
 
-        for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
+#if SPLIT_K == 1
+        const uint k_start = gl_WorkGroupID.z * pc.x_slice_elems;
+        const uint k_end   = min(k_start + pc.x_slice_elems, pc.K);
+#else
+        const uint k_start = 0u;
+        const uint k_end   = pc.K;
+#endif
+        for (uint k_base = k_start; k_base < k_end; k_base += TILE_K) {
             f16vec4 tmp_x[M8_X_LOADS];
             {
                 const uint x_col0 = tid >> M8_K4_SHIFT;
@@ -434,7 +543,7 @@ void main() {
                 }
             }
 
-            if (k_base > 0u) {
+            if (k_base > k_start) {
                 barrier();
             }
             {
@@ -471,7 +580,7 @@ void main() {
                 decode_e2m1_u32_f16x2_scaled(q0.y, sc0, wa2, wa3);
                 decode_e2m1_u32_f16x2_scaled(q1.x, sc1, wb0, wb1);
                 decode_e2m1_u32_f16x2_scaled(q1.y, sc1, wb2, wb3);
-#else
+#elif WEIGHT_MODE == 2
                 const uint n_chunks = (pc.K + 255u) >> 8u;
                 const uint row0     = min(sg_n0 + fm,      pc.N - 1u);
                 const uint row1     = min(sg_n0 + 8u + fm, pc.N - 1u);
@@ -496,6 +605,74 @@ void main() {
                 wb1 = agx_q8_u32_magic_to_f16vec4(qv1.y) * d1;
                 wb2 = agx_q8_u32_magic_to_f16vec4(qv1.z) * d1;
                 wb3 = agx_q8_u32_magic_to_f16vec4(qv1.w) * d1;
+#elif WEIGHT_MODE == 11
+                // AGX_Q4_0_32x64 (identical geometry to NVFP4_32x16; 1 FP16 scale per 32 weights)
+                const uint nb_k   = pc.K >> 6u;
+                const uint tn     = min(sg_n0 >> 5u, (pc.N - 1u) >> 5u);
+                const uint st_idx = tn * nb_k + min((k_base >> 6u) + s_kp, nb_k - 1u);
+                const uint q2_0   = (((sg_n0 >> 4u) & 1u) << 6u) + (fm << 2u) + fn2;
+                const uint d16_0  = q2_0 >> 1u;
+                const uint q_base = st_idx * 144u + 16u;
+                const uint d_base = st_idx * 576u;
+                const uvec2 q0    = w_q2.v[q_base + q2_0];
+                const float16_t sc0 = unpackFloat2x16(uint(w_d16.v[d_base + d16_0])).x;
+                const uvec2 q1    = w_q2.v[q_base + q2_0 + 32u];
+                const float16_t sc1 = unpackFloat2x16(uint(w_d16.v[d_base + d16_0 + 16u])).x;
+                agx_q4_0_u32_to_f16x2_scaled(q0.x, sc0, wa0, wa1);
+                agx_q4_0_u32_to_f16x2_scaled(q0.y, sc0, wa2, wa3);
+                agx_q4_0_u32_to_f16x2_scaled(q1.x, sc1, wb0, wb1);
+                agx_q4_0_u32_to_f16x2_scaled(q1.y, sc1, wb2, wb3);
+#elif WEIGHT_MODE == 12
+                // AGX_Q4_K_PLANAR_32x256: single-uvec4 100% 128B-coalesced tile-split across is_t1 (lane&1)
+                const uint nb_k   = pc.K >> 8u;
+                const uint tn     = min(sg_n0 >> 5u, (pc.N - 1u) >> 5u);
+                const uint st_idx = tn * nb_k + (k_base >> 8u);
+                const bool is_t1  = (fn2 & 1u) != 0u;
+                const uint sb_hi  = fn2 >> 1u;
+                const uint r_my   = (sg_n0 & 31u) + (is_t1 ? 8u : 0u) + fm;
+                const uint k_64   = ((k_base >> 6u) & 3u) + s_kp;
+                if (((k_64 == 0u) || ((k_base == k_start) && (s_kp == 0u)))) {
+                    const uint h_base = st_idx * 1152u + sb_hi * 64u + r_my;
+                    const uint ha = w_u32.v[h_base];
+                    const uint hb = w_u32.v[h_base + 32u];
+                    const uint oa = subgroupShuffleXor(ha, 8u);
+                    const uint ob = subgroupShuffleXor(hb, 8u);
+                    q4k_h = (sb_hi == 0u) ? uvec4(ha, hb, oa, ob) : uvec4(oa, ob, ha, hb);
+                }
+                const uint sb      = (k_64 << 1u) | sb_hi;
+                const uvec4 q_my   = w_u4.v[st_idx * 288u + 32u + sb * 32u + r_my];
+                const f16vec2 p_my = agx_q4_k_sub_scale_min_f16(q4k_h.x, q4k_h.y, q4k_h.z, q4k_h.w, sb);
+                const f16vec2 p_ot = unpackFloat2x16(subgroupShuffleXor(packFloat2x16(p_my), 1u));
+                const f16vec2 p0   = is_t1 ? p_ot : p_my;
+                const f16vec2 p1   = is_t1 ? p_my : p_ot;
+                const uvec2 m_keep = is_t1 ? q_my.zw : q_my.xy;
+                const uvec2 m_send = is_t1 ? q_my.xy : q_my.zw;
+                const uvec2 peer_q = uvec2(subgroupShuffleXor(m_send.x, 1u),
+                                           subgroupShuffleXor(m_send.y, 1u));
+                const uvec2 q0     = is_t1 ? peer_q : m_keep;
+                const uvec2 q1     = is_t1 ? m_keep : peer_q;
+                agx_q4_k_u32_to_f16x2_scaled(q0.x, f16vec2(p0.x), f16vec2(p0.y), wa0, wa1);
+                agx_q4_k_u32_to_f16x2_scaled(q0.y, f16vec2(p0.x), f16vec2(p0.y), wa2, wa3);
+                agx_q4_k_u32_to_f16x2_scaled(q1.x, f16vec2(p1.x), f16vec2(p1.y), wb0, wb1);
+                agx_q4_k_u32_to_f16x2_scaled(q1.y, f16vec2(p1.x), f16vec2(p1.y), wb2, wb3);
+#else
+                // Flat BF16 (WEIGHT_MODE == 6, K % 128 == 0, 16B aligned): 128B coalesced uvec4 loads
+                const uint k_u4     = pc.K >> 3u;
+                const uint row0     = min(sg_n0 + fm,      pc.N - 1u);
+                const uint row1     = min(sg_n0 + 8u + fm, pc.N - 1u);
+                const uint koff     = (k_base >> 3u) + (s_kp << 3u) + (fn2 << 1u);
+                const uvec4 qv0a    = w_u4.v[row0 * k_u4 + koff + 0u];
+                const uvec4 qv0b    = w_u4.v[row0 * k_u4 + koff + 1u];
+                const uvec4 qv1a    = w_u4.v[row1 * k_u4 + koff + 0u];
+                const uvec4 qv1b    = w_u4.v[row1 * k_u4 + koff + 1u];
+                wa0 = agx_bf16_uvec2_to_f16vec4(qv0a.x, qv0a.y);
+                wa1 = agx_bf16_uvec2_to_f16vec4(qv0a.z, qv0a.w);
+                wa2 = agx_bf16_uvec2_to_f16vec4(qv0b.x, qv0b.y);
+                wa3 = agx_bf16_uvec2_to_f16vec4(qv0b.z, qv0b.w);
+                wb0 = agx_bf16_uvec2_to_f16vec4(qv1a.x, qv1a.y);
+                wb1 = agx_bf16_uvec2_to_f16vec4(qv1a.z, qv1a.w);
+                wb2 = agx_bf16_uvec2_to_f16vec4(qv1b.x, qv1b.y);
+                wb3 = agx_bf16_uvec2_to_f16vec4(qv1b.z, qv1b.w);
 #endif
                 const f16vec4 ba0 = sh_x[fn + 0u][sub_off + 0u];
                 const f16vec4 ba1 = sh_x[fn + 0u][sub_off + 1u];
@@ -520,22 +697,60 @@ void main() {
     }
 
     {
+        const uint ep_fm = agx_cmat8_row(lane);
+        const uint ep_fn = agx_cmat8_col0(lane);
+#if EPILOGUE == 2
+        const uint D     = pc.ep_split_n;
+        const uint d0    = gl_WorkGroupID.x * 16u + ep_fm;
+        const uint d1    = d0 + 8u;
+        const uint gn0   = sg_id * D + d0;
+        const uint gn1   = gn0 + 8u;
+        AgxBufF32R xn_b  = AgxBufF32R(pc.ep_aux_va);
+        float v00 = 0.0f, v10 = 0.0f, v01 = 0.0f, v11 = 0.0f;
+        if (ep_fn < pc.M) {
+            const uint xr0 = ep_fn * pc.ep_aux_stride;
+            if (d0 < D) v00 = xn_b.v[xr0 + gn0] / (1.0f + exp(-acc0[0]));
+            if (d1 < D) v10 = xn_b.v[xr0 + gn1] / (1.0f + exp(-acc1[0]));
+        }
+        if (ep_fn + 1u < pc.M) {
+            const uint xr1 = (ep_fn + 1u) * pc.ep_aux_stride;
+            if (d0 < D) v01 = xn_b.v[xr1 + gn0] / (1.0f + exp(-acc0[1]));
+            if (d1 < D) v11 = xn_b.v[xr1 + gn1] / (1.0f + exp(-acc1[1]));
+        }
+        if (sg_id > 0u) {
+            sh_hc[sg_id - 1u][ep_fn + 0u][ep_fm + 0u] = v00;
+            sh_hc[sg_id - 1u][ep_fn + 0u][ep_fm + 8u] = v10;
+            sh_hc[sg_id - 1u][ep_fn + 1u][ep_fm + 0u] = v01;
+            sh_hc[sg_id - 1u][ep_fn + 1u][ep_fm + 8u] = v11;
+        }
+        barrier();
+        if (sg_id == 0u) {
+            AgxBufF32RW y_buf = AgxBufF32RW(y_va_u);
+            if (ep_fn < pc.M) {
+                const uint yr0 = ep_fn * pc.y_stride;
+                if (d0 < D) y_buf.v[yr0 + d0] = (v00 + sh_hc[0][ep_fn][ep_fm]      + sh_hc[1][ep_fn][ep_fm]      + sh_hc[2][ep_fn][ep_fm])      * pc.ep_scale;
+                if (d1 < D) y_buf.v[yr0 + d1] = (v10 + sh_hc[0][ep_fn][ep_fm + 8u] + sh_hc[1][ep_fn][ep_fm + 8u] + sh_hc[2][ep_fn][ep_fm + 8u]) * pc.ep_scale;
+            }
+            if (ep_fn + 1u < pc.M) {
+                const uint yr1 = (ep_fn + 1u) * pc.y_stride;
+                if (d0 < D) y_buf.v[yr1 + d0] = (v01 + sh_hc[0][ep_fn + 1u][ep_fm]      + sh_hc[1][ep_fn + 1u][ep_fm]      + sh_hc[2][ep_fn + 1u][ep_fm])      * pc.ep_scale;
+                if (d1 < D) y_buf.v[yr1 + d1] = (v11 + sh_hc[0][ep_fn + 1u][ep_fm + 8u] + sh_hc[1][ep_fn + 1u][ep_fm + 8u] + sh_hc[2][ep_fn + 1u][ep_fm + 8u]) * pc.ep_scale;
+            }
+        }
+#else
         const uint ep_sg_n0 = gl_WorkGroupID.x * WG_N + sg_id * 16u;
-        const uint ep_fm    = agx_cmat8_row(lane);
-        const uint ep_fn    = agx_cmat8_col0(lane);
         AgxBufF32RW y_buf   = AgxBufF32RW(y_va_u);
         const uint gn0      = ep_sg_n0 + ep_fm;
         const uint gn1      = gn0 + 8u;
         if (ep_fn < pc.M) {
-            const uint y_row0 = ep_fn * pc.y_stride;
-            if (gn0 < pc.N) y_buf.v[y_row0 + gn0] = acc0[0];
-            if (gn1 < pc.N) y_buf.v[y_row0 + gn1] = acc1[0];
+            if (gn0 < pc.N) agx_store_y(y_buf, ep_fn, gn0, acc0[0]);
+            if (gn1 < pc.N) agx_store_y(y_buf, ep_fn, gn1, acc1[0]);
         }
         if (ep_fn + 1u < pc.M) {
-            const uint y_row1 = (ep_fn + 1u) * pc.y_stride;
-            if (gn0 < pc.N) y_buf.v[y_row1 + gn0] = acc0[1];
-            if (gn1 < pc.N) y_buf.v[y_row1 + gn1] = acc1[1];
+            if (gn0 < pc.N) agx_store_y(y_buf, ep_fn + 1u, gn0, acc0[1]);
+            if (gn1 < pc.N) agx_store_y(y_buf, ep_fn + 1u, gn1, acc1[1]);
         }
+#endif
     }
 
 #elif PF_T0_64X32
@@ -583,13 +798,25 @@ void main() {
 #if WEIGHT_MODE == 0
         AgxBufUvec2FlatR w_q2     = AgxBufUvec2FlatR(w_va_u);
         AgxBufU8FlatR    w_d8     = AgxBufU8FlatR(w_va_u);
-#else
+#elif WEIGHT_MODE == 2
         AgxBufUvec4FlatR w_q4     = AgxBufUvec4FlatR(w_va_u);
         AgxBufU32FlatR   w_d4     = AgxBufU32FlatR(w_va_u);
+#elif WEIGHT_MODE == 11
+        AgxBufUvec2FlatR w_q2     = AgxBufUvec2FlatR(w_va_u);
+        AgxBufU16R       w_d16    = AgxBufU16R(w_va_u);
+#elif WEIGHT_MODE == 12
+        AgxBufUvec4FlatR w_u4     = AgxBufUvec4FlatR(w_va_u);
+        AgxBufU32FlatR   w_u32    = AgxBufU32FlatR(w_va_u);
+#else
+        AgxBufUvec4FlatR w_u4     = AgxBufUvec4FlatR(w_va_u);
 #endif
         const uint wg_m0   = wg_y * WG_M;
         const uint n_valid = (wg_m0 < pc.M) ? min(WG_M, pc.M - wg_m0) : 0u;
+#if EPILOGUE == 2
+        const uint sg_n0   = sg_id * pc.ep_split_n + wg_x * 16u;
+#else
         const uint sg_n0   = wg_x * WG_N + sg_id * 16u;
+#endif
         const uint fm      = agx_cmat8_row(lane);
         const uint fn      = agx_cmat8_col0(lane);
         const uint fn2     = fn >> 1u;
@@ -613,26 +840,61 @@ void main() {
   #endif
 #endif
 
+#if SPLIT_K == 1
+        const uint k_start = gl_WorkGroupID.z * pc.x_slice_elems;
+        const uint k_end   = min(k_start + pc.x_slice_elems, pc.K);
+#else
+        const uint k_start = 0u;
+        const uint k_end   = pc.K;
+#endif
+#if EPILOGUE == 2
+        const bool sg_active = (wg_x * 16u < pc.ep_split_n);
+#else
+        const bool sg_active = (sg_n0 < pc.N);
+#endif
+
 #if WEIGHT_MODE == 0
         const uint nb_k    = pc.K >> 6u;
         const uint tn      = min(sg_n0 >> 5u, (pc.N - 1u) >> 5u);
         const uint q2_0    = (((sg_n0 >> 4u) & 1u) << 6u) + (fm << 2u) + fn2;
-        uint st_q_idx      = (tn * nb_k) * 144u + 16u + q2_0;
-        uint st_d_idx      = (tn * nb_k) * 1152u + q2_0;
-#else
+        uint st_q_idx      = (tn * nb_k + (k_start >> 6u)) * 144u + 16u + q2_0;
+        uint st_d_idx      = (tn * nb_k + (k_start >> 6u)) * 1152u + q2_0;
+#elif WEIGHT_MODE == 2
         const uint n_chunks = (pc.K + 255u) >> 8u;
         const uint row0     = min(sg_n0 + fm,      pc.N - 1u);
         const uint row1     = min(sg_n0 + 8u + fm, pc.N - 1u);
-        const uint sb0_row  = row0 * n_chunks;
-        const uint sb1_row  = row1 * n_chunks;
+        const uint sb0_row  = row0 * n_chunks + (k_start >> 8u);
+        const uint sb1_row  = row1 * n_chunks + (k_start >> 8u);
         const uint fn_hi    = fn >> 2u;
         const uint q_lane   = 1u + (fn_hi << 1u) + (fn2 & 1u);
         uint sb0_u4_inc     = sb0_row * 17u;
         uint sb1_u4_inc     = sb1_row * 17u;
         uint k_64_inc       = 0u;
+#elif WEIGHT_MODE == 11
+        const uint nb_k    = pc.K >> 6u;
+        const uint tn      = min(sg_n0 >> 5u, (pc.N - 1u) >> 5u);
+        const uint q2_0    = (((sg_n0 >> 4u) & 1u) << 6u) + (fm << 2u) + fn2;
+        const uint d16_0   = q2_0 >> 1u;
+        uint st_q_idx      = (tn * nb_k + (k_start >> 6u)) * 144u + 16u + q2_0;
+        uint st_d_idx      = (tn * nb_k + (k_start >> 6u)) * 576u + d16_0;
+#elif WEIGHT_MODE == 12
+        const uint nb_k    = pc.K >> 8u;
+        const uint tn      = min(sg_n0 >> 5u, (pc.N - 1u) >> 5u);
+        const bool is_t1_q = (fn2 & 1u) != 0u;
+        const uint sb_hi_q = fn2 >> 1u;
+        const uint r_q4k   = (sg_n0 & 31u) + (is_t1_q ? 8u : 0u) + fm;
+        const uint st_q4k0 = tn * nb_k;
+        uvec4 q4k_h        = uvec4(0u);
+#else
+        // Flat BF16 (WEIGHT_MODE == 6, K_ALIGNED64 == 1): 128B cache-line coalesced uvec4 loads
+        const uint k_u4     = pc.K >> 3u;
+        const uint row0     = min(sg_n0 + fm,      pc.N - 1u);
+        const uint row1     = min(sg_n0 + 8u + fm, pc.N - 1u);
+        uint w0_u4_idx      = row0 * k_u4 + (k_start >> 3u) + (fn2 << 1u);
+        uint w1_u4_idx      = row1 * k_u4 + (k_start >> 3u) + (fn2 << 1u);
 #endif
 
-        for (uint k_base = 0u; k_base < pc.K; k_base += TILE_K) {
+        for (uint k_base = k_start; k_base < k_end; k_base += TILE_K) {
             const uint kb4 = (k_base >> 2u) + x_k4;
             // 1. Zero-drain pair-transposed XOR-swizzled X load & store (store inside branch -> 0 cf drains!)
             if (full_x_tile) {
@@ -647,7 +909,7 @@ void main() {
                     tmp_p[pi] = pack_x_pair_f16(f16vec4(x_buf4.v[r0_off]), f16vec4(x_buf4.v[r0_off + x_stride4]));
 #endif
                 }
-                if (k_base > 0u) {
+                if (k_base > k_start) {
                     barrier();
                 }
                 [[unroll]] for (uint pi = 0u; pi < PF_P_LOADS; ++pi) {
@@ -692,7 +954,7 @@ void main() {
   #endif
 #endif
                 }
-                if (k_base > 0u) {
+                if (k_base > k_start) {
                     barrier();
                 }
                 [[unroll]] for (uint pi = 0u; pi < PF_P_LOADS; ++pi) {
@@ -707,7 +969,7 @@ void main() {
             const uint  d1b = uint(w_d8.v[st_d_idx + 32u]);
             st_q_idx += 144u;
             st_d_idx += 1152u;
-#else
+#elif WEIGHT_MODE == 2
             // Zero-imad incremental chunk addressing for Q8_0_8BLK (TILE_K=64)
             const uint sb0_u4  = sb0_u4_inc;
             const uint sb1_u4  = sb1_u4_inc;
@@ -721,52 +983,116 @@ void main() {
             sb0_u4_inc += chk_inc;
             sb1_u4_inc += chk_inc;
             k_64_inc    = (k_64 + 1u) & 3u;
+#elif WEIGHT_MODE == 11
+            const uvec2    q0   = w_q2.v[st_q_idx];
+            const uint16_t d0h  = w_d16.v[st_d_idx];
+            const uvec2    q1   = w_q2.v[st_q_idx + 32u];
+            const uint16_t d1h  = w_d16.v[st_d_idx + 16u];
+            st_q_idx += 144u;
+            st_d_idx += 576u;
+#elif WEIGHT_MODE == 12
+            const uint st_i   = st_q4k0 + (k_base >> 8u);
+            const uint k_64   = (k_base >> 6u) & 3u;
+            const uint sb     = (k_64 << 1u) | sb_hi_q;
+            const uvec4 q_my  = w_u4.v[st_i * 288u + 32u + sb * 32u + r_q4k];
+            uint q4k_ha = 0u, q4k_hb = 0u;
+            const bool load_h = (k_64 == 0u) || (k_base == k_start);
+            if (load_h) {
+                const uint h_base = st_i * 1152u + sb_hi_q * 64u + r_q4k;
+                q4k_ha = w_u32.v[h_base];
+                q4k_hb = w_u32.v[h_base + 32u];
+            }
+#else
+            const uvec4 qv0a   = w_u4.v[w0_u4_idx + 0u];
+            const uvec4 qv0b   = w_u4.v[w0_u4_idx + 1u];
+            const uvec4 qv1a   = w_u4.v[w1_u4_idx + 0u];
+            const uvec4 qv1b   = w_u4.v[w1_u4_idx + 1u];
+            w0_u4_idx += 8u;
+            w1_u4_idx += 8u;
 #endif
             barrier();
 
-            // 2. Weight decode + zero-bank-conflict zero-mov1 64-MMA compute
-            f16vec4 wa0, wa1, wa2, wa3;
-            f16vec4 wb0, wb1, wb2, wb3;
+            // 2. Weight decode + zero-bank-conflict zero-mov1 64-MMA compute (skip out-of-bounds SGs!)
+            if (sg_active) {
+                f16vec4 wa0, wa1, wa2, wa3;
+                f16vec4 wb0, wb1, wb2, wb3;
 #if WEIGHT_MODE == 0
-            const float16_t sc0 = agx_ue4m3_to_f16(d0b);
-            const float16_t sc1 = agx_ue4m3_to_f16(d1b);
-            decode_e2m1_u32_f16x2_scaled(q0.x, sc0, wa0, wa1);
-            decode_e2m1_u32_f16x2_scaled(q0.y, sc0, wa2, wa3);
-            decode_e2m1_u32_f16x2_scaled(q1.x, sc1, wb0, wb1);
-            decode_e2m1_u32_f16x2_scaled(q1.y, sc1, wb2, wb3);
+                const float16_t sc0 = agx_ue4m3_to_f16(d0b);
+                const float16_t sc1 = agx_ue4m3_to_f16(d1b);
+                decode_e2m1_u32_f16x2_scaled(q0.x, sc0, wa0, wa1);
+                decode_e2m1_u32_f16x2_scaled(q0.y, sc0, wa2, wa3);
+                decode_e2m1_u32_f16x2_scaled(q1.x, sc1, wb0, wb1);
+                decode_e2m1_u32_f16x2_scaled(q1.y, sc1, wb2, wb3);
+#elif WEIGHT_MODE == 2
+                const f16vec2 d0p  = unpackFloat2x16(d0w);
+                const f16vec2 d1p  = unpackFloat2x16(d1w);
+                const float16_t d0 = (fn_hi != 0u) ? d0p.y : d0p.x;
+                const float16_t d1 = (fn_hi != 0u) ? d1p.y : d1p.x;
+                wa0 = agx_q8_u32_magic_to_f16vec4(qv0.x) * d0;
+                wa1 = agx_q8_u32_magic_to_f16vec4(qv0.y) * d0;
+                wa2 = agx_q8_u32_magic_to_f16vec4(qv0.z) * d0;
+                wa3 = agx_q8_u32_magic_to_f16vec4(qv0.w) * d0;
+                wb0 = agx_q8_u32_magic_to_f16vec4(qv1.x) * d1;
+                wb1 = agx_q8_u32_magic_to_f16vec4(qv1.y) * d1;
+                wb2 = agx_q8_u32_magic_to_f16vec4(qv1.z) * d1;
+                wb3 = agx_q8_u32_magic_to_f16vec4(qv1.w) * d1;
+#elif WEIGHT_MODE == 11
+                const float16_t sc0 = unpackFloat2x16(uint(d0h)).x;
+                const float16_t sc1 = unpackFloat2x16(uint(d1h)).x;
+                agx_q4_0_u32_to_f16x2_scaled(q0.x, sc0, wa0, wa1);
+                agx_q4_0_u32_to_f16x2_scaled(q0.y, sc0, wa2, wa3);
+                agx_q4_0_u32_to_f16x2_scaled(q1.x, sc1, wb0, wb1);
+                agx_q4_0_u32_to_f16x2_scaled(q1.y, sc1, wb2, wb3);
+#elif WEIGHT_MODE == 12
+                if (load_h) {
+                    const uint oa = subgroupShuffleXor(q4k_ha, 8u);
+                    const uint ob = subgroupShuffleXor(q4k_hb, 8u);
+                    q4k_h = (sb_hi_q == 0u) ? uvec4(q4k_ha, q4k_hb, oa, ob) : uvec4(oa, ob, q4k_ha, q4k_hb);
+                }
+                const f16vec2 p_my = agx_q4_k_sub_scale_min_f16(q4k_h.x, q4k_h.y, q4k_h.z, q4k_h.w, sb);
+                const f16vec2 p_ot = unpackFloat2x16(subgroupShuffleXor(packFloat2x16(p_my), 1u));
+                const f16vec2 p0   = is_t1_q ? p_ot : p_my;
+                const f16vec2 p1   = is_t1_q ? p_my : p_ot;
+                const uvec2 m_keep = is_t1_q ? q_my.zw : q_my.xy;
+                const uvec2 m_send = is_t1_q ? q_my.xy : q_my.zw;
+                const uvec2 peer_q = uvec2(subgroupShuffleXor(m_send.x, 1u),
+                                           subgroupShuffleXor(m_send.y, 1u));
+                const uvec2 q0     = is_t1_q ? peer_q : m_keep;
+                const uvec2 q1     = is_t1_q ? m_keep : peer_q;
+                agx_q4_k_u32_to_f16x2_scaled(q0.x, f16vec2(p0.x), f16vec2(p0.y), wa0, wa1);
+                agx_q4_k_u32_to_f16x2_scaled(q0.y, f16vec2(p0.x), f16vec2(p0.y), wa2, wa3);
+                agx_q4_k_u32_to_f16x2_scaled(q1.x, f16vec2(p1.x), f16vec2(p1.y), wb0, wb1);
+                agx_q4_k_u32_to_f16x2_scaled(q1.y, f16vec2(p1.x), f16vec2(p1.y), wb2, wb3);
 #else
-            const f16vec2 d0p  = unpackFloat2x16(d0w);
-            const f16vec2 d1p  = unpackFloat2x16(d1w);
-            const float16_t d0 = (fn_hi != 0u) ? d0p.y : d0p.x;
-            const float16_t d1 = (fn_hi != 0u) ? d1p.y : d1p.x;
-            wa0 = agx_q8_u32_magic_to_f16vec4(qv0.x) * d0;
-            wa1 = agx_q8_u32_magic_to_f16vec4(qv0.y) * d0;
-            wa2 = agx_q8_u32_magic_to_f16vec4(qv0.z) * d0;
-            wa3 = agx_q8_u32_magic_to_f16vec4(qv0.w) * d0;
-            wb0 = agx_q8_u32_magic_to_f16vec4(qv1.x) * d1;
-            wb1 = agx_q8_u32_magic_to_f16vec4(qv1.y) * d1;
-            wb2 = agx_q8_u32_magic_to_f16vec4(qv1.z) * d1;
-            wb3 = agx_q8_u32_magic_to_f16vec4(qv1.w) * d1;
+                wa0 = agx_bf16_uvec2_to_f16vec4(qv0a.x, qv0a.y);
+                wa1 = agx_bf16_uvec2_to_f16vec4(qv0a.z, qv0a.w);
+                wa2 = agx_bf16_uvec2_to_f16vec4(qv0b.x, qv0b.y);
+                wa3 = agx_bf16_uvec2_to_f16vec4(qv0b.z, qv0b.w);
+                wb0 = agx_bf16_uvec2_to_f16vec4(qv1a.x, qv1a.y);
+                wb1 = agx_bf16_uvec2_to_f16vec4(qv1a.z, qv1a.w);
+                wb2 = agx_bf16_uvec2_to_f16vec4(qv1b.x, qv1b.y);
+                wb3 = agx_bf16_uvec2_to_f16vec4(qv1b.z, qv1b.w);
 #endif
-            [[unroll]] for (uint rt = 0u; rt < PF_RT; ++rt) {
-                const uint p   = (rt << 2u) + fn2;
-                const uvec4 b0 = sh_x[p][k0_sw];
-                const uvec4 b1 = sh_x[p][k1_sw];
-                [[unroll]] for (uint s = 0u; s < 4u; ++s) {
-                    coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0_0, ma1_0, ma0_1, ma1_1;
-                    coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
-                    ma0_0[0] = wa0[s]; ma0_0[1] = wa2[s];
-                    ma1_0[0] = wa1[s]; ma1_0[1] = wa3[s];
-                    ma0_1[0] = wb0[s]; ma0_1[1] = wb2[s];
-                    ma1_1[0] = wb1[s]; ma1_1[1] = wb3[s];
-                    const f16vec2 bp0 = unpackFloat2x16(b0[s]);
-                    const f16vec2 bp1 = unpackFloat2x16(b1[s]);
-                    mb0[0] = bp0.x; mb0[1] = bp0.y;
-                    mb1[0] = bp1.x; mb1[1] = bp1.y;
-                    acc[0][rt] = coopMatMulAdd(ma0_0, mb0, acc[0][rt]);
-                    acc[1][rt] = coopMatMulAdd(ma0_1, mb0, acc[1][rt]);
-                    acc[0][rt] = coopMatMulAdd(ma1_0, mb1, acc[0][rt]);
-                    acc[1][rt] = coopMatMulAdd(ma1_1, mb1, acc[1][rt]);
+                [[unroll]] for (uint rt = 0u; rt < PF_RT; ++rt) {
+                    const uint p   = (rt << 2u) + fn2;
+                    const uvec4 b0 = sh_x[p][k0_sw];
+                    const uvec4 b1 = sh_x[p][k1_sw];
+                    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+                        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma0_0, ma1_0, ma0_1, ma1_1;
+                        coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1;
+                        ma0_0[0] = wa0[s]; ma0_0[1] = wa2[s];
+                        ma1_0[0] = wa1[s]; ma1_0[1] = wa3[s];
+                        ma0_1[0] = wb0[s]; ma0_1[1] = wb2[s];
+                        ma1_1[0] = wb1[s]; ma1_1[1] = wb3[s];
+                        const f16vec2 bp0 = unpackFloat2x16(b0[s]);
+                        const f16vec2 bp1 = unpackFloat2x16(b1[s]);
+                        mb0[0] = bp0.x; mb0[1] = bp0.y;
+                        mb1[0] = bp1.x; mb1[1] = bp1.y;
+                        acc[0][rt] = coopMatMulAdd(ma0_0, mb0, acc[0][rt]);
+                        acc[1][rt] = coopMatMulAdd(ma0_1, mb0, acc[1][rt]);
+                        acc[0][rt] = coopMatMulAdd(ma1_0, mb1, acc[0][rt]);
+                        acc[1][rt] = coopMatMulAdd(ma1_1, mb1, acc[1][rt]);
+                    }
                 }
             }
         }
@@ -774,27 +1100,109 @@ void main() {
 
     // Direct epilogue store using swizzled (wg_x, wg_y)
     {
-        const uint ep_sg_n0 = wg_x * WG_N + sg_id * 16u;
         const uint ep_wg_m0 = wg_y * WG_M;
         const uint ep_fm    = agx_cmat8_row(lane);
         const uint ep_fn    = agx_cmat8_col0(lane);
-        AgxBufF32RW y_buf   = AgxBufF32RW(y_va_u);
-        [[unroll]] for (uint rt = 0u; rt < PF_RT; ++rt) {
-            const uint gm0_out = ep_wg_m0 + rt * 8u + ep_fn;
-            const bool m0_ok   = (gm0_out      < pc.M);
-            const bool m1_ok   = (gm0_out + 1u < pc.M);
-            if (m0_ok || m1_ok) {
-                const uint y_row0 = gm0_out * pc.y_stride;
-                const uint y_row1 = y_row0 + pc.y_stride;
-                [[unroll]] for (uint t = 0u; t < uint(PF_NT); ++t) {
-                    const uint gn = ep_sg_n0 + t * 8u + ep_fm;
-                    if (gn < pc.N) {
-                        if (m0_ok) y_buf.v[y_row0 + gn] = acc[t][rt][0];
-                        if (m1_ok) y_buf.v[y_row1 + gn] = acc[t][rt][1];
+#if EPILOGUE == 2
+        // Zero-extra-SRAM 4-SG strided DSV4_HC_PRE epilogue reusing sh_x[16][16] (4,096 B)!
+        const uint D     = pc.ep_split_n;
+        const uint d0    = wg_x * 16u + ep_fm;
+        const uint d1    = d0 + 8u;
+        const uint gn0   = sg_id * D + d0;
+        const uint gn1   = gn0 + 8u;
+        AgxBufF32R  xn_b = AgxBufF32R(pc.ep_aux_va);
+        AgxBufF32RW y_b  = AgxBufF32RW(y_va_u);
+        barrier();
+        [[unroll]] for (uint rg = 0u; rg < 2u; ++rg) {
+            const uint rt0 = rg * 2u;
+            const uint rt1 = rt0 + 1u;
+            const uint m0a = ep_wg_m0 + rt0 * 8u + ep_fn;
+            const uint m0b = ep_wg_m0 + rt1 * 8u + ep_fn;
+            float a00 = 0.0f, a10 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+            float b00 = 0.0f, b10 = 0.0f, b01 = 0.0f, b11 = 0.0f;
+            if (m0a < pc.M) {
+                const uint xr = m0a * pc.ep_aux_stride;
+                if (d0 < D) a00 = xn_b.v[xr + gn0] / (1.0f + exp(-acc[0][rt0][0]));
+                if (d1 < D) a10 = xn_b.v[xr + gn1] / (1.0f + exp(-acc[1][rt0][0]));
+            }
+            if (m0a + 1u < pc.M) {
+                const uint xr = (m0a + 1u) * pc.ep_aux_stride;
+                if (d0 < D) a01 = xn_b.v[xr + gn0] / (1.0f + exp(-acc[0][rt0][1]));
+                if (d1 < D) a11 = xn_b.v[xr + gn1] / (1.0f + exp(-acc[1][rt0][1]));
+            }
+            if (m0b < pc.M) {
+                const uint xr = m0b * pc.ep_aux_stride;
+                if (d0 < D) b00 = xn_b.v[xr + gn0] / (1.0f + exp(-acc[0][rt1][0]));
+                if (d1 < D) b10 = xn_b.v[xr + gn1] / (1.0f + exp(-acc[1][rt1][0]));
+            }
+            if (m0b + 1u < pc.M) {
+                const uint xr = (m0b + 1u) * pc.ep_aux_stride;
+                if (d0 < D) b01 = xn_b.v[xr + gn0] / (1.0f + exp(-acc[0][rt1][1]));
+                if (d1 < D) b11 = xn_b.v[xr + gn1] / (1.0f + exp(-acc[1][rt1][1]));
+            }
+            const uint fn_idx = ep_fn >> 1u;
+            if (sg_id > 0u) {
+                const uint slot = (sg_id - 1u) * 4u + fn_idx;
+                sh_x[slot][ep_fm]      = uvec4(floatBitsToUint(a00), floatBitsToUint(a10), floatBitsToUint(a01), floatBitsToUint(a11));
+                sh_x[slot][ep_fm + 8u] = uvec4(floatBitsToUint(b00), floatBitsToUint(b10), floatBitsToUint(b01), floatBitsToUint(b11));
+            }
+            barrier();
+            if (sg_id == 0u) {
+                const vec4 sa = vec4(a00, a10, a01, a11)
+                              + uintBitsToFloat(sh_x[0u + fn_idx][ep_fm])
+                              + uintBitsToFloat(sh_x[4u + fn_idx][ep_fm])
+                              + uintBitsToFloat(sh_x[8u + fn_idx][ep_fm]);
+                const vec4 sb_v = vec4(b00, b10, b01, b11)
+                                + uintBitsToFloat(sh_x[0u + fn_idx][ep_fm + 8u])
+                                + uintBitsToFloat(sh_x[4u + fn_idx][ep_fm + 8u])
+                                + uintBitsToFloat(sh_x[8u + fn_idx][ep_fm + 8u]);
+                const vec4 ra = sa * pc.ep_scale;
+                const vec4 rb = sb_v * pc.ep_scale;
+                if (m0a < pc.M) {
+                    const uint yr = m0a * pc.y_stride;
+                    if (d0 < D) y_b.v[yr + d0] = ra.x;
+                    if (d1 < D) y_b.v[yr + d1] = ra.y;
+                }
+                if (m0a + 1u < pc.M) {
+                    const uint yr = (m0a + 1u) * pc.y_stride;
+                    if (d0 < D) y_b.v[yr + d0] = ra.z;
+                    if (d1 < D) y_b.v[yr + d1] = ra.w;
+                }
+                if (m0b < pc.M) {
+                    const uint yr = m0b * pc.y_stride;
+                    if (d0 < D) y_b.v[yr + d0] = rb.x;
+                    if (d1 < D) y_b.v[yr + d1] = rb.y;
+                }
+                if (m0b + 1u < pc.M) {
+                    const uint yr = (m0b + 1u) * pc.y_stride;
+                    if (d0 < D) y_b.v[yr + d0] = rb.z;
+                    if (d1 < D) y_b.v[yr + d1] = rb.w;
+                }
+            }
+            if (rg == 0u) {
+                barrier();
+            }
+        }
+#else
+        const uint ep_sg_n0 = wg_x * WG_N + sg_id * 16u;
+        if (ep_sg_n0 < pc.N) {
+            AgxBufF32RW y_buf   = AgxBufF32RW(y_va_u);
+            [[unroll]] for (uint rt = 0u; rt < PF_RT; ++rt) {
+                const uint gm0_out = ep_wg_m0 + rt * 8u + ep_fn;
+                const bool m0_ok   = (gm0_out      < pc.M);
+                const bool m1_ok   = (gm0_out + 1u < pc.M);
+                if (m0_ok || m1_ok) {
+                    [[unroll]] for (uint t = 0u; t < uint(PF_NT); ++t) {
+                        const uint gn = ep_sg_n0 + t * 8u + ep_fm;
+                        if (gn < pc.N) {
+                            if (m0_ok) agx_store_y(y_buf, gm0_out,      gn, acc[t][rt][0]);
+                            if (m1_ok) agx_store_y(y_buf, gm0_out + 1u, gn, acc[t][rt][1]);
+                        }
                     }
                 }
             }
         }
+#endif
     }
 
 #else // TILE_MODE == 1, 2 or TILE_MODE == 0 (PREC_F32 == 1 / non-repacked)
@@ -1208,6 +1616,59 @@ void main() {
         }
         barrier();
 
+#if WEIGHT_MODE == 9
+        // TILE_K == 32 == 1 exact Q4_K sub-block: decode d/dmin/scales ONCE per k_base!
+        const uint nb_k     = pc.K >> 8;
+        const uint k256     = k_base & 255u;
+        const uint chunk    = k256 >> 6;
+        const uint sub_half = (k256 >> 5) & 1u;
+        const uint blk_off  = k_base >> 8;
+        const uint q_sh     = sub_half * 4u + (lc0 & 2u) * 8u;
+        AgxBufQ4_KRaw w_q4k = AgxBufQ4_KRaw(w_base);
+        MAT_T ds_arr[SG_TILES_N];
+        MAT_T ndm_arr[SG_TILES_N];
+        uint  blk_arr[SG_TILES_N];
+        for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+            const uint gn = sg_n0 + in_t * 8u + lr;
+            if (gn < pc.N) {
+                const uint bidx = gn * nb_k + blk_off;
+                blk_arr[in_t]   = bidx;
+                const f16vec2 dd = unpackFloat2x16(w_q4k.blk[bidx].d_dmin);
+                float sc_f, mn_f;
+                agx_q4_k_scale_min(w_q4k.blk[bidx].sc[0], w_q4k.blk[bidx].sc[1], w_q4k.blk[bidx].sc[2],
+                                   chunk * 2u + sub_half, sc_f, mn_f);
+                ds_arr[in_t]  = MAT_T(float(dd.x) * sc_f);
+                ndm_arr[in_t] = MAT_T(-(float(dd.y) * mn_f));
+            } else {
+                blk_arr[in_t] = 0u;
+                ds_arr[in_t]  = MAT_T(0.0);
+                ndm_arr[in_t] = MAT_T(0.0);
+            }
+        }
+        for (uint ks = 0u; ks < TILE_K; ks += 8u) {
+            const uint q_word = chunk * 8u + ((ks + lc0) >> 2);
+            coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> matA[SG_TILES_N];
+            for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                const uint gn = sg_n0 + in_t * 8u + lr;
+                matA[in_t] = coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>(MAT_T(0.0));
+                if (gn < pc.N) {
+                    const uint w32 = w_q4k.blk[blk_arr[in_t]].qs[q_word] >> q_sh;
+                    const MAT_T q0 = MAT_T(w32 & 0xFu);
+                    const MAT_T q1 = MAT_T((w32 >> 8u) & 0xFu);
+                    matA[in_t][0] = fma(ds_arr[in_t], q0, ndm_arr[in_t]);
+                    matA[in_t][1] = fma(ds_arr[in_t], q1, ndm_arr[in_t]);
+                }
+            }
+            const uint ks_row_off = sh_off + ks * SH_X_STRIDE + sg_m_off;
+            for (uint im_t = 0u; im_t < SG_TILES_M; ++im_t) {
+                coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> matB;
+                coopMatLoad(matB, sh_x, ks_row_off + im_t * 8u, SH_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
+                    acc[in_t][im_t] = coopMatMulAdd(matA[in_t], matB, acc[in_t][im_t]);
+                }
+            }
+        }
+#else
         for (uint ks = 0u; ks < TILE_K; ks += 8u) {
             coopmat<MAT_T, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> matA[SG_TILES_N];
             for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
@@ -1227,6 +1688,7 @@ void main() {
                 }
             }
         }
+#endif
         buf_idx ^= 1u;
     }
   #endif
@@ -1243,8 +1705,8 @@ void main() {
             for (uint in_t = 0u; in_t < SG_TILES_N; ++in_t) {
                 const uint gn = sg_n0 + in_t * 8u + lr;
                 if (gn < pc.N) {
-                    if (m0_ok) y_buf.v[y_row0 + gn] = acc[in_t][im_t][0];
-                    if (m1_ok) y_buf.v[y_row1 + gn] = acc[in_t][im_t][1];
+                    if (m0_ok) agx_store_y(y_buf, gm0_out,      gn, acc[in_t][im_t][0]);
+                    if (m1_ok) agx_store_y(y_buf, gm0_out + 1u, gn, acc[in_t][im_t][1]);
                 }
             }
         }

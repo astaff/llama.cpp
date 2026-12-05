@@ -1,0 +1,304 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#include "dequant_supertile.glsl"
+
+// ============================================================================
+// General Head-Dim (1..128, e.g. D=72 Vision ViT) Coopmat 8x8 MMA FlashAttention
+// ============================================================================
+// Single-pass tiled FlashAttention-2 (BR=32 Q rows x BC=32 KV rows, 4 SGs = 128T).
+// Zero N x N attention score materialization, zero Split-K scratch BO!
+//
+// Compile-time defines:
+//   D_TILES : ceil(head_dim / 8), in [1..16] (e.g., 9 for d_head=72)
+//   K_TYPE  : 0 = F16, 2 = F32
+//   V_TYPE  : 0 = F16, 2 = F32
+//
+// Grid: (n_head_q, ceil(n_tokens / 32), n_batches), local_size = (32, 4, 1)
+// For D_TILES=9 (d_head=72): SRAM = 15,872 B <= 16 KiB -> 2 WGs/core!
+
+#ifndef D_TILES
+#define D_TILES 9
+#endif
+#ifndef K_TYPE
+#define K_TYPE 0
+#endif
+#ifndef V_TYPE
+#define V_TYPE 0
+#endif
+
+const uint D_PAD    = uint(D_TILES) * 8u;
+const uint D_STRIDE = D_PAD + 4u; // 4-element (8B) pad avoids 32-bank conflicts
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly  buffer BufF32R  { float     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer BufF32W  { float     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly  buffer BufF16R  { float16_t v[]; };
+
+layout(push_constant, scalar) uniform PushFaGenMma {
+    uint64_t q_va, k_va, v_va, mask_va, sinks_va, out_va;
+    uint     head_dim, n_tokens, n_kv, n_head_q, n_head_kv, n_batches, rk3, rv3;
+    uint     mask_ne2, mask_ne3, mask_is_f32, sinks_per_tok;
+    uint     q_nb1, q_nb2, q_nb3;
+    uint     k_nb1, k_nb2, k_nb3;
+    uint     v_nb1, v_nb2, v_nb3;
+    uint     m_nb1, m_nb2, m_nb3;
+    uint     out_nb3;
+    float    scale, logit_softcap, max_bias, m0, m1;
+    uint     n_head_log2, pad0;
+} pc;
+
+shared float16_t sh_q[32u * D_STRIDE];
+shared float16_t sh_kv[32u * D_STRIDE];
+shared float     sh_s[32u * 32u];
+shared float16_t sh_p[32u * 32u];
+
+float fa_alibi_slope(uint h_q) {
+    if (pc.max_bias <= 0.0f) {
+        return 1.0f;
+    }
+    const float base = (h_q < pc.n_head_log2) ? pc.m0 : pc.m1;
+    const int   exph = (h_q < pc.n_head_log2) ? int(h_q + 1u) : int(2u * (h_q - pc.n_head_log2) + 1u);
+    return pow(base, float(exph));
+}
+
+float16_t read_k_f16(uint64_t row_va, uint d) {
+#if K_TYPE == 0
+    return BufF16R(row_va).v[d];
+#else
+    return float16_t(clamp(BufF32R(row_va).v[d], -65504.0f, 65504.0f));
+#endif
+}
+
+float16_t read_v_f16(uint64_t row_va, uint d) {
+#if V_TYPE == 0
+    return BufF16R(row_va).v[d];
+#else
+    return float16_t(clamp(BufF32R(row_va).v[d], -65504.0f, 65504.0f));
+#endif
+}
+
+void main() {
+    const uint h_q = gl_WorkGroupID.x;
+    const uint q0  = gl_WorkGroupID.y * 32u;
+    const uint b   = gl_WorkGroupID.z;
+    if (h_q >= pc.n_head_q || q0 >= pc.n_tokens || b >= pc.n_batches) {
+        return;
+    }
+
+    const uint lane = gl_LocalInvocationID.x; // 0..31
+    const uint sg   = gl_LocalInvocationID.y; // 0..3
+    const uint tid  = sg * 32u + lane;        // 0..127
+
+    const uint gqa  = max(1u, pc.n_head_q / pc.n_head_kv);
+    const uint h_kv = h_q / gqa;
+    const uint b_k  = b / pc.rk3;
+    const uint b_v  = b / pc.rv3;
+
+    const uint64_t q_hb_va = pc.q_va + uint64_t(b)   * uint64_t(pc.q_nb3) + uint64_t(h_q)  * uint64_t(pc.q_nb2);
+    const uint64_t k_hb_va = pc.k_va + uint64_t(b_k) * uint64_t(pc.k_nb3) + uint64_t(h_kv) * uint64_t(pc.k_nb2);
+    const uint64_t v_hb_va = pc.v_va + uint64_t(b_v) * uint64_t(pc.v_nb3) + uint64_t(h_kv) * uint64_t(pc.v_nb2);
+
+    const uint64_t mask_hb_va = (pc.mask_va != 0ul)
+        ? (pc.mask_va + uint64_t(b % pc.mask_ne3) * uint64_t(pc.m_nb3)
+                      + uint64_t(h_q % pc.mask_ne2) * uint64_t(pc.m_nb2))
+        : 0ul;
+    const float alibi_slope = fa_alibi_slope(h_q);
+
+    // 1. Load Q[q0..q0+31, 0..head_dim-1] * scale -> sh_q[32][D_STRIDE] (zero-padded to D_PAD)
+    const uint d_half = D_PAD >> 1u;
+    const uint n_pairs = 32u * d_half;
+    for (uint idx = tid; idx < n_pairs; idx += 128u) {
+        const uint r = idx / d_half;
+        const uint d = (idx - r * d_half) << 1u;
+        float16_t v0 = float16_t(0.0);
+        float16_t v1 = float16_t(0.0);
+        if (q0 + r < pc.n_tokens) {
+            const uint64_t rva = q_hb_va + uint64_t(q0 + r) * uint64_t(pc.q_nb1);
+            if (d < pc.head_dim) {
+                v0 = float16_t(clamp(BufF32R(rva).v[d] * pc.scale, -65504.0f, 65504.0f));
+            }
+            if (d + 1u < pc.head_dim) {
+                v1 = float16_t(clamp(BufF32R(rva).v[d + 1u] * pc.scale, -65504.0f, 65504.0f));
+            }
+        }
+        sh_q[r * D_STRIDE + d]      = v0;
+        sh_q[r * D_STRIDE + d + 1u] = v1;
+    }
+
+    // Online softmax state for this SG's 8 Q rows
+    float m_i[8];
+    float l_i[8];
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        m_i[r] = -3.402823e38f;
+        l_i[r] = 0.0f;
+    }
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> O[D_TILES];
+    [[unroll]] for (uint t = 0u; t < uint(D_TILES); ++t) {
+        O[t] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+    }
+
+    const uint cm_r = agx_cmat8_row(lane);  // 0..7
+    const uint cm_c = agx_cmat8_col0(lane); // 0, 2, 4, 6
+
+    barrier();
+
+    // 2. Tile over KV in chunks of BC = 32
+    for (uint kv0 = 0u; kv0 < pc.n_kv; kv0 += 32u) {
+        // 2a. Load K[kv0..kv0+31, 0..head_dim-1] -> sh_kv[32][D_STRIDE]
+        for (uint idx = tid; idx < n_pairs; idx += 128u) {
+            const uint r = idx / d_half;
+            const uint d = (idx - r * d_half) << 1u;
+            float16_t v0 = float16_t(0.0);
+            float16_t v1 = float16_t(0.0);
+            if (kv0 + r < pc.n_kv) {
+                const uint64_t rva = k_hb_va + uint64_t(kv0 + r) * uint64_t(pc.k_nb1);
+                if (d < pc.head_dim)      v0 = read_k_f16(rva, d);
+                if (d + 1u < pc.head_dim) v1 = read_k_f16(rva, d + 1u);
+            }
+            sh_kv[r * D_STRIDE + d]      = v0;
+            sh_kv[r * D_STRIDE + d + 1u] = v1;
+        }
+        barrier();
+
+        // 2b. S[sg] = Q[sg*8..sg*8+7] * K[kv0..kv0+31]^T  ([8 x D_PAD] x [D_PAD x 32])
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> S[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            S[j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+        }
+        [[dont_unroll]] for (uint t = 0u; t < uint(D_TILES); ++t) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Qm;
+            coopMatLoad(Qm, sh_q, (sg * 8u) * D_STRIDE + t * 8u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Km;
+                coopMatLoad(Km, sh_kv, (j * 8u) * D_STRIDE + t * 8u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                S[j] = coopMatMulAdd(Qm, Km, S[j]);
+            }
+        }
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            coopMatStore(S[j], sh_s, (sg * 8u) * 32u + j * 8u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+
+        // 2c. Online Softmax across 32 KV columns (1 lane per KV col!) + rescale O
+        float my_alpha = 1.0f;
+        [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+            float s = sh_s[(sg * 8u + r) * 32u + lane];
+            if (pc.logit_softcap != 0.0f) {
+                s = pc.logit_softcap * tanh(s / pc.logit_softcap);
+            }
+            const uint tok = q0 + sg * 8u + r;
+            const uint kv  = kv0 + lane;
+            if (kv >= pc.n_kv || tok >= pc.n_tokens) {
+                s = -3.402823e38f;
+            } else if (mask_hb_va != 0ul) {
+                const uint64_t m_row_va = mask_hb_va + uint64_t(tok) * uint64_t(pc.m_nb1);
+                const float mv = (pc.mask_is_f32 != 0u) ? BufF32R(m_row_va).v[kv] : float(BufF16R(m_row_va).v[kv]);
+                s += alibi_slope * mv;
+                if (!(s > -1e30f)) {
+                    s = -3.402823e38f;
+                }
+            }
+            const float row_max = subgroupMax(s);
+            const float m_new   = max(m_i[r], row_max);
+            const float alpha   = (m_i[r] > -1e30f && m_new > -1e30f) ? exp(m_i[r] - m_new) : 0.0f;
+            const float p       = (s > -1e30f && m_new > -1e30f) ? exp(s - m_new) : 0.0f;
+            const float row_sum = subgroupAdd(p);
+            l_i[r] = l_i[r] * alpha + row_sum;
+            m_i[r] = m_new;
+            sh_p[(sg * 8u + r) * 32u + lane] = float16_t(p);
+            if (r == cm_r) {
+                my_alpha = alpha;
+            }
+        }
+        [[unroll]] for (uint t = 0u; t < uint(D_TILES); ++t) {
+            O[t][0] *= my_alpha;
+            O[t][1] *= my_alpha;
+        }
+        barrier(); // all 4 SGs done reading K from sh_kv and writing sh_p
+
+        // 2d. Load V[kv0..kv0+31, 0..head_dim-1] -> sh_kv[32][D_STRIDE]
+        for (uint idx = tid; idx < n_pairs; idx += 128u) {
+            const uint r = idx / d_half;
+            const uint d = (idx - r * d_half) << 1u;
+            float16_t v0 = float16_t(0.0);
+            float16_t v1 = float16_t(0.0);
+            if (kv0 + r < pc.n_kv) {
+                const uint64_t rva = v_hb_va + uint64_t(kv0 + r) * uint64_t(pc.v_nb1);
+                if (d < pc.head_dim)      v0 = read_v_f16(rva, d);
+                if (d + 1u < pc.head_dim) v1 = read_v_f16(rva, d + 1u);
+            }
+            sh_kv[r * D_STRIDE + d]      = v0;
+            sh_kv[r * D_STRIDE + d + 1u] = v1;
+        }
+        barrier();
+
+        // 2e. O[sg] += P[sg] * V[kv0..kv0+31]  ([8 x 32] x [32 x D_PAD])
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> Pm;
+            coopMatLoad(Pm, sh_p, (sg * 8u) * 32u + j * 8u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint t = 0u; t < uint(D_TILES); ++t) {
+                coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> Vm;
+                coopMatLoad(Vm, sh_kv, (j * 8u) * D_STRIDE + t * 8u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                O[t] = coopMatMulAdd(Pm, Vm, O[t]);
+            }
+        }
+        barrier(); // all 4 SGs done reading V from sh_kv before next KV tile
+    }
+
+    // 3. Finalize (optional sinks + divide by l_i) & write dst [D, Hq, N, B]
+    const uint my_tok = q0 + sg * 8u + cm_r;
+    if (my_tok >= pc.n_tokens) {
+        return;
+    }
+
+    float my_m = -3.402823e38f;
+    float my_l = 0.0f;
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        if (r == cm_r) {
+            my_m = m_i[r];
+            my_l = l_i[r];
+        }
+    }
+    float sc_o = 1.0f;
+    if (pc.sinks_va != 0ul) {
+        const uint tb = b * pc.n_tokens + my_tok;
+        const uint s_idx = (pc.sinks_per_tok != 0u) ? (tb * pc.n_head_q + h_q) : h_q;
+        const float sink = BufF32R(pc.sinks_va).v[s_idx];
+        const float m_fin = max(my_m, sink);
+        sc_o = (my_m > -1e30f) ? exp(my_m - m_fin) : 0.0f;
+        my_l = my_l * sc_o + exp(sink - m_fin);
+    }
+    const float inv_l = (my_l > 0.0f) ? (sc_o / my_l) : 0.0f;
+
+    const uint64_t out_row_va = pc.out_va
+                              + uint64_t(b) * uint64_t(pc.out_nb3)
+                              + uint64_t(my_tok * pc.n_head_q + h_q) * uint64_t(pc.head_dim) * 4ul;
+    BufF32W out_buf = BufF32W(out_row_va);
+    [[unroll]] for (uint t = 0u; t < uint(D_TILES); ++t) {
+        const uint d0 = t * 8u + cm_c;
+        if (d0 < pc.head_dim) {
+            out_buf.v[d0] = O[t][0] * inv_l;
+        }
+        if (d0 + 1u < pc.head_dim) {
+            out_buf.v[d0 + 1u] = O[t][1] * inv_l;
+        }
+    }
+}

@@ -96,6 +96,31 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Ag
     AgxMxfp8_16Blk blk[];
 };
 
+// AGX_Q4_0_32x64: 32 rows x 64 cols = 1152 B = 9 x 128B cache lines (0 bloat)
+// Byte-identical geometry to AgxNvfp4Supertile, with FP16 scale d[l] per 32-weight block!
+struct AgxQ4_0Supertile {
+    uint16_t d[64];
+    uvec4    qs[64];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 128) readonly buffer AgxBufQ4_0ST {
+    AgxQ4_0Supertile st[];
+};
+
+// AGX_Q4_K_PLANAR_32x256: 32 rows x 256 cols = 4608 B = 36 x 128B cache lines (0 bloat)
+//   dm[32]      : offset 0..127    (1 x 128B: packed (d:FP16, dmin:FP16) per row)
+//   sc[3][32]   : offset 128..511  (3 x 128B: scales[12] transposed to SoA)
+//   qs[8][32]   : offset 512..4607 (32 x 128B: 8 sub-blocks x 32 rows x uvec4 sequential nibbles)
+struct AgxQ4_KPlanarST {
+    uint  dm[32];
+    uint  sc[3][32];
+    uvec4 qs[8][32];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 128) readonly buffer AgxBufQ4_KPlanarST {
+    AgxQ4_KPlanarST st[];
+};
+
 // Raw GGML block fallbacks (for non-repacked AGX0 buffers)
 struct AgxBlockNvfp4Raw {
     uint8_t d[4];
@@ -114,6 +139,89 @@ struct AgxBlockQ8_0Raw {
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer AgxBufQ8_0Raw {
     AgxBlockQ8_0Raw blk[];
 };
+
+// Raw GGML block_q4_K: 256 weights = 144 bytes (16B-aligned: d+dmin=4B, scales=12B, qs=128B)
+struct AgxBlockQ4_KRaw {
+    uint d_dmin;
+    uint sc[3];
+    uint qs[32];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer AgxBufQ4_KRaw {
+    AgxBlockQ4_KRaw blk[];
+};
+
+// Raw GGML block_q4_0: 32 weights = 18 bytes (d=2B, qs=16B)
+struct AgxBlockQ4_0Raw {
+    uint16_t d;
+    uint8_t  qs[16];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer AgxBufQ4_0Raw {
+    AgxBlockQ4_0Raw blk[];
+};
+
+struct AgxBlockQ4_0RawU16x4 {
+    uint16_t d;
+    u16vec4  qs[2];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer AgxBufQ4_0RawU16x4 {
+    AgxBlockQ4_0RawU16x4 blk[];
+};
+
+void agx_q4_k_scale_min(uint sc0, uint sc1, uint sc2, uint j, out float sc_f, out float mn_f) {
+    uint qsc, qmn;
+    if (j < 4u) {
+        qsc = (sc0 >> (j * 8u)) & 0x3Fu;
+        qmn = (sc1 >> (j * 8u)) & 0x3Fu;
+    } else {
+        uint k   = j - 4u;
+        uint bhi = (sc2 >> (k * 8u)) & 0xFFu;
+        uint bs0 = (sc0 >> (k * 8u)) & 0xFFu;
+        uint bs1 = (sc1 >> (k * 8u)) & 0xFFu;
+        qsc = (bhi & 0x0Fu) | ((bs0 >> 6u) << 4u);
+        qmn = (bhi >> 4u)   | ((bs1 >> 6u) << 4u);
+    }
+    sc_f = float(qsc);
+    mn_f = float(qmn);
+}
+
+vec2 agx_q4_k_decode_pair(AgxBufQ4_KRaw w_buf, uint blk_idx, uint k256) {
+    const uint chunk    = k256 >> 6;
+    const uint sub_half = (k256 >> 5) & 1u;
+    const uint pos      = k256 & 31u;
+    const f16vec2 dd    = unpackFloat2x16(w_buf.blk[blk_idx].d_dmin);
+    float sc_f, mn_f;
+    agx_q4_k_scale_min(w_buf.blk[blk_idx].sc[0], w_buf.blk[blk_idx].sc[1], w_buf.blk[blk_idx].sc[2],
+                       chunk * 2u + sub_half, sc_f, mn_f);
+    const float ds = float(dd.x) * sc_f;
+    const float dm = float(dd.y) * mn_f;
+    const uint w32 = w_buf.blk[blk_idx].qs[chunk * 8u + (pos >> 2)];
+    const uint two_b = (w32 >> ((pos & 2u) * 8u)) & 0xFFFFu;
+    float q0, q1;
+    if (sub_half == 0u) {
+        q0 = float( two_b        & 0xFu);
+        q1 = float((two_b >> 8u) & 0xFu);
+    } else {
+        q0 = float((two_b >> 4u)  & 0xFu);
+        q1 = float((two_b >> 12u) & 0xFu);
+    }
+    return vec2(fma(ds, q0, -dm), fma(ds, q1, -dm));
+}
+
+vec2 agx_q4_0_decode_pair(AgxBufQ4_0Raw w_buf, uint blk_idx, uint k32) {
+    const float d = float(unpackFloat2x16(uint(w_buf.blk[blk_idx].d)).x);
+    int q0, q1;
+    if (k32 < 16u) {
+        q0 = int(w_buf.blk[blk_idx].qs[k32]      & 0xFu) - 8;
+        q1 = int(w_buf.blk[blk_idx].qs[k32 + 1u] & 0xFu) - 8;
+    } else {
+        q0 = int(w_buf.blk[blk_idx].qs[k32 - 16u] >> 4u) - 8;
+        q1 = int(w_buf.blk[blk_idx].qs[k32 - 15u] >> 4u) - 8;
+    }
+    return vec2(float(q0), float(q1)) * d;
+}
 
 // ----------------------------------------------------------------------------
 // 1. Branchless FTZ-Safe E2M1 -> FP16 / FP32 Normal-Exponent Shift Decode
@@ -262,7 +370,7 @@ float agx_ue8m0_to_f32(uint e) {
 }
 
 // ----------------------------------------------------------------------------
-// 5. BF16 -> FP32 Fast Bit-Shift Decode
+// 5. BF16 -> FP32 / FP16 Fast Bit-Shift Decode
 // ----------------------------------------------------------------------------
 float agx_bf16_to_f32(uint16_t b) {
     return uintBitsToFloat(uint(b) << 16);
@@ -270,6 +378,89 @@ float agx_bf16_to_f32(uint16_t b) {
 
 vec2 agx_bf16_u32_to_vec2(uint w) {
     return vec2(uintBitsToFloat((w & 0xFFFFu) << 16), uintBitsToFloat(w & 0xFFFF0000u));
+}
+
+vec4 agx_bf16_uvec2_to_vec4(uint p0, uint p1) {
+    return vec4(
+        uintBitsToFloat((p0 & 0xFFFFu) << 16u),
+        uintBitsToFloat(p0 & 0xFFFF0000u),
+        uintBitsToFloat((p1 & 0xFFFFu) << 16u),
+        uintBitsToFloat(p1 & 0xFFFF0000u));
+}
+
+f16vec4 agx_bf16_uvec2_to_f16vec4(uint p0, uint p1) {
+    return f16vec4(
+        float16_t(uintBitsToFloat((p0 & 0xFFFFu) << 16u)),
+        float16_t(uintBitsToFloat(p0 & 0xFFFF0000u)),
+        float16_t(uintBitsToFloat((p1 & 0xFFFFu) << 16u)),
+        float16_t(uintBitsToFloat(p1 & 0xFFFF0000u)));
+}
+
+// SWAR2 branchless Q4_0 unsigned nibble -> f16vec2(q - 8) (0-ULP, 0 denormals, 2 ops/pair!)
+// Expects nibble 0 in bits [3:0] and nibble 1 in bits [19:16] of `p` (other bits ignored).
+f16vec2 agx_q4_0_swar2_to_f16vec2(uint p) {
+    return unpackFloat2x16((p & 0x000F000Fu) | 0x64006400u) - f16vec2(float16_t(1032.0));
+}
+
+void agx_q4_0_u32_to_f16x2_scaled(uint w32, float16_t sc, out f16vec4 w0, out f16vec4 w1) {
+    f16vec2 v04 = agx_q4_0_swar2_to_f16vec2(w32) * sc;
+    f16vec2 v15 = agx_q4_0_swar2_to_f16vec2(w32 >> 4u) * sc;
+    f16vec2 v26 = agx_q4_0_swar2_to_f16vec2(w32 >> 8u) * sc;
+    f16vec2 v37 = agx_q4_0_swar2_to_f16vec2(w32 >> 12u) * sc;
+    w0 = f16vec4(v04.x, v15.x, v26.x, v37.x);
+    w1 = f16vec4(v04.y, v15.y, v26.y, v37.y);
+}
+
+void agx_q4_0_u32_to_f16x2(uint w32, out f16vec4 w0, out f16vec4 w1) {
+    f16vec2 v04 = agx_q4_0_swar2_to_f16vec2(w32);
+    f16vec2 v15 = agx_q4_0_swar2_to_f16vec2(w32 >> 4u);
+    f16vec2 v26 = agx_q4_0_swar2_to_f16vec2(w32 >> 8u);
+    f16vec2 v37 = agx_q4_0_swar2_to_f16vec2(w32 >> 12u);
+    w0 = f16vec4(v04.x, v15.x, v26.x, v37.x);
+    w1 = f16vec4(v04.y, v15.y, v26.y, v37.y);
+}
+
+vec4 agx_q4_0_u16_to_vec4(uint w16) {
+    return vec4(
+        float(int( w16        & 0xFu) - 8),
+        float(int((w16 >> 4)  & 0xFu) - 8),
+        float(int((w16 >> 8)  & 0xFu) - 8),
+        float(int((w16 >> 12) & 0xFu) - 8));
+}
+
+// SWAR2 branchless Q4_K unsigned nibble -> f16vec2(q * ds + ndm) (0-ULP, 0 denormals, 2 ops/pair!)
+f16vec2 agx_q4_k_swar2_to_f16vec2(uint p, f16vec2 ds2, f16vec2 ndm2) {
+    f16vec2 q = unpackFloat2x16((p & 0x000F000Fu) | 0x64006400u) - f16vec2(float16_t(1024.0));
+    return fma(q, ds2, ndm2);
+}
+
+// SWAR2 Q4_K unsigned nibble -> f16vec2(q / 16.0) (0-ULP, FTZ-safe, 16x FP16 dot headroom)
+f16vec2 agx_q4_k_swar2_norm16_to_f16vec2(uint p) {
+    return unpackFloat2x16((p & 0x000F000Fu) | 0x54005400u) - f16vec2(float16_t(64.0));
+}
+
+void agx_q4_k_u32_to_f16x2_scaled(uint w32, f16vec2 ds2, f16vec2 ndm2, out f16vec4 w0, out f16vec4 w1) {
+    f16vec2 v04 = agx_q4_k_swar2_to_f16vec2(w32,         ds2, ndm2);
+    f16vec2 v15 = agx_q4_k_swar2_to_f16vec2(w32 >> 4u,   ds2, ndm2);
+    f16vec2 v26 = agx_q4_k_swar2_to_f16vec2(w32 >> 8u,   ds2, ndm2);
+    f16vec2 v37 = agx_q4_k_swar2_to_f16vec2(w32 >> 12u,  ds2, ndm2);
+    w0 = f16vec4(v04.x, v15.x, v26.x, v37.x);
+    w1 = f16vec4(v04.y, v15.y, v26.y, v37.y);
+}
+
+// Branchless FP16 (ds, -dm) decoder for a single Q4_K sub-block `sb` (0..7)
+f16vec2 agx_q4_k_sub_scale_min_f16(uint dm_u, uint sc0, uint sc1, uint sc2, uint sb) {
+    const f16vec2 dd  = unpackFloat2x16(dm_u);
+    const f16vec2 d_m = f16vec2(dd.x, -dd.y);
+    const uint sh     = (sb & 3u) * 8u;
+    const uint s0     = sc0 >> sh;
+    const uint s1     = sc1 >> sh;
+    const uint s2     = sc2 >> sh;
+    const bool lo4    = (sb < 4u);
+    const uint qsc    = lo4 ? (s0 & 0x3Fu) : ((s2 & 0x0Fu)          | ((s0 >> 2u) & 0x30u));
+    const uint qmn    = lo4 ? (s1 & 0x3Fu) : (((s2 >> 4u) & 0x0Fu)  | ((s1 >> 2u) & 0x30u));
+    const f16vec2 qv  = unpackFloat2x16((qsc | (qmn << 16u)) | 0x64006400u) - f16vec2(float16_t(1024.0));
+    return d_m * qv;
 }
 
 // ----------------------------------------------------------------------------

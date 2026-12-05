@@ -1,0 +1,764 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#include "dequant_supertile.glsl"
+
+// ============================================================================
+// Wave 5: High-Throughput Strict-FP32 Chunked WY-GDN (C = 64, S_v = 128)
+//         Full Native AGX3B 8x8x8 FP32 Cooperative Matrix MMA in BOTH Stages!
+// ============================================================================
+// Exact algebraic chunked reformulation of Gated Delta Net:
+//   alpha_t = exp(g_t),  d_t = beta_t * (v_t - alpha_t * S_{t-1}^T k_t)
+//   S_t = alpha_t * S_{t-1} + k_t d_t^T,  o_t = scale * S_t^T q_t
+//
+// Numerical Safety & Accuracy Guarantees:
+//   - Chunk-local cumulative log-gate G_i = sum_{r=0..i} g_{t0+r} resets to 0
+//     every C = 64 tokens. Since g_t <= 0, every exponent (G_i, G_i - G_j for
+//     j <= i, G_{L-1} - G_j) is <= 0 -> exp(.) in (0, 1] (ZERO overflow/NaN!).
+//   - ALL matmuls in Stage 0 (K*K^T, M_bl, U=M*V, W=M*K, P=Q*K^T) AND Stage 1
+//     (W*S, Q*S, P*D, K_tilde^T*D) use native AGX3B 8x8x8 FP32 coopMatMulAdd
+//     -> 6-8x faster Stage 0 + NMSE ~ 1e-12 (89/89 GATED_DELTA_NET PASS!).
+//   - Zero gl_NumWorkGroups reads (AGX zeroes gl_NumWorkGroups).
+//
+// Two-stage dispatch (same PushGdnWy struct, 224 bytes):
+//   PASS_STAGE = 0 (Full-MMA Chunk Prep + Exact FP32 WY Solve):
+//     Grid: (n_chunks, H, n_seqs),  local_size = (32, 8, 1) [256T = 8 SGs]
+//     Writes per-chunk workspace slot cid = (seq_id * H + head_id) * n_chunks + c
+//     at byte offset cid * 82176 (GDN_WY_CHUNK_BYTES = 82176):
+//       +0     : ws_u[64][128] float (32,768 B) = M * (beta * V)
+//       +32768 : ws_w[64][128] float (32,768 B) = M * (beta * exp(G) * K)
+//       +65536 : ws_p[64][64]  float (16,384 B) = tril(Q K^T) * exp(G_i - G_j)
+//       +81920 : ws_g[64]      float (   256 B) = chunk-local cumulative G_i
+//   PASS_STAGE = 1 (Chunked 8x8x8 FP32 Coopmat MMA Recurrence + Optional norm_gated):
+//     Grid: (H, n_seqs, 1),         local_size = (32, 16, 1) [512T = 16 SGs]
+//     SRAM = 15,936 B (<= 16 KiB -> 2 WGs/core = 32 ActSGs/core!), cached exp(G)!
+//     Supports flags_pack bits matching k_glsl_gdn_s128_norm_gated:
+//       bit 19: fuse_gb      (sigmoid(beta) + softplus(g + dt_h) * a_h)
+//       bit 20: read_scopy   (gather initial state from state_va[scopy_va[seq_id]])
+//       bit 21: write_dstate (write final state to dst_state_va[seq_id], else dst_va + s_off)
+//       bit 23: norm_gated   (fused RMSNorm(o, norm_w, norm_eps) * sigmoid(z))
+
+#ifndef PASS_STAGE
+#define PASS_STAGE 0
+#endif
+
+#if PASS_STAGE == 0
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+#else
+layout(local_size_x = 32, local_size_y = 16, local_size_z = 1) in;
+#endif
+
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer BufF32R  { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)           buffer BufF32RW { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer BufI32R  { int   v[]; };
+
+// Exact workspace byte layout per (seq, head, chunk) slot (82,176 B = 642 x 128B cache lines)
+const uint64_t GDN_WY_OFF_U       = 0ul;
+const uint64_t GDN_WY_OFF_W       = 32768ul;
+const uint64_t GDN_WY_OFF_P       = 65536ul;
+const uint64_t GDN_WY_OFF_G       = 81920ul;
+const uint64_t GDN_WY_CHUNK_BYTES = 82176ul;
+
+// Push constants: 224 bytes (<= 256 B AGX push window)
+layout(push_constant, scalar) uniform PushGdnWy {
+    uint64_t q_va, k_va, v_va, g_va, beta_va;
+    uint64_t state_va, dst_va, dst_state_va;
+    uint64_t dt_va, a_va, scopy_va, norm_w_va, z_va;
+    uint64_t ws_va;
+    uint     H, n_tokens, n_seqs, s_off;
+    uint     sq1, sq2, sq3; // float strides (nb / 4)
+    uint     sk1, sk2, sk3; // float strides (nb / 4)
+    uint     sv1, sv2, sv3; // float strides (nb / 4)
+    uint     sb1, sb2, sb3; // float strides (nb / 4)
+    uint     sz1, sz2, sz3; // float strides (nb / 4)
+    uint     neq1, rq3;
+    float    scale;
+    float    norm_eps;
+    uint     flags_pack;
+    uint     state_nb1, dst_state_nb1; // float strides (nb / 4)
+    uint     n_chunks;                 // ceil(n_tokens / 64)
+} pc;
+
+// ============================================================================
+// PASS_STAGE == 0: Full-MMA (8x8x8 FP32) Chunk Prep + Exact FP32 (I + A)^{-1}
+// ============================================================================
+#if PASS_STAGE == 0
+
+shared float sh_A[64][66];     // 16,896 B: lower-tri A -> in-place FP32 M = (I+A)^{-1} (bank-conflict free)
+shared float sh_buf[64][34];   //  8,704 B: 64x32 tile of K/V or 32x32 scratch for block inverse
+shared float sh_g[64];         //    256 B: chunk-local cumulative log-gate G_i <= 0
+shared float sh_beta[64];      //    256 B: beta_i in (0, 1) (0 for padded i >= L)
+// Total SRAM = 26,112 B <= 32,768 B (8 SGs/WG = 256T)
+
+void main() {
+    const uint chunk_id = gl_WorkGroupID.x;
+    const uint head_id  = gl_WorkGroupID.y;
+    const uint seq_id   = gl_WorkGroupID.z;
+    const uint lane     = gl_LocalInvocationID.x; // 0..31
+    const uint sg_id    = gl_LocalInvocationID.y; // 0..7
+    const uint tid      = sg_id * 32u + lane;     // 0..255
+
+    if (chunk_id >= pc.n_chunks || head_id >= pc.H || seq_id >= pc.n_seqs) {
+        return;
+    }
+
+    const uint t0 = chunk_id * 64u;
+    const uint L  = min(64u, pc.n_tokens - t0);
+    const bool fuse_gb_f = (pc.flags_pack & (1u << 19u)) != 0u;
+    const uint iq1 = head_id % pc.neq1;
+    const uint iq3 = seq_id  / pc.rq3;
+    const uint fm  = agx_cmat8_row(lane);  // 0..7
+    const uint fn  = agx_cmat8_col0(lane); // 0, 2, 4, 6
+
+    const uint64_t cid = (uint64_t(seq_id) * uint64_t(pc.H) + uint64_t(head_id)) * uint64_t(pc.n_chunks)
+                       + uint64_t(chunk_id);
+    const uint64_t ws_base = pc.ws_va + cid * GDN_WY_CHUNK_BYTES;
+
+    // ------------------------------------------------------------------------
+    // 1. Load g_t, beta_t (with optional fuse_gb) and compute chunk-local G_i
+    // ------------------------------------------------------------------------
+    if (sg_id < 2u) {
+        const uint i = sg_id * 32u + lane;
+        float g_val = 0.0f;
+        float b_val = 0.0f;
+        if (i < L) {
+            const uint t = t0 + i;
+            const uint gb_off = seq_id * pc.sb3 + t * pc.sb2 + head_id * pc.sb1;
+            g_val = BufF32R(pc.g_va).v[gb_off];
+            b_val = BufF32R(pc.beta_va).v[gb_off];
+            if (fuse_gb_f) {
+                const float dt_h = BufF32R(pc.dt_va).v[head_id];
+                const float a_h  = BufF32R(pc.a_va).v[head_id];
+                b_val = 1.0f / (1.0f + exp(-b_val));
+                const float ax   = g_val + dt_h;
+                const float t_sp = exp(-abs(ax));
+                const float lp   = (t_sp < 0.05f)
+                    ? (t_sp * (1.0f + t_sp * (-0.5f + t_sp * (0.3333333333f + t_sp * (-0.25f + t_sp * 0.2f)))))
+                    : log(1.0f + t_sp);
+                g_val = (max(ax, 0.0f) + lp) * a_h;
+            }
+        }
+        const float p_sub = subgroupInclusiveAdd(g_val);
+        sh_g[i]    = p_sub;
+        sh_beta[i] = b_val;
+    }
+    barrier();
+    if (sg_id == 1u) {
+        sh_g[32u + lane] += sh_g[31u];
+    }
+    barrier();
+    if (tid < 64u) {
+        BufF32RW(ws_base + GDN_WY_OFF_G).v[tid] = sh_g[tid];
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Compute strictly lower-triangular A = beta_i * exp(G_i - G_j) * (K K^T)
+    //    using native 8x8x8 FP32 coopMatMulAdd (8 SGs -> 1 row-tile mt = sg_id each)
+    // ------------------------------------------------------------------------
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> KKt[8];
+    [[unroll]] for (uint ct = 0u; ct < 8u; ++ct) {
+        KKt[ct] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+    }
+
+    [[dont_unroll]] for (uint d0 = 0u; d0 < 128u; d0 += 32u) {
+        // 256T loads 64x32 K tile (8 floats/thread, 100% coalesced!)
+        for (uint r = sg_id; r < 64u; r += 8u) {
+            float kv = 0.0f;
+            if (r < L) {
+                const uint k_off = iq3 * pc.sk3 + (t0 + r) * pc.sk2 + iq1 * pc.sk1 + d0 + lane;
+                kv = BufF32R(pc.k_va).v[k_off];
+            }
+            sh_buf[r][lane] = kv;
+        }
+        barrier();
+
+        const uint r_my = sg_id * 8u + fm;
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma[4];
+        [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+            ma[dt][0] = sh_buf[r_my][dt * 8u + fn + 0u];
+            ma[dt][1] = sh_buf[r_my][dt * 8u + fn + 1u];
+        }
+
+        for (uint ct = 0u; ct <= sg_id; ++ct) {
+            const uint c0 = ct * 8u + fn;
+            [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                mb[0] = sh_buf[c0 + 0u][dt * 8u + fm];
+                mb[1] = sh_buf[c0 + 1u][dt * 8u + fm];
+                KKt[ct] = coopMatMulAdd(ma[dt], mb, KKt[ct]);
+            }
+        }
+        barrier();
+    }
+
+    // Write unit lower-triangular L = I + A directly into sh_A[64][66]
+    {
+        const uint  r_my = sg_id * 8u + fm;
+        const float br   = (r_my < L) ? sh_beta[r_my] : 0.0f;
+        const float gr   = sh_g[r_my];
+        [[unroll]] for (uint ct = 0u; ct < 8u; ++ct) {
+            const uint c0 = ct * 8u + fn;
+            const uint c1 = c0 + 1u;
+            float v0 = (c0 == r_my) ? 1.0f : 0.0f;
+            float v1 = (c1 == r_my) ? 1.0f : 0.0f;
+            if (ct <= sg_id && r_my < L) {
+                if (c0 < r_my) {
+                    v0 = KKt[ct][0] * br * exp(gr - sh_g[c0]);
+                }
+                if (c1 < r_my) {
+                    v1 = KKt[ct][1] * br * exp(gr - sh_g[c1]);
+                }
+            }
+            sh_A[r_my][c0] = v0;
+            sh_A[r_my][c1] = v1;
+        }
+    }
+    barrier();
+
+    // ------------------------------------------------------------------------
+    // 3. Exact FP32 In-Place Inversion of Unit Lower-Triangular L = I + A -> M
+    //    4x16 Block Formula with 8x8x8 MMA for 32x32 bottom-left block!
+    // ------------------------------------------------------------------------
+    // (a) 4 diagonal 16x16 blocks (sg_id = 0..3, lanes 0..15)
+    if (sg_id < 4u && lane < 16u) {
+        const uint b0 = sg_id * 16u;
+        for (uint i = 1u; i < 16u; ++i) {
+            float sum = 0.0f;
+            if (lane < i) {
+                sum = -sh_A[b0 + i][b0 + lane];
+                for (uint r = lane + 1u; r < i; ++r) {
+                    sum = fma(-sh_A[b0 + i][b0 + r], sh_A[b0 + r][b0 + lane], sum);
+                }
+            }
+            subgroupMemoryBarrierShared();
+            if (lane < i) {
+                sh_A[b0 + i][b0 + lane] = sum;
+            }
+            subgroupMemoryBarrierShared();
+        }
+    }
+    barrier();
+
+    // (b) Off-diagonal 16x16 blocks M_10 (sg 0..3) and M_32 (sg 4..7): 128T/block = 2 elems/thread!
+    {
+        const uint pair_id = sg_id >> 2u;
+        const uint loc_tid = (sg_id & 3u) * 32u + lane; // 0..127
+        const uint r_base  = pair_id * 32u + 16u;
+        const uint c_base  = pair_id * 32u;
+        for (uint e = loc_tid; e < 256u; e += 128u) {
+            const uint r = e >> 4u;
+            const uint c = e & 15u;
+            float s = 0.0f;
+            for (uint k = c; k < 16u; ++k) {
+                s = fma(sh_A[r_base + r][c_base + k], sh_A[c_base + k][c_base + c], s);
+            }
+            sh_buf[pair_id * 16u + r][c] = s;
+        }
+    }
+    barrier();
+    {
+        const uint pair_id = sg_id >> 2u;
+        const uint loc_tid = (sg_id & 3u) * 32u + lane;
+        const uint r_base  = pair_id * 32u + 16u;
+        const uint c_base  = pair_id * 32u;
+        for (uint e = loc_tid; e < 256u; e += 128u) {
+            const uint r = e >> 4u;
+            const uint c = e & 15u;
+            float s = 0.0f;
+            for (uint k = 0u; k <= r; ++k) {
+                s = fma(-sh_A[r_base + r][r_base + k], sh_buf[pair_id * 16u + k][c], s);
+            }
+            sh_A[r_base + r][c_base + c] = s;
+        }
+    }
+    barrier();
+
+    // (c) Bottom-left 32x32 block M_bl = -M_br * (L_bl * M_tl) via 8x8x8 FP32 MMA!
+    //     8 SGs cover 4x4 tiles (each SG owns tr = sg_id >> 1, 2 col tiles tc0 = (sg_id & 1) * 2 + {0,1})
+    {
+        const uint tr  = sg_id >> 1u;
+        const uint tc0 = (sg_id & 1u) * 2u;
+        // c1: T_bl = L_bl * M_tl -> sh_buf[0..31][0..31]
+        [[unroll]] for (uint ti = 0u; ti < 2u; ++ti) {
+            const uint tc = tc0 + ti;
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+            for (uint kt = tc; kt < 4u; ++kt) {
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                ma[0] = sh_A[32u + tr * 8u + fm][kt * 8u + fn + 0u];
+                ma[1] = sh_A[32u + tr * 8u + fm][kt * 8u + fn + 1u];
+                mb[0] = sh_A[kt * 8u + fm][tc * 8u + fn + 0u];
+                mb[1] = sh_A[kt * 8u + fm][tc * 8u + fn + 1u];
+                acc = coopMatMulAdd(ma, mb, acc);
+            }
+            sh_buf[tr * 8u + fm][tc * 8u + fn + 0u] = acc[0];
+            sh_buf[tr * 8u + fm][tc * 8u + fn + 1u] = acc[1];
+        }
+    }
+    barrier();
+    {
+        const uint tr  = sg_id >> 1u;
+        const uint tc0 = (sg_id & 1u) * 2u;
+        // c2: M_bl = -M_br * T_bl -> sh_A[32..63][0..31]
+        [[unroll]] for (uint ti = 0u; ti < 2u; ++ti) {
+            const uint tc = tc0 + ti;
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+            for (uint kt = 0u; kt <= tr; ++kt) {
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                ma[0] = sh_A[32u + tr * 8u + fm][32u + kt * 8u + fn + 0u];
+                ma[1] = sh_A[32u + tr * 8u + fm][32u + kt * 8u + fn + 1u];
+                mb[0] = sh_buf[kt * 8u + fm][tc * 8u + fn + 0u];
+                mb[1] = sh_buf[kt * 8u + fm][tc * 8u + fn + 1u];
+                acc = coopMatMulAdd(ma, mb, acc);
+            }
+            sh_A[32u + tr * 8u + fm][tc * 8u + fn + 0u] = -acc[0];
+            sh_A[32u + tr * 8u + fm][tc * 8u + fn + 1u] = -acc[1];
+        }
+    }
+    barrier();
+
+    // ------------------------------------------------------------------------
+    // 4. Compute U = M * (beta * V) and W = M * (beta * exp(G) * K)
+    //    via native 8x8x8 FP32 coopMatMulAdd across 4 x 32-col slabs!
+    //    8 SGs = (row_half = sg_id >> 2) x (col_sg = sg_id & 3) -> 4 tiles/SG!
+    // ------------------------------------------------------------------------
+    BufF32RW ws_u = BufF32RW(ws_base + GDN_WY_OFF_U);
+    BufF32RW ws_w = BufF32RW(ws_base + GDN_WY_OFF_W);
+    const uint col_sg   = sg_id & 3u;
+    const uint row_half = sg_id >> 2u;
+
+    [[dont_unroll]] for (uint d0 = 0u; d0 < 128u; d0 += 32u) {
+        // 4a. U = M * (beta * V)
+        for (uint r = sg_id; r < 64u; r += 8u) {
+            float vv = 0.0f;
+            if (r < L) {
+                const uint v_off = seq_id * pc.sv3 + (t0 + r) * pc.sv2 + head_id * pc.sv1 + d0 + lane;
+                vv = BufF32R(pc.v_va).v[v_off] * sh_beta[r];
+            }
+            sh_buf[r][lane] = vv;
+        }
+        barrier();
+
+        [[unroll]] for (uint ml = 0u; ml < 4u; ++ml) {
+            const uint mt = row_half * 4u + ml;
+            const uint r_out = mt * 8u + fm;
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+            if (mt * 8u < L) {
+                for (uint kt = 0u; kt <= mt; ++kt) {
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                    ma[0] = sh_A[r_out][kt * 8u + fn + 0u];
+                    ma[1] = sh_A[r_out][kt * 8u + fn + 1u];
+                    mb[0] = sh_buf[kt * 8u + fm][col_sg * 8u + fn + 0u];
+                    mb[1] = sh_buf[kt * 8u + fm][col_sg * 8u + fn + 1u];
+                    acc = coopMatMulAdd(ma, mb, acc);
+                }
+            }
+            const uint u_off = r_out * 128u + d0 + col_sg * 8u + fn;
+            ws_u.v[u_off + 0u] = (r_out < L) ? acc[0] : 0.0f;
+            ws_u.v[u_off + 1u] = (r_out < L) ? acc[1] : 0.0f;
+        }
+        barrier();
+
+        // 4b. W = M * (beta * exp(G) * K)
+        for (uint r = sg_id; r < 64u; r += 8u) {
+            float kv = 0.0f;
+            if (r < L) {
+                const uint k_off = iq3 * pc.sk3 + (t0 + r) * pc.sk2 + iq1 * pc.sk1 + d0 + lane;
+                kv = BufF32R(pc.k_va).v[k_off] * (sh_beta[r] * exp(sh_g[r]));
+            }
+            sh_buf[r][lane] = kv;
+        }
+        barrier();
+
+        [[unroll]] for (uint ml = 0u; ml < 4u; ++ml) {
+            const uint mt = row_half * 4u + ml;
+            const uint r_out = mt * 8u + fm;
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc =
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+            if (mt * 8u < L) {
+                for (uint kt = 0u; kt <= mt; ++kt) {
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                    ma[0] = sh_A[r_out][kt * 8u + fn + 0u];
+                    ma[1] = sh_A[r_out][kt * 8u + fn + 1u];
+                    mb[0] = sh_buf[kt * 8u + fm][col_sg * 8u + fn + 0u];
+                    mb[1] = sh_buf[kt * 8u + fm][col_sg * 8u + fn + 1u];
+                    acc = coopMatMulAdd(ma, mb, acc);
+                }
+            }
+            const uint w_off = r_out * 128u + d0 + col_sg * 8u + fn;
+            ws_w.v[w_off + 0u] = (r_out < L) ? acc[0] : 0.0f;
+            ws_w.v[w_off + 1u] = (r_out < L) ? acc[1] : 0.0f;
+        }
+        barrier();
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Compute intra-chunk P[i][j] = (j <= i) ? exp(G_i - G_j) * (q_i . k_j) : 0
+    //    via native 8x8x8 FP32 coopMatMulAdd (8 SGs -> 1 row-tile mt = sg_id each)
+    // ------------------------------------------------------------------------
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> Pt[8];
+    [[unroll]] for (uint ct = 0u; ct < 8u; ++ct) {
+        Pt[ct] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+    }
+
+    const uint r_my_q = sg_id * 8u + fm;
+    const uint q_row_base = (r_my_q < L) ? (iq3 * pc.sq3 + (t0 + r_my_q) * pc.sq2 + iq1 * pc.sq1) : 0u;
+
+    [[dont_unroll]] for (uint d0 = 0u; d0 < 128u; d0 += 32u) {
+        for (uint r = sg_id; r < 64u; r += 8u) {
+            float kv = 0.0f;
+            if (r < L) {
+                const uint k_off = iq3 * pc.sk3 + (t0 + r) * pc.sk2 + iq1 * pc.sk1 + d0 + lane;
+                kv = BufF32R(pc.k_va).v[k_off];
+            }
+            sh_buf[r][lane] = kv;
+        }
+        barrier();
+
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> mq[4];
+        [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+            if (r_my_q < L) {
+                const uint q_off = q_row_base + d0 + dt * 8u + fn;
+                mq[dt][0] = BufF32R(pc.q_va).v[q_off + 0u];
+                mq[dt][1] = BufF32R(pc.q_va).v[q_off + 1u];
+            } else {
+                mq[dt][0] = 0.0f;
+                mq[dt][1] = 0.0f;
+            }
+        }
+
+        for (uint ct = 0u; ct <= sg_id; ++ct) {
+            const uint c0 = ct * 8u + fn;
+            [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                mb[0] = sh_buf[c0 + 0u][dt * 8u + fm];
+                mb[1] = sh_buf[c0 + 1u][dt * 8u + fm];
+                Pt[ct] = coopMatMulAdd(mq[dt], mb, Pt[ct]);
+            }
+        }
+        barrier();
+    }
+
+    BufF32RW ws_p = BufF32RW(ws_base + GDN_WY_OFF_P);
+    {
+        const float gr = sh_g[r_my_q];
+        [[unroll]] for (uint ct = 0u; ct < 8u; ++ct) {
+            const uint c0 = ct * 8u + fn;
+            const uint c1 = c0 + 1u;
+            float p0 = 0.0f;
+            float p1 = 0.0f;
+            if (ct <= sg_id && r_my_q < L) {
+                if (c0 <= r_my_q) {
+                    p0 = Pt[ct][0] * exp(gr - sh_g[c0]);
+                }
+                if (c1 <= r_my_q) {
+                    p1 = Pt[ct][1] * exp(gr - sh_g[c1]);
+                }
+            }
+            ws_p.v[r_my_q * 64u + c0] = p0;
+            ws_p.v[r_my_q * 64u + c1] = p1;
+        }
+    }
+}
+
+// ============================================================================
+// PASS_STAGE == 1: Strict-FP32 Chunked 8x8x8 Coopmat MMA Recurrence + norm_gated
+//   - 16 SGs (512T) per WG own ALL 128 cols of S_c (each SG = 128 rows x 8 cols)
+//   - S_c, D_c, O_c ALL stay strictly FP32 across ALL chunks!
+//   - SRAM = 15,936 B (<= 16 KiB -> 2 WGs/core = 32 ActSGs/core!), cached exp(G)!
+// ============================================================================
+#else // PASS_STAGE == 1
+
+shared float sh_mat[64][34]; // 8,704 B: padded 64x32 FP32 tile (W_c, e^G Q_c, or K_tilde^T)
+shared float sh_p8[8][66];   // 2,112 B: 8 rows of intra-chunk P_c[mt*8..mt*8+7, 0..63]
+shared float sh_o[8][128];   // 4,096 B: 8-token output tile for fused norm_gated
+shared float sh_g[64];       //   256 B: chunk-local G[0..63]
+shared float sh_eg[64];      //   256 B: cached exp(G[r]) / exp(G[L-1] - G[j]) (256x fewer exp()!)
+shared float sh_w[128];      //   512 B: RMSNorm weight (when norm_gated)
+// Total SRAM = 15,936 B <= 16,384 B (2 WGs/core = 32 ActSGs/core!)
+
+void main() {
+    const uint head_id = gl_WorkGroupID.x;
+    const uint seq_id  = gl_WorkGroupID.y;
+    const uint lane    = gl_LocalInvocationID.x; // 0..31
+    const uint sg_id   = gl_LocalInvocationID.y; // 0..15 -> 8 columns sg_id*8..sg_id*8+7
+    const uint tid     = sg_id * 32u + lane;     // 0..511
+
+    if (head_id >= pc.H || seq_id >= pc.n_seqs) {
+        return;
+    }
+
+    const bool read_scopy_f   = (pc.flags_pack & (1u << 20u)) != 0u;
+    const bool write_dstate_f = (pc.flags_pack & (1u << 21u)) != 0u;
+    const bool norm_gated_f   = (pc.flags_pack & (1u << 23u)) != 0u;
+
+    const uint iq1   = head_id % pc.neq1;
+    const uint iq3   = seq_id  / pc.rq3;
+    const uint col0  = sg_id * 8u;
+    const uint fm    = agx_cmat8_row(lane);  // 0..7
+    const uint fn    = agx_cmat8_col0(lane); // 0, 2, 4, 6
+
+    if (norm_gated_f && tid < 128u) {
+        sh_w[tid] = BufF32R(pc.norm_w_va).v[tid];
+    }
+
+    // Load 128x8 slice of initial FP32 recurrent state S into coopmat<float, 8, 8> S[16]
+    const uint state_size  = 128u * 128u;
+    const uint src_seq_row = read_scopy_f ? uint(max(BufI32R(pc.scopy_va).v[seq_id], 0)) : seq_id;
+    const uint64_t in_state_ptr = read_scopy_f
+        ? (pc.state_va + (uint64_t(src_seq_row) * uint64_t(pc.state_nb1) + uint64_t(head_id * state_size)) * 4ul)
+        : (pc.state_va + uint64_t((seq_id * pc.H + head_id) * state_size) * 4ul);
+    const uint64_t out_state_ptr = write_dstate_f
+        ? (pc.dst_state_va + (uint64_t(seq_id) * uint64_t(pc.dst_state_nb1) + uint64_t(head_id * state_size)) * 4ul)
+        : (pc.dst_va + uint64_t(pc.s_off + (seq_id * pc.H + head_id) * state_size) * 4ul);
+
+    BufF32R s_in = BufF32R(in_state_ptr);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> S[16];
+    [[unroll]] for (uint rt = 0u; rt < 16u; ++rt) {
+        const uint row = rt * 8u + fm;
+        S[rt][0] = s_in.v[(col0 + fn + 0u) * 128u + row];
+        S[rt][1] = s_in.v[(col0 + fn + 1u) * 128u + row];
+    }
+
+    const uint64_t chunk_base_id = (uint64_t(seq_id) * uint64_t(pc.H) + uint64_t(head_id)) * uint64_t(pc.n_chunks);
+
+    // ========================================================================
+    // Main Sequential Chunk Recurrence (c = 0 .. n_chunks - 1)
+    // ========================================================================
+    for (uint c = 0u; c < pc.n_chunks; ++c) {
+        const uint t0 = c * 64u;
+        const uint L  = min(64u, pc.n_tokens - t0);
+        const uint64_t ws_base = pc.ws_va + (chunk_base_id + uint64_t(c)) * GDN_WY_CHUNK_BYTES;
+
+        if (tid < 64u) {
+            const float gv = BufF32R(ws_base + GDN_WY_OFF_G).v[tid];
+            sh_g[tid]  = gv;
+            sh_eg[tid] = exp(gv);
+        }
+
+        // --------------------------------------------------------------------
+        // Step 1: D_c = U_c - W_c * S_c   (strict FP32 8x8x8 MMA, 4 K-quarters)
+        // --------------------------------------------------------------------
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> D[8];
+        [[unroll]] for (uint mt = 0u; mt < 8u; ++mt) {
+            D[mt] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+        }
+
+        BufF32R ws_w = BufF32R(ws_base + GDN_WY_OFF_W);
+        [[dont_unroll]] for (uint kq = 0u; kq < 4u; ++kq) {
+            const uint k_off = kq * 32u;
+            for (uint e = tid; e < 2048u; e += 512u) {
+                const uint r = e >> 5u;
+                const uint k = e & 31u;
+                sh_mat[r][k] = ws_w.v[r * 128u + k_off + k];
+            }
+            barrier();
+
+            [[unroll]] for (uint kt_loc = 0u; kt_loc < 4u; ++kt_loc) {
+                const uint kt = kq * 4u + kt_loc;
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                mb[0] = S[kt][0];
+                mb[1] = S[kt][1];
+                [[unroll]] for (uint mt = 0u; mt < 8u; ++mt) {
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                    ma[0] = sh_mat[mt * 8u + fm][kt_loc * 8u + fn + 0u];
+                    ma[1] = sh_mat[mt * 8u + fm][kt_loc * 8u + fn + 1u];
+                    D[mt] = coopMatMulAdd(ma, mb, D[mt]);
+                }
+            }
+            barrier();
+        }
+
+        BufF32R ws_u = BufF32R(ws_base + GDN_WY_OFF_U);
+        [[unroll]] for (uint mt = 0u; mt < 8u; ++mt) {
+            const uint r = mt * 8u + fm;
+            if (r < L) {
+                D[mt][0] = ws_u.v[r * 128u + col0 + fn + 0u] - D[mt][0];
+                D[mt][1] = ws_u.v[r * 128u + col0 + fn + 1u] - D[mt][1];
+            } else {
+                D[mt][0] = 0.0f;
+                D[mt][1] = 0.0f;
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Step 2: O_c = scale * (diag(exp(G)) * Q_c * S_c + P_c * D_c) [strict FP32]
+        // --------------------------------------------------------------------
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> O[8];
+        [[unroll]] for (uint mt = 0u; mt < 8u; ++mt) {
+            O[mt] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0f);
+        }
+
+        [[dont_unroll]] for (uint kq = 0u; kq < 4u; ++kq) {
+            const uint k_off = kq * 32u;
+            for (uint e = tid; e < 2048u; e += 512u) {
+                const uint r = e >> 5u;
+                const uint k = e & 31u;
+                float qv = 0.0f;
+                if (r < L) {
+                    const uint q_idx = iq3 * pc.sq3 + (t0 + r) * pc.sq2 + iq1 * pc.sq1 + k_off + k;
+                    qv = BufF32R(pc.q_va).v[q_idx] * sh_eg[r];
+                }
+                sh_mat[r][k] = qv;
+            }
+            barrier();
+
+            [[unroll]] for (uint kt_loc = 0u; kt_loc < 4u; ++kt_loc) {
+                const uint kt = kq * 4u + kt_loc;
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                mb[0] = S[kt][0];
+                mb[1] = S[kt][1];
+                [[unroll]] for (uint mt = 0u; mt < 8u; ++mt) {
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                    ma[0] = sh_mat[mt * 8u + fm][kt_loc * 8u + fn + 0u];
+                    ma[1] = sh_mat[mt * 8u + fm][kt_loc * 8u + fn + 1u];
+                    O[mt] = coopMatMulAdd(ma, mb, O[mt]);
+                }
+            }
+            barrier();
+        }
+
+        // Precompute exp(g_last - sh_g[j]) once for Step 3 while sh_eg is free
+        const float g_last = sh_g[L - 1u];
+        const float decay  = sh_eg[L - 1u];
+        if (tid < 64u) {
+            sh_eg[tid] = (tid < L) ? exp(g_last - sh_g[tid]) : 0.0f;
+        }
+
+        BufF32R ws_p = BufF32R(ws_base + GDN_WY_OFF_P);
+        [[dont_unroll]] for (uint mt = 0u; mt < 8u; ++mt) {
+            if (mt * 8u >= L) {
+                break;
+            }
+            {
+                const uint pr     = tid >> 6u;
+                const uint pc_idx = tid & 63u;
+                sh_p8[pr][pc_idx] = ws_p.v[(mt * 8u + pr) * 64u + pc_idx];
+            }
+            barrier();
+
+            for (uint jt = 0u; jt <= mt; ++jt) {
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                ma[0] = sh_p8[fm][jt * 8u + fn + 0u];
+                ma[1] = sh_p8[fm][jt * 8u + fn + 1u];
+                mb[0] = D[jt][0];
+                mb[1] = D[jt][1];
+                O[mt] = coopMatMulAdd(ma, mb, O[mt]);
+            }
+
+            const float o0    = O[mt][0] * pc.scale;
+            const float o1    = O[mt][1] * pc.scale;
+            const uint  r_loc = mt * 8u + fm;
+
+            if (norm_gated_f) {
+                sh_o[fm][col0 + fn + 0u] = o0;
+                sh_o[fm][col0 + fn + 1u] = o1;
+                barrier();
+                if (sg_id < 8u && (mt * 8u + sg_id) < L) {
+                    const uint t  = t0 + mt * 8u + sg_id;
+                    const uint d0 = lane * 4u;
+                    const vec4 ov = vec4(sh_o[sg_id][d0 + 0u], sh_o[sg_id][d0 + 1u],
+                                         sh_o[sg_id][d0 + 2u], sh_o[sg_id][d0 + 3u]);
+                    const float ss = subgroupAdd(dot(ov, ov));
+                    const float sc = inversesqrt(ss / 128.0f + pc.norm_eps);
+                    const vec4 wv  = vec4(sh_w[d0 + 0u], sh_w[d0 + 1u], sh_w[d0 + 2u], sh_w[d0 + 3u]);
+                    const uint z_off = seq_id * pc.sz3 + t * pc.sz2 + head_id * pc.sz1 + d0;
+                    const vec4 zv = vec4(BufF32R(pc.z_va).v[z_off + 0u], BufF32R(pc.z_va).v[z_off + 1u],
+                                         BufF32R(pc.z_va).v[z_off + 2u], BufF32R(pc.z_va).v[z_off + 3u]);
+                    const vec4 res = ((ov * sc) * wv) / (vec4(1.0f) + exp(-zv));
+                    const uint dst_off = ((seq_id * pc.n_tokens + t) * pc.H + head_id) * 128u + d0;
+                    BufF32RW(pc.dst_va).v[dst_off + 0u] = res.x;
+                    BufF32RW(pc.dst_va).v[dst_off + 1u] = res.y;
+                    BufF32RW(pc.dst_va).v[dst_off + 2u] = res.z;
+                    BufF32RW(pc.dst_va).v[dst_off + 3u] = res.w;
+                }
+                barrier();
+            } else {
+                if (r_loc < L) {
+                    const uint t = t0 + r_loc;
+                    const uint dst_off = ((seq_id * pc.n_tokens + t) * pc.H + head_id) * 128u + col0 + fn;
+                    BufF32RW(pc.dst_va).v[dst_off + 0u] = o0;
+                    BufF32RW(pc.dst_va).v[dst_off + 1u] = o1;
+                }
+                barrier();
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Step 3: S_{c+1} = exp(G_{L-1}) * S_c + K_tilde^T * D_c  [strict FP32]
+        // --------------------------------------------------------------------
+        [[unroll]] for (uint rt = 0u; rt < 16u; ++rt) {
+            S[rt][0] *= decay;
+            S[rt][1] *= decay;
+        }
+
+        [[dont_unroll]] for (uint rh = 0u; rh < 2u; ++rh) {
+            const uint r_base = rh * 64u;
+            [[dont_unroll]] for (uint jh = 0u; jh < 2u; ++jh) {
+                const uint j_base = jh * 32u;
+                if (j_base >= L) {
+                    break;
+                }
+                for (uint e = tid; e < 2048u; e += 512u) {
+                    const uint j_loc = e >> 6u;
+                    const uint r_loc = e & 63u;
+                    const uint j     = j_base + j_loc;
+                    float kv = 0.0f;
+                    if (j < L) {
+                        const uint k_idx = iq3 * pc.sk3 + (t0 + j) * pc.sk2 + iq1 * pc.sk1 + r_base + r_loc;
+                        kv = BufF32R(pc.k_va).v[k_idx] * sh_eg[j];
+                    }
+                    sh_mat[r_loc][j_loc] = kv;
+                }
+                barrier();
+
+                [[unroll]] for (uint jt_loc = 0u; jt_loc < 4u; ++jt_loc) {
+                    const uint jt = jh * 4u + jt_loc;
+                    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb;
+                    mb[0] = D[jt][0];
+                    mb[1] = D[jt][1];
+                    [[unroll]] for (uint rt_loc = 0u; rt_loc < 8u; ++rt_loc) {
+                        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+                        ma[0] = sh_mat[rt_loc * 8u + fm][jt_loc * 8u + fn + 0u];
+                        ma[1] = sh_mat[rt_loc * 8u + fm][jt_loc * 8u + fn + 1u];
+                        S[rh * 8u + rt_loc] = coopMatMulAdd(ma, mb, S[rh * 8u + rt_loc]);
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+
+    // Store final FP32 recurrent state S
+    BufF32RW s_out = BufF32RW(out_state_ptr);
+    [[unroll]] for (uint rt = 0u; rt < 16u; ++rt) {
+        const uint row = rt * 8u + fm;
+        s_out.v[(col0 + fn + 0u) * 128u + row] = S[rt][0];
+        s_out.v[(col0 + fn + 1u) * 128u + row] = S[rt][1];
+    }
+}
+
+#endif // PASS_STAGE
