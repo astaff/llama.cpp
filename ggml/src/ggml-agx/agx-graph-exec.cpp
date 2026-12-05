@@ -228,6 +228,13 @@ enum agx_exec_kind : uint8_t {
     ITEM_CTRL_UP_MIX,
     ITEM_ROW_REDUCE,
     ITEM_BIN_OP,
+    ITEM_UNARY_OP,
+    ITEM_DSV4_HC_POST,
+    ITEM_GATED_DELTA_NET,
+    ITEM_GDN_S128,
+    ITEM_GDN_CONV_PREP,
+    ITEM_LIGHTNING_INDEXER,
+    ITEM_TOP_K_MASK,
     ITEM_MIX_ATTN,
     ITEM_MOE_WSUM,
     ITEM_SSM_CONV,
@@ -244,6 +251,17 @@ enum agx_exec_kind : uint8_t {
     ITEM_FLASH_ATTN,
     ITEM_GEMM_REDIRECT,
     ITEM_SET_ROWS_BATCH,
+    // Wave 4 Pillar 2 General 32-ActSG Fusions
+    ITEM_HC_POST_NORM,
+    ITEM_GEMM_EPILOGUE,
+    ITEM_ROUTER_GEMM_TOP8,
+    ITEM_SHEXP_GU_SILU,
+    ITEM_SHEXP_DOWN_GATED,
+    ITEM_QSA_PREP,
+    // Wave 5 Pillar 3 Compute-Roofline Long-Context Prefill
+    ITEM_GDN_WY,
+    ITEM_QSA_INDEX_SELECT,
+    ITEM_FA_D256_SPARSE,
 };
 
 struct agx_dspark_w4_item_args {
@@ -266,12 +284,12 @@ struct agx_exec_item {
     uint32_t             nodes_covered      = 1;
     agx_va_range         reads[12]          = {};
     uint8_t              n_reads            = 0;
-    agx_va_range         writes[4]          = {};
+    agx_va_range         writes[6]          = {};
     uint8_t              n_writes           = 0;
     bool                 uses_moe_scratch   = false;
     bool                 uses_attn_scratch  = false;
     bool                 uses_alias_scratch = false;
-    alignas(8) uint8_t   push[160]          = {};
+    alignas(8) uint8_t   push[256]          = {};
     uint32_t             push_bytes         = 0;
     uint64_t             va0 = 0, va1 = 0;
     uint32_t             u0 = 0, u1 = 0;
@@ -289,11 +307,11 @@ struct agx_exec_item {
         if (r.beg < r.end && n_reads < 12u) reads[n_reads++] = r;
     }
     void add_write(agx_va_range w) {
-        if (w.beg < w.end && n_writes < 4u) writes[n_writes++] = w;
+        if (w.beg < w.end && n_writes < 6u) writes[n_writes++] = w;
     }
     template <typename T>
     void set_push(const T & p) {
-        static_assert(sizeof(T) <= sizeof(push), "push payload exceeds 160B");
+        static_assert(sizeof(T) <= sizeof(push), "push payload exceeds 256B");
         std::memcpy(push, &p, sizeof(T));
         push_bytes = (uint32_t) sizeof(T);
     }
@@ -704,6 +722,28 @@ struct agx_graph_exec_state {
     const agx_kernel * k_router_topk_norm    = nullptr;
     const agx_kernel * k_rel_bias_gather[4][2] = {};
     const agx_kernel * k_fa_mask_bounds      = nullptr;
+    const agx_kernel * k_dsv4_hc_pre         = nullptr;
+    const agx_kernel * k_dsv4_hc_post        = nullptr;
+    const agx_kernel * k_gated_delta_net     = nullptr;
+    const agx_kernel * k_gdn_s128_norm_gated[2]  = { nullptr, nullptr };
+    const agx_kernel * k_gdn_conv_prep       = nullptr;
+    const agx_kernel * k_lightning_indexer   = nullptr;
+    const agx_kernel * k_top_k_mask          = nullptr;
+    const agx_kernel * k_topk_radix          = nullptr;
+    const agx_kernel * k_topk_argmax_par     = nullptr;
+    // Wave 4 Pillar 2 General 32-ActSG Fusions
+    const agx_kernel * k_hc_post_norm[3]         = { nullptr, nullptr, nullptr };
+    const agx_kernel * k_router_gemm_top8_grp[3] = { nullptr, nullptr, nullptr };
+    const agx_kernel * k_shexp_gu_silu[5]        = { nullptr, nullptr, nullptr, nullptr, nullptr };
+    const agx_kernel * k_shexp_down_gated[5]     = { nullptr, nullptr, nullptr, nullptr, nullptr };
+    const agx_kernel * k_qsa_prep            = nullptr;
+    // Wave 5 Pillar 3 Compute-Roofline Long-Context Prefill
+    const agx_kernel * k_gdn_wy[2]           = { nullptr, nullptr };
+    const agx_kernel * k_lightning_indexer_mma = nullptr;
+    const agx_kernel * k_qsa_index_select    = nullptr;
+    // Vision / General Ops (lazy-compiled on first use)
+    const agx_kernel * k_im2col              = nullptr;
+    const agx_kernel * k_upscale             = nullptr;
 
     agx_ptr_count_map           use_map;
     agx_ptr_node_map            first_use;
@@ -737,6 +777,13 @@ struct agx_graph_exec_state {
     size_t                      ctrl_pipe_cap_B = 0;
     agx_bo *                    ctrl_gate_bo   = nullptr;
     size_t                      ctrl_gate_cap_B = 0;
+    agx_bo *                    rtr_cnt_bo     = nullptr; // 4 KiB SLC-pinned zeroed self-resetting router atomic counters (32 x 128B)
+    agx_bo *                    rtr_io_bo      = nullptr; // 128 KiB SLC-pinned rotating router internal logits/ids/weights (8 x 16 KiB)
+    agx_bo *                    topk_par_bo    = nullptr; // 128 KiB SLC-pinned zeroed multi-WG parallel ARGMAX/TOP_K scratch + counters
+    agx_bo *                    gdn_wy_ws_bo   = nullptr; // Wave 5 Chunked WY-GDN workspace BO
+    size_t                      gdn_wy_ws_cap_B = 0;
+    agx_bo *                    qsa_idx_bo     = nullptr; // Wave 5 Compact QSA sparse index BO
+    size_t                      qsa_idx_cap_B  = 0;
     AgxPingPongPool<2>          pp_ping_pong;
     agx_graph_exec_stats        stats          = {};
     int64_t                     max_batch_tokens = 0;
@@ -774,10 +821,10 @@ static agx_graph_exec_state * get_exec_state(agx_backend_context * ctx) {
         st->k_row_reduce           = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_row_reduce",           k_glsl_row_reduce,           opts);
         st->k_softmax              = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_softmax",              k_glsl_softmax,              opts);
         st->k_get_rows             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_get_rows",             k_glsl_get_rows,             opts);
-        st->k_set_rows             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_set_rows_w11",         k_glsl_set_rows,             opts);
+        st->k_set_rows             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_set_rows_w12",         k_glsl_set_rows,             opts);
         st->k_concat_pad           = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_concat_pad",           k_glsl_concat_pad,           opts);
         st->k_ssm_conv             = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_ssm_conv",             k_glsl_ssm_conv,             opts);
-        st->k_rope                 = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_rope",                 k_glsl_rope,                 opts);
+        st->k_rope                 = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_rope_v2",              k_glsl_rope,                 opts);
         st->k_topk_argsort         = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_topk_argsort",         k_glsl_topk_argsort,         opts);
         st->k_glu                  = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_glu",                  k_glsl_glu,                  opts);
         st->k_add_id               = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_add_id",               k_glsl_add_id,               opts);
@@ -1040,6 +1087,7 @@ bool agx_supports_op(const agx_drm_device * dev, const struct ggml_tensor * op) 
                    s0->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
 
         case GGML_OP_FILL:
+            return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16;
         case GGML_OP_ARANGE:
             return op->type == GGML_TYPE_F32;
 
@@ -1089,7 +1137,10 @@ bool agx_supports_op(const agx_drm_device * dev, const struct ggml_tensor * op) 
             return s0 && s1 && s1->type == GGML_TYPE_I32 &&
                    (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_I32 && s0->type == GGML_TYPE_I32)) &&
                    (s0->type == GGML_TYPE_F32 || s0->type == GGML_TYPE_F16 ||
-                    s0->type == GGML_TYPE_BF16 || s0->type == GGML_TYPE_Q8_0 || s0->type == GGML_TYPE_I32) &&
+                    s0->type == GGML_TYPE_BF16 || s0->type == GGML_TYPE_Q8_0 ||
+                    s0->type == GGML_TYPE_Q4_0 || s0->type == GGML_TYPE_Q4_K ||
+                    s0->type == GGML_TYPE_I32) &&
+                   !(agx_tensor_is_repacked(s0) && (s0->type == GGML_TYPE_Q4_0 || s0->type == GGML_TYPE_Q4_K)) &&
                    s0->nb[0] == ggml_type_size(s0->type) && op->nb[0] == ggml_type_size(op->type);
 
         case GGML_OP_SET_ROWS:
@@ -1114,19 +1165,97 @@ bool agx_supports_op(const agx_drm_device * dev, const struct ggml_tensor * op) 
             float ext_factor = 0.0f;
             std::memcpy(&ext_factor, (const char *) op->op_params + 28, sizeof(float));
             const int n_dims = ggml_get_op_params_i32(op, 1);
+            const int mode   = ggml_get_op_params_i32(op, 2);
+            const int n_offs = ggml_get_op_params_i32(op, 15);
+            const bool mode_ok = ((mode & ~(2 | 8 | 32)) == 0) ||
+                                 (mode == GGML_ROPE_TYPE_VISION && n_offs == 0 && s0 && n_dims == s0->ne[0] / 2);
             return s0 && s1 && s0->type == GGML_TYPE_F32 && s1->type == GGML_TYPE_I32 &&
                    op->type == GGML_TYPE_F32 && s0->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
                    ggml_is_contiguous(s1) &&
                    (!op->src[2] || (op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]))) &&
-                   (ggml_get_op_params_i32(op, 2) & ~2) == 0 && ext_factor == 0.0f &&
-                   n_dims > 0 && n_dims <= s0->ne[0] && (n_dims & 1) == 0;
+                   mode_ok && ext_factor == 0.0f &&
+                   n_offs >= 0 && (n_offs & 1) == 0 &&
+                   n_dims > 0 && n_offs + n_dims <= s0->ne[0] && (n_dims & 1) == 0;
+        }
+
+        case GGML_OP_IM2COL:
+            return s0 && s1 &&
+                   (s1->type == GGML_TYPE_F32 || s1->type == GGML_TYPE_F16) &&
+                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                   !(s1->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32) &&
+                   s1->nb[0] == ggml_type_size(s1->type) && ggml_is_contiguous(op);
+
+        case GGML_OP_UPSCALE: {
+            const int32_t mf   = ggml_get_op_params_i32(op, 0);
+            const int32_t mode = mf & 0xFF;
+            return s0 && s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   (s0->nb[0] % sizeof(float)) == 0 && (s0->nb[1] % sizeof(float)) == 0 &&
+                   (s0->nb[2] % sizeof(float)) == 0 && (s0->nb[3] % sizeof(float)) == 0 &&
+                   (op->nb[0] % sizeof(float)) == 0 && (op->nb[1] % sizeof(float)) == 0 &&
+                   (op->nb[2] % sizeof(float)) == 0 && (op->nb[3] % sizeof(float)) == 0 &&
+                   (mode == GGML_SCALE_MODE_NEAREST || mode == GGML_SCALE_MODE_BILINEAR || mode == GGML_SCALE_MODE_BICUBIC);
         }
 
         case GGML_OP_ARGSORT:
-        case GGML_OP_TOP_K:
             return s0 && s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
                    ggml_is_contiguous(s0) && ggml_is_contiguous(op) &&
                    s0->ne[0] <= 262144 && op->ne[0] <= 256;
+
+        case GGML_OP_TOP_K:
+            return s0 && s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                   ggml_is_contiguous(s0) && ggml_is_contiguous(op) &&
+                   s0->ne[0] <= 262144 && op->ne[0] <= 4096;
+
+        case GGML_OP_DSV4_HC_PRE:
+            return s0 && s1 && s0->type == GGML_TYPE_F32 && s1->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 && s0->ne[1] == 4 && s0->ne[3] == 1 && op->ne[3] == 1;
+
+        case GGML_OP_DSV4_HC_POST:
+            return s0 && s1 && op->src[2] &&
+                   s0->type == GGML_TYPE_F32 && s1->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   (!op->src[3] || op->src[3]->type == GGML_TYPE_F32) &&
+                   op->type == GGML_TYPE_F32 && s1->ne[1] == 4 && op->ne[3] == 1;
+
+        case GGML_OP_GATED_DELTA_NET: {
+            const struct ggml_tensor * s2 = op->src[2];
+            const struct ggml_tensor * s3 = op->src[3];
+            const struct ggml_tensor * s4 = op->src[4];
+            const struct ggml_tensor * s5 = op->src[5];
+            if (!s0 || !s1 || !s2 || !s3 || !s4 || !s5) return false;
+            if (s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32 || s2->type != GGML_TYPE_F32 ||
+                s3->type != GGML_TYPE_F32 || s4->type != GGML_TYPE_F32 || s5->type != GGML_TYPE_F32 ||
+                op->type != GGML_TYPE_F32) return false;
+            const int64_t sv = s2->ne[0];
+            if (sv != 32 && sv != 64 && sv != 128) return false;
+            if (s0->ne[0] != sv || s1->ne[0] != sv || (s3->ne[0] != 1 && s3->ne[0] != sv)) return false;
+            if (op->src[6]) {
+                if (!op->src[7] || !op->src[8] || !op->src[9]) return false;
+                if (op->src[6]->type != GGML_TYPE_F32 || op->src[7]->type != GGML_TYPE_F32 ||
+                    op->src[8]->type != GGML_TYPE_F32 || op->src[9]->type != GGML_TYPE_I32) return false;
+            }
+            return true;
+        }
+
+        case GGML_OP_LIGHTNING_INDEXER: {
+            const struct ggml_tensor * s2 = op->src[2];
+            const struct ggml_tensor * s3 = op->src[3];
+            if (!s0 || !s1 || !s2 || !s3) return false;
+            if (s0->type != GGML_TYPE_F32 || s0->ne[0] != 128 || s2->type != GGML_TYPE_F32 ||
+                s3->type != GGML_TYPE_F16 || op->type != GGML_TYPE_F32) return false;
+            return s1->type == GGML_TYPE_F32 || s1->type == GGML_TYPE_F16 ||
+                   s1->type == GGML_TYPE_BF16 || s1->type == GGML_TYPE_Q8_0;
+        }
+
+        case GGML_OP_TOP_K_MASK:
+            return s0 && s1 &&
+                   (s0->type == GGML_TYPE_F16 || s0->type == GGML_TYPE_F32) &&
+                   op->type == s0->type && s1->type == GGML_TYPE_I32 &&
+                   ggml_is_contiguous(s1) &&
+                   s0->nb[0] == ggml_type_size(s0->type) && op->nb[0] == ggml_type_size(op->type) &&
+                   (!op->src[2] || (op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]))) &&
+                   (!op->src[3] || (op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3]))) &&
+                   (!op->src[4] || (op->src[4]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[4])));
 
         case GGML_OP_MUL_MAT:
             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
@@ -1467,6 +1596,28 @@ void agx_graph_exec_cleanup(agx_backend_context * ctx) {
             st->ctrl_gate_bo = nullptr;
             st->ctrl_gate_cap_B = 0;
         }
+        if (st->rtr_cnt_bo) {
+            agx_bo_free(ctx->drm, st->rtr_cnt_bo);
+            st->rtr_cnt_bo = nullptr;
+        }
+        if (st->rtr_io_bo) {
+            agx_bo_free(ctx->drm, st->rtr_io_bo);
+            st->rtr_io_bo = nullptr;
+        }
+        if (st->topk_par_bo) {
+            agx_bo_free(ctx->drm, st->topk_par_bo);
+            st->topk_par_bo = nullptr;
+        }
+        if (st->gdn_wy_ws_bo) {
+            agx_bo_free(ctx->drm, st->gdn_wy_ws_bo);
+            st->gdn_wy_ws_bo = nullptr;
+            st->gdn_wy_ws_cap_B = 0;
+        }
+        if (st->qsa_idx_bo) {
+            agx_bo_free(ctx->drm, st->qsa_idx_bo);
+            st->qsa_idx_bo = nullptr;
+            st->qsa_idx_cap_B = 0;
+        }
         st->pp_ping_pong.destroy(ctx->drm);
         delete st;
         ctx->graph_exec_state = nullptr;
@@ -1585,7 +1736,7 @@ static bool dispatch_gemm_to_va(agx_backend_context *      ctx,
     const int64_t r3   = ne13 / ne03;
 
     uint64_t w_nb2 = 0ull, w_nb3 = 0ull;
-    if (layout == AGX_WEIGHT_NVFP4_REPACKED || layout == AGX_WEIGHT_Q8_0_REPACKED) {
+    if (agx_weight_layout_is_repacked(layout)) {
         w_nb2 = static_cast<uint64_t>(agx_repack_slice_stride(src0->type, K, N));
         w_nb3 = w_nb2 * static_cast<uint64_t>(ne02);
     } else {
@@ -1684,6 +1835,12 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     for (int k = 0; k < cgraph->n_nodes; ++k) {
         struct ggml_tensor * n = cgraph->nodes[k];
         if (!n) continue;
+        // Honor GGML_TENSOR_FLAG_COMPUTE (ggml_build_forward_select / ggml_build_forward_order):
+        // unselected branches (e.g. mixed-batch SET_ROWS/GET_ROWS when !ubatch.is_mixed()) have
+        // uninitialized host inputs and MUST NOT be executed or counted in use_map!
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
         bool view_counted = false;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (n->op == GGML_OP_CPY && s == 1 && n->src[s] == n) continue; // ggml_cast self-ref
@@ -1716,11 +1873,24 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     // out_ids, etc.) into slot[cur].bo and temporarily redirects bctx->gpu_va during
     // CDM encoding so chunk N+1's CPU set_inputs never races with in-flight chunk N!
     extern bool agx_w60_async_pp_enabled(void);
-    AgxRecordingLease<2> pp_lease;
-    bool w60_pp_async_ready = false;
+    bool w60_is_large_pp = false;
     if (agx_w60_async_pp_enabled() &&
         !stage_profile && !print_stats && !ctx->profile && !ctx->debug &&
-        n_exec >= 64u) {
+        n_exec >= 64u && cgraph->n_nodes >= 1024) {
+        const int scan_lim = std::min(cgraph->n_nodes, 128);
+        for (int i = 0; i < scan_lim; ++i) {
+            const struct ggml_tensor * nd = cgraph->nodes[i];
+            if (!nd || (nd->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !nd->src[0] || !nd->src[1]) continue;
+            if (nd->op == GGML_OP_GET_ROWS &&
+                std::strcmp(nd->src[0]->name, "token_embd.weight") == 0) {
+                w60_is_large_pp = (nd->src[1]->ne[0] > 8);
+                break;
+            }
+        }
+    }
+    AgxRecordingLease<2> pp_lease;
+    bool w60_pp_async_ready = false;
+    if (w60_is_large_pp) {
         struct host_span {
             size_t beg;
             size_t end;
@@ -2119,6 +2289,111 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
     uint64_t g_sprep = 0, g_fa_epi = 0, g_mix_rms = 0, g_rel_bskip = 0;
     uint64_t g_ctrl_ovlp = 0, g_redir = 0, g_ctrl_pipe = 0, g_wfi_bar = 0, g_sr_batch = 0;
     uint64_t g_inl_rel = 0, g_rs_rb = 0, g_ctrl_f2 = 0, g_moe_rsconv = 0, g_moe_cvtx = 0;
+    uint64_t g_hc_post = 0, g_sc_silu = 0, g_sig_add = 0, g_rms_gated = 0;
+    uint64_t g_gdn_ip = 0, g_gdn_gb = 0, g_gdn_cp = 0, g_gdn_ng = 0, g_qsa_f = 0;
+    uint64_t g_hcpn = 0, g_ep_ss = 0, g_ep_hc = 0, g_rtr_g = 0, g_rtr_grp = 0;
+    uint64_t g_sh_gu = 0, g_sh_dn = 0, g_moe_res = 0, g_qsa_p = 0;
+    uint64_t g_gdn_wy = 0, g_li_mma = 0, g_qsa_sel = 0, g_fa_sp = 0;
+    uint32_t rtr_cnt_slot = 0u;
+    uint32_t rtr_io_slot  = 0u;
+
+    struct agx_qsa_idx_entry {
+        const struct ggml_tensor * mask_t;
+        uint64_t idx_va;
+        size_t   idx_bytes;
+        uint32_t k_sel;
+        uint32_t idx_nb1;
+        uint32_t idx_is_u16;
+    };
+    std::vector<agx_qsa_idx_entry> qsa_idx_map;
+
+    static const uint32_t w4_mask = []() -> uint32_t {
+        const char * env = std::getenv("GGML_AGX_W4_FUSE");
+        if (!env || !env[0]) return 0x3Fu;
+        return (uint32_t) std::strtoul(env, nullptr, 0);
+    }();
+    static const uint32_t w5_mask = []() -> uint32_t {
+        const char * env = std::getenv("GGML_AGX_W5_FUSE");
+        // Default 0x6 (limma + qsas + fasp ON; gdnwy 0x1 opt-in while workspace DRAM cost > k_gdn_s128 at S=512..2048)
+        if (!env || !env[0]) return 0x6u;
+        return (uint32_t) std::strtoul(env, nullptr, 0);
+    }();
+
+    auto is_scopy_inplace_safe = [&](const struct ggml_tensor * src_all,
+                                     const struct ggml_tensor * scopy,
+                                     const struct ggml_tensor * cpy_dst,
+                                     size_t                     dst_seq_stride,
+                                     int64_t                    n_s_chk) -> bool {
+        if (n_s_chk <= 1) return true;
+        if (!src_all || !scopy) return false;
+        if (!cpy_dst || va_disjoint(src_all, cpy_dst)) return true;
+        const struct ggml_tensor * sc_root = (scopy->view_src && scopy->view_offs == 0) ? scopy->view_src : scopy;
+        if (scopy->view_offs != 0 || !sc_root->data || sc_root->type != GGML_TYPE_I32 ||
+            sc_root->nb[0] != sizeof(int32_t) || sc_root->ne[0] < n_s_chk) {
+            return false;
+        }
+        const bool is_rs_scopy = (std::strcmp(sc_root->name, "rs_s_copy") == 0);
+        if (!is_rs_scopy) return false;
+        const uint64_t sva = agx_tensor_gpu_va(src_all);
+        const uint64_t dva = agx_tensor_gpu_va(cpy_dst);
+        const size_t   str = src_all->nb[1];
+        if (sva == 0ull || dva < sva || str == 0u || dst_seq_stride != str) return false;
+        const uint64_t diff = dva - sva;
+        if ((diff % str) != 0ull) return false;
+        const int64_t dst_row0 = (int64_t) (diff / str);
+        const int32_t * sc = static_cast<const int32_t *>(sc_root->data);
+        for (int64_t i = 0; i < sc_root->ne[0]; ++i) {
+            if (sc[i] != (int32_t) (dst_row0 + i)) return false;
+        }
+        return true;
+    };
+
+    auto is_single_live_use = [&](const struct ggml_tensor * t, int32_t e_t) -> bool {
+        if (!t || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) return false;
+        const uint32_t u = st->use_map.get(t);
+        if (u == 1u) return true;
+        if (e_t < 0 || u == 0u) return false;
+        const int k_t = st->exec_nodes[(size_t) e_t];
+        uint32_t zero_uses = 0u;
+        const int k_lim = std::min(cgraph->n_nodes, k_t + 16);
+        for (int k = k_t + 1; k < k_lim; ++k) {
+            const struct ggml_tensor * n = cgraph->nodes[k];
+            if (n && ggml_nelements(n) == 0 && (n->src[0] == t || n->view_src == t)) {
+                zero_uses++;
+            }
+        }
+        return (u > zero_uses) && (u - zero_uses) == 1u;
+    };
+
+    auto can_absorb_prev_set = [&](const int32_t * prev_es, int n_prev, size_t e_cur,
+                                   const agx_va_range * new_ins, int n_new_ins) -> bool {
+        if (n_prev <= 0) return false;
+        int32_t min_ep = prev_es[0];
+        for (int p = 0; p < n_prev; ++p) {
+            const int32_t ep = prev_es[p];
+            if (ep < 0 || (size_t) ep >= e_cur || consumed[(size_t) ep]) return false;
+            const auto & sl = anchors[(size_t) ep];
+            if (sl.cnt != 1u || st->items[sl.beg].kind != ITEM_GENERIC_NODE) return false;
+            if (ep < min_ep) min_ep = ep;
+        }
+        for (size_t j = (size_t) min_ep + 1u; j < e_cur; ++j) {
+            bool is_skip = false;
+            for (int p = 0; p < n_prev; ++p) {
+                if ((int32_t) j == prev_es[p]) { is_skip = true; break; }
+            }
+            if (is_skip) continue;
+            const auto & sl = anchors[j];
+            for (uint32_t k = 0u; k < sl.cnt; ++k) {
+                const auto & item = st->items[sl.beg + k];
+                for (uint8_t w = 0u; w < item.n_writes; ++w) {
+                    for (int r = 0; r < n_new_ins; ++r) {
+                        if (va_range_overlap(item.writes[w], new_ins[r])) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
     auto & alias_scratch_locked = st->scratch_alias_locked;
     alias_scratch_locked.assign(n_exec, 0u);
     auto & pre_items = st->scratch_pre_items;
@@ -3494,7 +3769,290 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         }
 
         // --------------------------------------------------------------------
-        // Fusion 5 (Wave 3 Upgraded): Weighted RMSNorm (`[CONT(VIEW_3D)] -> RMS_NORM -> MUL(1D w)`)
+        // Fusion W4-5a (Qwen4 QSA Prep + MTP KV-Only):
+        //   Path A (11x): Q(RMSNorm->MUL->RoPE) + K(RMSNorm->MUL->RoPE->SET_ROWS) + V(SET_ROWS) -> 1 dispatch!
+        //   Path B (MTP KV-only): K(RMSNorm->MUL->RoPE->SET_ROWS) + [V(SET_ROWS)] -> 1 dispatch!
+        // --------------------------------------------------------------------
+        if (!no_fusion && (w4_mask & 32u) != 0u && node->op == GGML_OP_RMS_NORM &&
+            node->type == GGML_TYPE_F32 && node->ne[0] > 0 && node->ne[0] <= 256 &&
+            node->ne[3] == 1 && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
+            node->src[0]->nb[0] == sizeof(float) && (node->src[0]->nb[1] & 3u) == 0 && (node->src[0]->nb[2] & 3u) == 0) {
+            auto match_rmsnorm_mul_rope = [&](struct ggml_tensor * rn,
+                                              const struct ggml_tensor ** out_nw,
+                                              struct ggml_tensor ** out_mul,
+                                              struct ggml_tensor ** out_rope,
+                                              float * out_eps) -> bool {
+                if (!rn || rn->op != GGML_OP_RMS_NORM || rn->type != GGML_TYPE_F32 ||
+                    rn->ne[3] != 1 || !rn->src[0] || rn->src[0]->type != GGML_TYPE_F32 ||
+                    rn->src[0]->nb[0] != sizeof(float) || (rn->src[0]->nb[1] & 3u) != 0 || (rn->src[0]->nb[2] & 3u) != 0) {
+                    return false;
+                }
+                struct ggml_tensor * mn = next_single_use_compute(rn, false);
+                if (!mn || mn->op != GGML_OP_MUL || mn->type != GGML_TYPE_F32 || !ggml_are_same_shape(mn, rn)) {
+                    return false;
+                }
+                const struct ggml_tensor * nw = nullptr;
+                if (chain_uses_exact(mn->src[0], rn))      nw = mn->src[1];
+                else if (chain_uses_exact(mn->src[1], rn)) nw = mn->src[0];
+                if (!nw || nw->type != GGML_TYPE_F32 || !ggml_is_contiguous(nw) ||
+                    nw->ne[0] != rn->ne[0] || nw->ne[1] != 1 || nw->ne[2] != 1 || nw->ne[3] != 1) {
+                    return false;
+                }
+                struct ggml_tensor * rp = next_single_use_compute(mn, false);
+                if (!rp || rp->op != GGML_OP_ROPE || rp->type != GGML_TYPE_F32 ||
+                    !rp->src[0] || !rp->src[1] || !chain_uses_exact(rp->src[0], mn) ||
+                    rp->ne[0] != rn->ne[0] || rp->ne[1] != rn->ne[1] || rp->ne[2] != rn->ne[2] || rp->ne[3] != 1 ||
+                    rp->nb[0] != sizeof(float) || (rp->nb[1] & 3u) != 0 || (rp->nb[2] & 3u) != 0) {
+                    return false;
+                }
+                float ext_f = 0.0f;
+                std::memcpy(&ext_f, (const char *) rp->op_params + 28, sizeof(float));
+                const int r_mode = ggml_get_op_params_i32(rp, 2);
+                const int r_dims = ggml_get_op_params_i32(rp, 1);
+                const int r_offs = ggml_get_op_params_i32(rp, 15);
+                if (ext_f != 0.0f || (r_mode & ~(2 | 8 | 32)) != 0 ||
+                    r_dims <= 0 || (r_dims & 1) != 0 || r_offs < 0 || (r_offs & 1) != 0 ||
+                    r_offs + r_dims > rp->ne[0]) {
+                    return false;
+                }
+                std::memcpy(out_eps, rn->op_params, sizeof(float));
+                *out_nw   = nw;
+                *out_mul  = mn;
+                *out_rope = rp;
+                return true;
+            };
+            auto kv_dst_type_code = [](ggml_type t, int64_t D) -> uint32_t {
+                if (t == GGML_TYPE_F32) return 0u;
+                if (t == GGML_TYPE_F16) return 1u;
+                if (t == GGML_TYPE_Q8_0 && (D & 31) == 0) return 2u;
+                return 99u;
+            };
+
+            const struct ggml_tensor * n0_nw = nullptr;
+            struct ggml_tensor * n0_mul = nullptr, * n0_rope = nullptr;
+            float n0_eps = 1e-6f;
+            if (match_rmsnorm_mul_rope(node, &n0_nw, &n0_mul, &n0_rope, &n0_eps)) {
+                const int64_t D = node->ne[0];
+                const int64_t M = node->ne[2];
+                struct ggml_tensor * n0_sr = next_single_use_compute(n0_rope, true);
+                const bool n0_is_k = n0_sr && n0_sr->op == GGML_OP_SET_ROWS &&
+                    n0_sr->src[0] && n0_sr->src[1] &&
+                    strip_reshape_fullview(n0_sr->src[0]) == n0_rope &&
+                    n0_sr->src[0]->ne[0] == D * node->ne[1] && n0_sr->src[0]->ne[1] == M &&
+                    n0_sr->src[0]->ne[2] == 1 && n0_sr->src[0]->ne[3] == 1 &&
+                    n0_sr->src[1]->ne[0] == M && n0_sr->src[1]->ne[1] == 1 && n0_sr->src[1]->ne[2] == 1 &&
+                    n0_sr->ne[2] == 1 && n0_sr->ne[3] == 1 &&
+                    (n0_sr->src[1]->type == GGML_TYPE_I64 || n0_sr->src[1]->type == GGML_TYPE_I32) &&
+                    kv_dst_type_code(n0_sr->type, D) <= 2u;
+
+                struct ggml_tensor * q_rms = nullptr, * q_mul = nullptr, * q_rope = nullptr;
+                const struct ggml_tensor * q_nw = nullptr;
+                struct ggml_tensor * k_rms = nullptr, * k_mul = nullptr, * k_rope = nullptr, * sr_k = nullptr;
+                const struct ggml_tensor * k_nw = nullptr;
+                struct ggml_tensor * sr_v = nullptr;
+                float k_eps = n0_eps;
+
+                if (n0_is_k) {
+                    k_rms = node; k_nw = n0_nw; k_mul = n0_mul; k_rope = n0_rope; sr_k = n0_sr;
+                } else {
+                    q_rms = node; q_nw = n0_nw; q_mul = n0_mul; q_rope = n0_rope;
+                    const size_t k_lim = std::min(n_exec, e + 32u);
+                    for (size_t j = e + 1u; j < k_lim; ++j) {
+                        if (consumed[j]) continue;
+                        struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                        if (cand->op != GGML_OP_RMS_NORM || cand->ne[0] != D || cand->ne[2] != M || cand->ne[3] != 1) continue;
+                        const struct ggml_tensor * knw_c = nullptr;
+                        struct ggml_tensor * km_c = nullptr, * kr_c = nullptr;
+                        float ke_c = 0.0f;
+                        if (!match_rmsnorm_mul_rope(cand, &knw_c, &km_c, &kr_c, &ke_c)) continue;
+                        if (std::fabs(ke_c - n0_eps) > 1e-9f) continue;
+                        if (kr_c->src[1] != q_rope->src[1] || kr_c->src[2] != q_rope->src[2] ||
+                            std::memcmp(kr_c->op_params, q_rope->op_params, sizeof(kr_c->op_params)) != 0) continue;
+                        struct ggml_tensor * sr_c = next_single_use_compute(kr_c, true);
+                        if (sr_c && sr_c->op == GGML_OP_SET_ROWS && sr_c->src[0] && sr_c->src[1] &&
+                            strip_reshape_fullview(sr_c->src[0]) == kr_c &&
+                            sr_c->src[0]->ne[0] == D * cand->ne[1] && sr_c->src[0]->ne[1] == M &&
+                            sr_c->src[0]->ne[2] == 1 && sr_c->src[0]->ne[3] == 1 &&
+                            sr_c->src[1]->ne[0] == M && sr_c->src[1]->ne[1] == 1 && sr_c->src[1]->ne[2] == 1 &&
+                            sr_c->ne[2] == 1 && sr_c->ne[3] == 1 &&
+                            (sr_c->src[1]->type == GGML_TYPE_I64 || sr_c->src[1]->type == GGML_TYPE_I32) &&
+                            kv_dst_type_code(sr_c->type, D) <= 2u) {
+                            k_rms = cand; k_nw = knw_c; k_mul = km_c; k_rope = kr_c; sr_k = sr_c; k_eps = ke_c;
+                            break;
+                        }
+                    }
+                }
+
+                if (k_rms && sr_k) {
+                    const int64_t Hkv = k_rms->ne[1];
+                    const int32_t e_srk = st->exec_idx_map.get(sr_k);
+                    const size_t v_beg = (e_srk > 4) ? (size_t) (e_srk - 4) : 0u;
+                    const size_t v_end = std::min(n_exec, (size_t) e_srk + 8u);
+                    for (size_t j = v_beg; j < v_end; ++j) {
+                        if (consumed[j] || (int32_t) j == e_srk) continue;
+                        struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                        if (cand->op == GGML_OP_SET_ROWS && cand->src[0] && cand->src[1] &&
+                            cand->src[0]->type == GGML_TYPE_F32 &&
+                            cand->src[0]->ne[0] == D * Hkv && cand->src[0]->ne[1] == M &&
+                            cand->src[0]->ne[2] == 1 && cand->src[0]->ne[3] == 1 &&
+                            cand->src[0]->nb[0] == sizeof(float) && (cand->src[0]->nb[1] & 3u) == 0 &&
+                            cand->src[1]->ne[0] == M && cand->src[1]->ne[1] == 1 && cand->src[1]->ne[2] == 1 &&
+                            cand->ne[2] == 1 && cand->ne[3] == 1 &&
+                            (cand->src[1]->type == GGML_TYPE_I64 || cand->src[1]->type == GGML_TYPE_I32) &&
+                            kv_dst_type_code(cand->type, D) <= 2u &&
+                            va_disjoint(cand, sr_k) &&
+                            (!q_rope || va_disjoint(cand, q_rope))) {
+                            if ((size_t) j > e) {
+                                sr_v = cand;
+                                break;
+                            }
+                        }
+                    }
+
+                    const struct ggml_tensor * q_src  = q_rms ? q_rms->src[0] : nullptr;
+                    const struct ggml_tensor * k_src  = k_rms->src[0];
+                    const struct ggml_tensor * v_src  = sr_v ? sr_v->src[0] : nullptr;
+                    const struct ggml_tensor * k_idxs = sr_k->src[1];
+                    const struct ggml_tensor * v_idxs = sr_v ? sr_v->src[1] : nullptr;
+                    const struct ggml_tensor * pos_t  = k_rope->src[1];
+                    const struct ggml_tensor * freq_t = k_rope->src[2];
+
+                    const bool va_ok =
+                        va_disjoint(sr_k, k_src) && va_disjoint(sr_k, k_nw) && va_disjoint(sr_k, k_idxs) &&
+                        va_disjoint(sr_k, pos_t) && va_disjoint(sr_k, freq_t) &&
+                        va_disjoint(sr_k, q_src) && va_disjoint(sr_k, v_src) &&
+                        (!sr_v || (va_disjoint(sr_v, v_src) && va_disjoint(sr_v, v_idxs) && va_disjoint(sr_v, k_src) &&
+                                   va_disjoint(sr_v, q_src) && va_disjoint(sr_v, pos_t))) &&
+                        (!q_rope || (va_disjoint(q_rope, q_src) && va_disjoint(q_rope, q_nw) && va_disjoint(q_rope, k_src) &&
+                                     va_disjoint(q_rope, k_nw) && va_disjoint(q_rope, v_src) && va_disjoint(q_rope, pos_t) &&
+                                     va_disjoint(q_rope, freq_t) && va_disjoint(q_rope, sr_k) && va_disjoint(q_rope, sr_v)));
+
+                    if (va_ok) {
+                        int32_t fset[8];
+                        int fn = 0;
+                        if (q_rms) {
+                            fset[fn++] = st->exec_idx_map.get(q_rms);
+                            fset[fn++] = st->exec_idx_map.get(q_mul);
+                            fset[fn++] = st->exec_idx_map.get(q_rope);
+                        }
+                        fset[fn++] = st->exec_idx_map.get(k_rms);
+                        fset[fn++] = st->exec_idx_map.get(k_mul);
+                        fset[fn++] = st->exec_idx_map.get(k_rope);
+                        fset[fn++] = e_srk;
+                        if (sr_v) fset[fn++] = st->exec_idx_map.get(sr_v);
+
+                        agx_va_range all_ins[9];
+                        int32_t      all_prods[9];
+                        int n_ins = 0;
+                        auto add_qi = [&](const struct ggml_tensor * t) {
+                            if (t && n_ins < 9) {
+                                all_ins[n_ins]   = tensor_va_range(t);
+                                all_prods[n_ins] = tensor_prod_idx(t);
+                                n_ins++;
+                            }
+                        };
+                        add_qi(q_src); add_qi(q_nw);
+                        add_qi(k_src); add_qi(k_nw); add_qi(k_idxs);
+                        add_qi(v_src); add_qi(v_idxs);
+                        add_qi(pos_t); add_qi(freq_t);
+
+                        agx_va_range extra_ins[9];
+                        int n_extra = 0;
+                        for (int r = 0; r < n_ins; ++r) {
+                            if (all_prods[r] >= (int32_t) e) {
+                                extra_ins[n_extra++] = all_ins[r];
+                            }
+                        }
+
+                        agx_va_range outs[3];
+                        int32_t      outs_ex[3];
+                        int n_outs = 0;
+                        if (q_rope) { outs[n_outs] = tensor_va_range(q_rope); outs_ex[n_outs++] = st->exec_idx_map.get(q_rope); }
+                        outs[n_outs] = tensor_va_range(sr_k); outs_ex[n_outs++] = e_srk;
+                        if (sr_v)   { outs[n_outs] = tensor_va_range(sr_v);   outs_ex[n_outs++] = st->exec_idx_map.get(sr_v); }
+
+                        const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                                             extra_ins, n_extra, outs, outs_ex, n_outs);
+                        if (anc >= 0) {
+                            qsa_prep_push pc{};
+                            pc.q_src_va    = q_src  ? agx_tensor_gpu_va(q_src)  : 0ull;
+                            pc.q_norm_w_va = q_nw   ? agx_tensor_gpu_va(q_nw)   : 0ull;
+                            pc.q_dst_va    = q_rope ? agx_tensor_gpu_va(q_rope) : 0ull;
+                            pc.k_src_va    = agx_tensor_gpu_va(k_src);
+                            pc.k_norm_w_va = agx_tensor_gpu_va(k_nw);
+                            pc.k_cache_va  = agx_tensor_gpu_va(sr_k);
+                            pc.k_idxs_va   = agx_tensor_gpu_va(k_idxs);
+                            pc.v_src_va    = v_src  ? agx_tensor_gpu_va(v_src)  : 0ull;
+                            pc.v_cache_va  = sr_v   ? agx_tensor_gpu_va(sr_v)   : 0ull;
+                            pc.v_idxs_va   = v_idxs ? agx_tensor_gpu_va(v_idxs) : 0ull;
+                            pc.pos_va      = agx_tensor_gpu_va(pos_t);
+                            pc.freq_va     = freq_t ? agx_tensor_gpu_va(freq_t) : 0ull;
+                            pc.head_dim    = (uint32_t) D;
+                            pc.n_hq        = q_rms ? (uint32_t) q_rms->ne[1] : 0u;
+                            pc.n_hkv       = (uint32_t) Hkv;
+                            pc.n_tokens    = (uint32_t) M;
+                            if (q_src) {
+                                pc.qs_nb1  = (uint32_t) (q_src->nb[1] / 4u);
+                                pc.qs_nb2  = (uint32_t) (q_src->nb[2] / 4u);
+                                pc.qd_nb1  = (uint32_t) (q_rope->nb[1] / 4u);
+                                pc.qd_nb2  = (uint32_t) (q_rope->nb[2] / 4u);
+                            }
+                            pc.ks_nb1      = (uint32_t) (k_src->nb[1] / 4u);
+                            pc.ks_nb2      = (uint32_t) (k_src->nb[2] / 4u);
+                            if (v_src) {
+                                pc.vs_nb1  = (uint32_t) D;
+                                pc.vs_nb2  = (uint32_t) (v_src->nb[1] / 4u);
+                            }
+                            pc.kc_nb1      = (uint32_t) sr_k->nb[1];
+                            pc.kc_nb2      = (uint32_t) ggml_row_size(sr_k->type, D);
+                            if (sr_v) {
+                                pc.vc_nb1  = (uint32_t) sr_v->nb[1];
+                                pc.vc_nb2  = (uint32_t) ggml_row_size(sr_v->type, D);
+                            }
+                            pc.k_ids_nb0   = (uint32_t) k_idxs->nb[0];
+                            pc.v_ids_nb0   = v_idxs ? (uint32_t) v_idxs->nb[0] : 0u;
+                            pc.n_dims      = (uint32_t) ggml_get_op_params_i32(k_rope, 1);
+                            pc.rope_mode   = (uint32_t) ggml_get_op_params_i32(k_rope, 2);
+                            pc.n_offs      = (uint32_t) ggml_get_op_params_i32(k_rope, 15);
+                            pc.sec0        = (uint32_t) ggml_get_op_params_i32(k_rope, 11);
+                            pc.sec1        = (uint32_t) ggml_get_op_params_i32(k_rope, 12);
+                            pc.sec2        = (uint32_t) ggml_get_op_params_i32(k_rope, 13);
+                            pc.sec3        = (uint32_t) ggml_get_op_params_i32(k_rope, 14);
+                            float freq_base = 10000.0f, freq_scale = 1.0f, attn_factor = 1.0f;
+                            std::memcpy(&freq_base,   (const char *) k_rope->op_params + 20, sizeof(float));
+                            std::memcpy(&freq_scale,  (const char *) k_rope->op_params + 24, sizeof(float));
+                            std::memcpy(&attn_factor, (const char *) k_rope->op_params + 32, sizeof(float));
+                            pc.theta_scale = std::pow(freq_base, -2.0f / (float) pc.n_dims);
+                            pc.freq_scale  = freq_scale;
+                            pc.attn_factor = attn_factor;
+                            pc.norm_eps    = k_eps;
+                            pc.k_dst_type  = kv_dst_type_code(sr_k->type, D);
+                            pc.v_dst_type  = sr_v ? kv_dst_type_code(sr_v->type, D) : 0u;
+                            pc.ids_flags   = ((k_idxs->type == GGML_TYPE_I64) ? 1u : 0u) |
+                                             ((v_idxs && v_idxs->type == GGML_TYPE_I64) ? 2u : 0u);
+
+                            agx_exec_item it{};
+                            it.kind          = ITEM_QSA_PREP;
+                            it.gx            = pc.n_hq + pc.n_hkv + (sr_v ? pc.n_hkv : 0u);
+                            it.gy            = pc.n_tokens;
+                            it.gz            = 1u;
+                            it.nodes_covered = (uint32_t) fn;
+                            for (int r = 0; r < n_ins; ++r)  it.add_read(all_ins[r]);
+                            for (int ow = 0; ow < n_outs; ++ow) it.add_write(outs[ow]);
+                            it.set_push(pc);
+                            commit_single_item(anc, fset, fn, it);
+                            g_qsa_p++;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 5 (Wave 3 + Qwen4 Upgraded):
+        //   5a: `[CONT(VIEW_3D)] -> RMS_NORM -> MUL(1D/2D w) [-> SIGMOID(z) -> MUL]`
+        //   5b: `RMS_NORM -> SCALE(s, 0)` (e.g. GDN L2_NORM)
         // --------------------------------------------------------------------
         if (!no_fusion && node->op == GGML_OP_RMS_NORM && e + 1u < n_exec && !consumed[e + 1u]) {
             struct ggml_tensor * mul_node = cgraph->nodes[st->exec_nodes[e + 1u]];
@@ -3504,7 +4062,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 if (chain_uses_exact(mul_node->src[0], node))      w = mul_node->src[1];
                 else if (chain_uses_exact(mul_node->src[1], node)) w = mul_node->src[0];
                 if (w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
-                    w->ne[0] == node->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                    w->ne[0] == node->ne[0] && (w->ne[1] == 1 || w->ne[1] == node->ne[1]) &&
+                    w->ne[2] == 1 && w->ne[3] == 1 &&
                     ggml_are_same_shape(node, mul_node) && agx_tensor_gpu_va(w) != 0) {
                     const struct ggml_tensor * a = node->src[0];
                     uint32_t nb00 = 1u;
@@ -3532,6 +4091,72 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         }
                     }
 
+                    auto rms_row_va_ok = [&](const struct ggml_tensor * dst_t, const struct ggml_tensor * src_t) -> bool {
+                        if (va_disjoint(dst_t, src_t)) return true;
+                        return ec_cont < 0 && node->ne[0] <= 4096 &&
+                               ggml_is_contiguous(src_t) && ggml_is_contiguous(dst_t) &&
+                               src_t->nb[0] == dst_t->nb[0] && src_t->nb[1] == dst_t->nb[1] &&
+                               src_t->nb[2] == dst_t->nb[2] && src_t->nb[3] == dst_t->nb[3] &&
+                               agx_tensor_gpu_va(dst_t) == agx_tensor_gpu_va(src_t);
+                    };
+
+                    // Check optional trailing `SIGMOID(z) -> MUL(normalized, sig_z)` (e.g. Qwen4 GDN build_norm_gated)
+                    struct ggml_tensor *       dst_node = mul_node;
+                    const struct ggml_tensor * z_t      = nullptr;
+                    int32_t fset[4] = { (int32_t) e, (int32_t) (e + 1u), -1, -1 };
+                    int     fn      = 2;
+                    int32_t anc     = (int32_t) e;
+
+                    if (ec_cont < 0) {
+                        struct ggml_tensor * gmul = next_single_use_compute(mul_node, false);
+                        if (gmul && gmul->op == GGML_OP_MUL && gmul->type == GGML_TYPE_F32 &&
+                            gmul->nb[0] == sizeof(float) && ggml_are_same_shape(mul_node, gmul) &&
+                            agx_tensor_gpu_va(gmul) != 0) {
+                            const struct ggml_tensor * other_leaf =
+                                chain_uses_exact(gmul->src[0], mul_node) ? gmul->src[1] :
+                                (chain_uses_exact(gmul->src[1], mul_node) ? gmul->src[0] : nullptr);
+                            const struct ggml_tensor * sig_n = other_leaf ? strip_reshape(other_leaf) : nullptr;
+                            if (sig_n && sig_n->op == GGML_OP_UNARY &&
+                                ggml_get_unary_op(sig_n) == GGML_UNARY_OP_SIGMOID &&
+                                chain_uses_exact(other_leaf, sig_n) && sig_n->src[0]) {
+                                const struct ggml_tensor * zcand = sig_n->src[0];
+                                const int32_t e_sig  = st->exec_idx_map.get(sig_n);
+                                const int32_t e_gmul = st->exec_idx_map.get(gmul);
+                                if (e_sig > (int32_t) (e + 1u) && e_gmul > e_sig &&
+                                    !consumed[(size_t) e_sig] && !consumed[(size_t) e_gmul] &&
+                                    zcand->type == GGML_TYPE_F32 && zcand->nb[0] == sizeof(float) &&
+                                    (zcand->nb[1] & 3u) == 0 && (zcand->nb[2] & 3u) == 0 && (zcand->nb[3] & 3u) == 0 &&
+                                    ggml_are_same_shape(zcand, gmul) && agx_tensor_gpu_va(zcand) != 0 &&
+                                    va_disjoint(gmul, w) && va_disjoint(gmul, zcand) &&
+                                    rms_row_va_ok(gmul, a_act)) {
+                                    int32_t cand_fset[4] = { (int32_t) e, (int32_t) (e + 1u), e_sig, e_gmul };
+                                    agx_va_range all_ins[3] = { tensor_va_range(a_act), tensor_va_range(w), tensor_va_range(zcand) };
+                                    int32_t all_prods[3]    = { tensor_prod_idx(a_act), tensor_prod_idx(w), tensor_prod_idx(zcand) };
+                                    agx_va_range extra_ins[2] = { tensor_va_range(w), tensor_va_range(zcand) };
+                                    agx_va_range outs[1]    = { tensor_va_range(gmul) };
+                                    int32_t outs_ex[1]      = { e_gmul };
+                                    const int32_t cand_anc = find_safe_anchor(cand_fset, 4, all_ins, all_prods, 3,
+                                                                              extra_ins, 2, outs, outs_ex, 1);
+                                    if (cand_anc >= 0) {
+                                        dst_node = gmul;
+                                        z_t      = zcand;
+                                        fset[2]  = e_sig;
+                                        fset[3]  = e_gmul;
+                                        fn       = 4;
+                                        anc      = cand_anc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!z_t && (!va_disjoint(dst_node, w) ||
+                                 (ec_cont < 0 && !rms_row_va_ok(dst_node, a_act)))) {
+                        anc = -1;
+                    }
+                    if (anc < 0) {
+                        // Fall through cleanly if dst_node aliases a_act/w at a non-identical layout
+                    } else {
                     if (ec_cont >= 0) {
                         anchors[(size_t) ec_cont].cnt = 0u;
                         consumed[(size_t) ec_cont]    = 1u;
@@ -3540,18 +4165,71 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     }
 
                     row_reduce_push pc{};
-                    pc.a_va = agx_tensor_gpu_va(a_act);
-                    pc.d_va = agx_tensor_gpu_va(mul_node);
-                    pc.w_va = agx_tensor_gpu_va(w);
-                    pc.ne0  = (uint32_t) node->ne[0]; pc.ne1 = (uint32_t) node->ne[1];
-                    pc.ne2  = (uint32_t) node->ne[2]; pc.ne3 = (uint32_t) node->ne[3];
-                    pc.nb01 = nb01; pc.nb02 = nb02; pc.nb03 = nb03;
-                    pc.nb1  = (uint32_t) (mul_node->nb[1] / 4u);
-                    pc.nb2  = (uint32_t) (mul_node->nb[2] / 4u);
-                    pc.nb3  = (uint32_t) (mul_node->nb[3] / 4u);
+                    pc.a_va  = agx_tensor_gpu_va(a_act);
+                    pc.d_va  = agx_tensor_gpu_va(dst_node);
+                    pc.w_va  = agx_tensor_gpu_va(w);
+                    pc.z_va  = z_t ? agx_tensor_gpu_va(z_t) : 0ull;
+                    pc.ne0   = (uint32_t) node->ne[0]; pc.ne1 = (uint32_t) node->ne[1];
+                    pc.ne2   = (uint32_t) node->ne[2]; pc.ne3 = (uint32_t) node->ne[3];
+                    pc.nb01  = nb01; pc.nb02 = nb02; pc.nb03 = nb03;
+                    pc.nb1   = (uint32_t) (dst_node->nb[1] / 4u);
+                    pc.nb2   = (uint32_t) (dst_node->nb[2] / 4u);
+                    pc.nb3   = (uint32_t) (dst_node->nb[3] / 4u);
                     std::memcpy(&pc.eps, node->op_params, sizeof(float));
                     pc.op_kind = 0u;
                     pc.nb00    = nb00;
+                    pc.w_nb1   = (w->ne[1] > 1) ? (uint32_t) (w->nb[1] / 4u) : 0u;
+                    if (z_t) {
+                        pc.nbz1 = (uint32_t) (z_t->nb[1] / 4u);
+                        pc.nbz2 = (uint32_t) (z_t->nb[2] / 4u);
+                        pc.nbz3 = (uint32_t) (z_t->nb[3] / 4u);
+                    }
+
+                    agx_exec_item it{};
+                    it.kind          = ITEM_ROW_REDUCE;
+                    it.gx            = pc.ne1 * pc.ne2 * pc.ne3;
+                    it.gy            = 1u;
+                    it.gz            = 1u;
+                    it.nodes_covered = (uint32_t) fn + (ec_cont >= 0 ? 1u : 0u);
+                    it.add_read(tensor_va_range(a_act));
+                    it.add_read(tensor_va_range(w));
+                    if (z_t) it.add_read(tensor_va_range(z_t));
+                    it.add_write(tensor_va_range(dst_node));
+                    it.set_push(pc);
+                    commit_single_item(anc, fset, fn, it);
+                    st->stats.fused_rms_mul_hits++;
+                    g_rms_mul++;
+                    if (z_t) g_rms_gated++;
+                    continue;
+                    }
+                }
+            } else if (mul_node->op == GGML_OP_SCALE && mul_node->type == GGML_TYPE_F32 &&
+                       mul_node->nb[0] == sizeof(float) && chain_uses_exact(mul_node->src[0], node) &&
+                       ggml_are_same_shape(node, mul_node) && agx_tensor_gpu_va(mul_node) != 0) {
+                float sc_v = 0.0f, bi_v = 0.0f;
+                read_scale_params(mul_node, &sc_v, &bi_v);
+                const struct ggml_tensor * a = node->src[0];
+                const bool rms_sc_va_ok = va_disjoint(mul_node, a) ||
+                    (node->ne[0] <= 4096 && ggml_is_contiguous(a) && ggml_is_contiguous(mul_node) &&
+                     a->nb[0] == mul_node->nb[0] && a->nb[1] == mul_node->nb[1] &&
+                     a->nb[2] == mul_node->nb[2] && a->nb[3] == mul_node->nb[3] &&
+                     agx_tensor_gpu_va(mul_node) == agx_tensor_gpu_va(a));
+                if (bi_v == 0.0f && sc_v != 0.0f && rms_sc_va_ok) {
+                    row_reduce_push pc{};
+                    pc.a_va    = agx_tensor_gpu_va(a);
+                    pc.d_va    = agx_tensor_gpu_va(mul_node);
+                    pc.ne0     = (uint32_t) node->ne[0]; pc.ne1 = (uint32_t) node->ne[1];
+                    pc.ne2     = (uint32_t) node->ne[2]; pc.ne3 = (uint32_t) node->ne[3];
+                    pc.nb01    = (uint32_t) (a->nb[1] / 4u);
+                    pc.nb02    = (uint32_t) (a->nb[2] / 4u);
+                    pc.nb03    = (uint32_t) (a->nb[3] / 4u);
+                    pc.nb1     = (uint32_t) (mul_node->nb[1] / 4u);
+                    pc.nb2     = (uint32_t) (mul_node->nb[2] / 4u);
+                    pc.nb3     = (uint32_t) (mul_node->nb[3] / 4u);
+                    std::memcpy(&pc.eps, node->op_params, sizeof(float));
+                    pc.op_kind = 0u;
+                    pc.scale   = sc_v;
+                    pc.nb00    = 1u;
 
                     int32_t fset[2] = { (int32_t) e, (int32_t) (e + 1u) };
                     agx_exec_item it{};
@@ -3559,9 +4237,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     it.gx            = pc.ne1 * pc.ne2 * pc.ne3;
                     it.gy            = 1u;
                     it.gz            = 1u;
-                    it.nodes_covered = 2u + (ec_cont >= 0 ? 1u : 0u);
-                    it.add_read(tensor_va_range(a_act));
-                    it.add_read(tensor_va_range(w));
+                    it.nodes_covered = 2u;
+                    it.add_read(tensor_va_range(a));
                     it.add_write(tensor_va_range(mul_node));
                     it.set_push(pc);
                     commit_single_item((int32_t) e, fset, 2, it);
@@ -3581,6 +4258,14 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 ggml_are_same_shape(node, sc_node) && agx_tensor_gpu_va(sc_node) != 0) {
                 const auto * a = node->src[0];
                 const auto * b = node->src[1];
+                auto add_sc_va_ok = [&](const struct ggml_tensor * s) -> bool {
+                    if (va_disjoint(sc_node, s)) return true;
+                    return ggml_are_same_shape(s, sc_node) && ggml_is_contiguous(s) && ggml_is_contiguous(sc_node) &&
+                           agx_tensor_gpu_va(s) == agx_tensor_gpu_va(sc_node);
+                };
+                if (!add_sc_va_ok(a) || !add_sc_va_ok(b)) {
+                    // Fall through to generic ADD + SCALE if sc_node aliases a/b with non-identical layout
+                } else {
                 bin_op_push pc{};
                 pc.a_va = agx_tensor_gpu_va(a);
                 pc.b_va = agx_tensor_gpu_va(b);
@@ -3619,19 +4304,30 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 st->stats.fused_add_scale_hits++;
                 g_add_sc++;
                 continue;
+                }
             }
         }
 
         // --------------------------------------------------------------------
-        // Fusion 11A (Wave 3 NEW): Full MoE Router
-        //   SIGMOID -> [ADD(bias)] -> ARGSORT(DESC) -> VIEW(K) -> GET_ROWS -> SUM_ROWS -> SCALE_BIAS -> DIV [+ SCALE]
+        // Fusion 11A (Wave 3 + Qwen4 Upgraded): Full MoE Router
+        //   (SIGMOID | SOFT_MAX) -> [ADD(bias)] -> ARGSORT(DESC) -> VIEW(K) -> GET_ROWS
+        //   -> SUM_ROWS -> (SCALE_BIAS | CLAMP(min, +inf)) -> DIV [+ SCALE]
         // --------------------------------------------------------------------
         if (!no_fusion &&
-            node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+            ((node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) ||
+             (node->op == GGML_OP_SOFT_MAX && !node->src[1] && !node->src[2])) &&
             node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
             ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
             node->ne[0] > 0 && node->ne[0] <= 512 && node->ne[2] == 1 && node->ne[3] == 1 &&
             st->use_map.get(node) == 2u && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            const bool is_softmax_rtr = (node->op == GGML_OP_SOFT_MAX);
+            bool sm_params_ok = true;
+            if (is_softmax_rtr) {
+                float sm_s = 1.0f, sm_mb = 0.0f;
+                std::memcpy(&sm_s, node->op_params, sizeof(float));
+                std::memcpy(&sm_mb, (const char *) node->op_params + 4, sizeof(float));
+                sm_params_ok = (sm_s == 1.0f && sm_mb == 0.0f);
+            }
             const int64_t n_exp    = node->ne[0];
             const int64_t n_tokens = node->ne[1];
             const struct ggml_tensor * logits = node->src[0];
@@ -3640,7 +4336,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             const struct ggml_tensor * bias_t = nullptr;
             struct ggml_tensor * argsort = nullptr;
             struct ggml_tensor * get_r   = nullptr;
-            const size_t w_end = std::min(n_exec, e + 12u);
+            const size_t w_end = sm_params_ok ? std::min(n_exec, e + 12u) : 0u;
             for (size_t j = e + 1u; j < w_end; ++j) {
                 if (consumed[j]) continue;
                 struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
@@ -3686,15 +4382,30 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         struct ggml_tensor * c2 = cgraph->nodes[st->exec_nodes[(size_t) e_gr + 2u]];
                         struct ggml_tensor * c3 = cgraph->nodes[st->exec_nodes[(size_t) e_gr + 3u]];
                         if (c1->op == GGML_OP_SUM_ROWS && c1->src[0] == w_in &&
-                            c2->op == GGML_OP_SCALE && chain_uses_exact(c2->src[0], c1) &&
+                            (c2->op == GGML_OP_SCALE || c2->op == GGML_OP_CLAMP) &&
+                            chain_uses_exact(c2->src[0], c1) &&
                             c3->op == GGML_OP_DIV && c3->src[0] == w_in && chain_uses_exact(c3->src[1], c2)) {
                             sum_n = c1; sb_n = c2; div_n = c3;
                         }
                     }
                     if (sum_n && sb_n && div_n) {
-                        float s1 = 0.0f, b1 = 0.0f;
-                        read_scale_params(sb_n, &s1, &b1);
-                        if (s1 == 1.0f && b1 >= 0.0f && ggml_is_contiguous(div_n) &&
+                        bool  norm_ok   = false;
+                        bool  use_clamp = false;
+                        float norm_eps  = 0.0f;
+                        if (sb_n->op == GGML_OP_SCALE) {
+                            float s1 = 0.0f, b1 = 0.0f;
+                            read_scale_params(sb_n, &s1, &b1);
+                            norm_ok  = (s1 == 1.0f && b1 >= 0.0f);
+                            norm_eps = b1;
+                        } else {
+                            float cmin = 0.0f, cmax = 0.0f;
+                            std::memcpy(&cmin, sb_n->op_params, sizeof(float));
+                            std::memcpy(&cmax, (const char *) sb_n->op_params + 4, sizeof(float));
+                            norm_ok   = (cmin >= 0.0f && std::isinf(cmax) && cmax > 0.0f);
+                            use_clamp = true;
+                            norm_eps  = cmin;
+                        }
+                        if (norm_ok && ggml_is_contiguous(div_n) &&
                             ggml_nelements(div_n) == k_out * n_tokens) {
                             struct ggml_tensor * final_w = div_n;
                             float w_scale = 1.0f;
@@ -3711,8 +4422,11 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                     }
                                 }
                             }
-                            if (va_disjoint(logits, argsort) && va_disjoint(logits, final_w) &&
-                                va_disjoint(bias_t, argsort) && va_disjoint(bias_t, final_w) &&
+                            const bool argsort_ok = va_disjoint(logits, argsort) ||
+                                (n_tokens == 1) ||
+                                (agx_tensor_gpu_va(logits) == agx_tensor_gpu_va(argsort) && logits->nb[1] == argsort->nb[1]);
+                            const bool need_w_alias = (n_tokens > 1) && !va_disjoint(logits, final_w);
+                            if (va_disjoint(bias_t, argsort) && va_disjoint(bias_t, final_w) &&
                                 va_disjoint(argsort, final_w)) {
                                 int32_t fset[8];
                                 int fn = 0;
@@ -3737,7 +4451,97 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 int32_t      outs_ex[2] = { st->exec_idx_map.get(argsort), st->exec_idx_map.get(final_w) };
 
                                 const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins, extra_ins, n_extra, outs, outs_ex, 2);
-                                if (anc >= 0) {
+                                // Wave 4 (W4-3): Lock-free last-WG Router GEMM + Softmax/Sigmoid + Top-8 (+ optional M=2..8 AgxMoeM8Group)
+                                // Internal logits_va is placed in rotating rtr_io_bo (zero false WAW/WAR with shared expert!),
+                                // and last WG reads all M tokens + hits barrier() before writing ids_dst_va / w_dst_va ->
+                                // arbitrary overlap of argsort / final_w with logits or rx is 100% race-free for ALL M = 1..8!
+                                if (anc >= 0 && (w4_mask & 8u) != 0u &&
+                                    n_tokens >= 1 && n_tokens <= 8 && n_exp <= 256 && k_out == 8 &&
+                                    logits->op == GGML_OP_MUL_MAT && logits->src[0] && logits->src[1] &&
+                                    logits->ne[2] == 1 && logits->ne[3] == 1 &&
+                                    st->use_map.get(logits) == 1u && (logits->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                    const struct ggml_tensor * rw = logits->src[0];
+                                    const struct ggml_tensor * rx = logits->src[1];
+                                    const uint32_t rw_wt = (rw->type == GGML_TYPE_F32)  ? 0u :
+                                                           (rw->type == GGML_TYPE_F16)  ? 1u :
+                                                           (rw->type == GGML_TYPE_BF16) ? 2u : 99u;
+                                    const int64_t K_rtr = rw->ne[0];
+                                    const uint64_t rw_va = agx_tensor_gpu_va(rw);
+                                    const uint64_t rx_va = agx_tensor_gpu_va(rx);
+                                    const uint64_t rw_align = (rw_wt == 0u) ? 15ull : 7ull;
+                                    if (rw_wt <= 2u && !agx_tensor_is_repacked(rw) &&
+                                        K_rtr > 0 && (K_rtr & 3) == 0 && rw->ne[1] == n_exp &&
+                                        rx->type == GGML_TYPE_F32 && rx->nb[0] == sizeof(float) && (rx->nb[1] & 15u) == 0 &&
+                                        rw->nb[0] == ggml_type_size(rw->type) && ((rw->nb[1] & rw_align) == 0u) &&
+                                        ((rw_va & rw_align) == 0ull) && ((rx_va & 15ull) == 0ull) &&
+                                        va_disjoint(rw, argsort) && va_disjoint(rw, final_w)) {
+                                        const int32_t e_lmm = st->exec_idx_map.get(logits);
+                                        agx_va_range rtr_pins[2] = { tensor_va_range(rw), tensor_va_range(rx) };
+                                        bool rx_live_to_anc = true;
+                                        for (size_t j = e; j < (size_t) anc && rx_live_to_anc; ++j) {
+                                            if (in_idx_set(j, fset, fn)) continue;
+                                            if (va_range_overlap(raw_vas[j].w, rtr_pins[0]) ||
+                                                va_range_overlap(raw_vas[j].w, rtr_pins[1])) {
+                                                rx_live_to_anc = false;
+                                            }
+                                        }
+                                        if (rx_live_to_anc && e_lmm >= 0 && (size_t) e_lmm < e && can_absorb_prev(e_lmm, e, rtr_pins, 2)) {
+                                            if (!st->rtr_cnt_bo) {
+                                                st->rtr_cnt_bo = agx_bo_alloc(ctx->drm, AGX_PAGE_SIZE, AGX_BO_SLC_PIN | AGX_BO_ZERO, "ge-rtr-cnt");
+                                            }
+                                            if (!st->rtr_io_bo) {
+                                                st->rtr_io_bo = agx_bo_alloc(ctx->drm, 128u * 1024u, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "ge-rtr-io");
+                                            }
+                                            if (st->rtr_cnt_bo && st->rtr_io_bo) {
+                                                anchors[(size_t) e_lmm].cnt = 0u;
+                                                consumed[(size_t) e_lmm]    = 1u;
+                                                const uint32_t io_slot   = rtr_io_slot++ & 7u;
+                                                const uint64_t rtr_lg_va = st->rtr_io_bo->gpu_va + (uint64_t) io_slot * 16384ull;
+                                                const uint32_t n_wgs     = (uint32_t) ((n_exp + 3) / 4);
+                                                router_gemm_top8_push rpc{};
+                                                rpc.w_va        = rw_va;
+                                                rpc.x_va        = rx_va;
+                                                rpc.logits_va   = rtr_lg_va;
+                                                rpc.bias_va     = bias_t ? agx_tensor_gpu_va(bias_t) : 0ull;
+                                                rpc.ids_dst_va  = agx_tensor_gpu_va(argsort);
+                                                rpc.w_dst_va    = agx_tensor_gpu_va(final_w);
+                                                rpc.cnt_va      = st->rtr_cnt_bo->gpu_va + (uint64_t) ((rtr_cnt_slot++ & 31u) * 128u);
+                                                rpc.K           = (uint32_t) K_rtr;
+                                                rpc.n_exp       = (uint32_t) n_exp;
+                                                rpc.n_tokens    = (uint32_t) n_tokens;
+                                                rpc.n_wgs       = n_wgs;
+                                                rpc.w_row_B     = (uint32_t) rw->nb[1];
+                                                rpc.x_nb1_v4    = (uint32_t) (rx->nb[1] / 16u);
+                                                rpc.ids_nb1     = (uint32_t) (argsort->nb[1] / 4u);
+                                                rpc.rw_wt       = rw_wt;
+                                                rpc.flags       = (is_softmax_rtr ? 1u : 0u) | (use_clamp ? 2u : 0u);
+                                                rpc.norm_eps    = norm_eps;
+                                                rpc.w_scale     = w_scale;
+
+                                                agx_exec_item it{};
+                                                it.kind          = ITEM_ROUTER_GEMM_TOP8;
+                                                it.gx            = n_wgs;
+                                                it.gy            = 1u;
+                                                it.gz            = 1u;
+                                                it.u1            = io_slot;
+                                                it.nodes_covered = (uint32_t) fn + 1u;
+                                                it.add_read(tensor_va_range(rw));
+                                                it.add_read(tensor_va_range(rx));
+                                                if (bias_t) it.add_read(tensor_va_range(bias_t));
+                                                it.add_write({ rtr_lg_va, rtr_lg_va + (uint64_t) n_exp * (uint64_t) n_tokens * sizeof(float) });
+                                                it.add_write(outs[0]);
+                                                it.add_write(outs[1]);
+                                                it.set_push(rpc);
+                                                commit_single_item(anc, fset, fn, it);
+                                                st->stats.fused_router_hits++;
+                                                g_router++;
+                                                g_rtr_g++;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (anc >= 0 && argsort_ok && (!need_w_alias || !alias_scratch_locked[(size_t) anc])) {
                                     router_topk_norm_push pc{};
                                     pc.logits_va  = agx_tensor_gpu_va(logits);
                                     pc.bias_va    = bias_t ? agx_tensor_gpu_va(bias_t) : 0ull;
@@ -3747,8 +4551,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                     pc.k_out      = (uint32_t) k_out;
                                     pc.n_tokens   = (uint32_t) n_tokens;
                                     pc.ids_nb1    = (uint32_t) (argsort->nb[1] / 4u);
-                                    pc.norm_eps   = b1;
+                                    pc.norm_eps   = norm_eps;
                                     pc.w_scale    = w_scale;
+                                    pc.flags      = (is_softmax_rtr ? 1u : 0u) | (use_clamp ? 2u : 0u);
 
                                     agx_exec_item it{};
                                     it.kind          = ITEM_ROUTER_TOPK;
@@ -3756,6 +4561,13 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                     it.gy            = 1u;
                                     it.gz            = 1u;
                                     it.nodes_covered = (uint32_t) fn;
+                                    if (need_w_alias) {
+                                        it.uses_alias_scratch = true;
+                                        it.alias_flags        = 1u;
+                                        it.alias_floats0      = (uint32_t) (k_out * n_tokens);
+                                        it.alias_tmp_need_B   = (size_t) it.alias_floats0 * sizeof(float);
+                                        alias_scratch_locked[(size_t) anc] = 1u;
+                                    }
                                     for (int r = 0; r < n_ins; ++r) it.add_read(all_ins[r]);
                                     it.add_write(outs[0]);
                                     it.add_write(outs[1]);
@@ -3773,56 +4585,1263 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         }
 
         // --------------------------------------------------------------------
-        // Fusion 7: Sigmoid Gate (`SIGMOID(b) -> MUL(a, sig_b)`)
+        // Fusion 14 (Qwen4 HC Mix): `SCALE -> [VIEW_2D(0..n_lo)] -> SILU`
+        //   Fuses `lo_inject = SCALE(raw, 0.25)` + `lo = SILU(lo_inject[0:256])` into 1 WG/token!
         // --------------------------------------------------------------------
-        if (!no_fusion && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+        if (!no_fusion && node->op == GGML_OP_SCALE && node->type == GGML_TYPE_F32 &&
+            node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] <= 65535 &&
+            ggml_is_contiguous(node) && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(node->src[0]) && ggml_are_same_shape(node, node->src[0]) &&
             e + 1u < n_exec && !consumed[e + 1u]) {
-            struct ggml_tensor * mul_node = cgraph->nodes[st->exec_nodes[e + 1u]];
-            if (mul_node->op == GGML_OP_MUL && mul_node->type == GGML_TYPE_F32 &&
-                agx_tensor_gpu_va(mul_node) != 0) {
-                const struct ggml_tensor * a = nullptr;
-                if (mul_node->src[1] == node && chain_uses_exact(mul_node->src[1], node))      a = mul_node->src[0];
-                else if (mul_node->src[0] == node && chain_uses_exact(mul_node->src[0], node)) a = mul_node->src[1];
-                const struct ggml_tensor * b = node->src[0];
-                if (a && b && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
-                    ggml_are_same_shape(b, node) && agx_tensor_gpu_va(a) != 0) {
-                    bin_op_push pc{};
-                    pc.a_va = agx_tensor_gpu_va(a);
-                    pc.b_va = agx_tensor_gpu_va(b);
-                    pc.d_va = agx_tensor_gpu_va(mul_node);
-                    pc.ne0  = (uint32_t) mul_node->ne[0]; pc.ne1  = (uint32_t) mul_node->ne[1];
-                    pc.ne2  = (uint32_t) mul_node->ne[2]; pc.ne3  = (uint32_t) mul_node->ne[3];
-                    pc.ne00 = (uint32_t) a->ne[0];        pc.ne01 = (uint32_t) a->ne[1];
-                    pc.ne02 = (uint32_t) a->ne[2];        pc.ne03 = (uint32_t) a->ne[3];
-                    pc.ne10 = (uint32_t) b->ne[0];        pc.ne11 = (uint32_t) b->ne[1];
-                    pc.ne12 = (uint32_t) b->ne[2];        pc.ne13 = (uint32_t) b->ne[3];
-                    pc.nb00 = (uint32_t) (a->nb[0] / 4);  pc.nb01 = (uint32_t) (a->nb[1] / 4);
-                    pc.nb02 = (uint32_t) (a->nb[2] / 4);  pc.nb03 = (uint32_t) (a->nb[3] / 4);
-                    pc.nb10 = (uint32_t) (b->nb[0] / 4);  pc.nb11 = (uint32_t) (b->nb[1] / 4);
-                    pc.nb12 = (uint32_t) (b->nb[2] / 4);  pc.nb13 = (uint32_t) (b->nb[3] / 4);
-                    pc.nb0  = (uint32_t) (mul_node->nb[0] / 4); pc.nb1 = (uint32_t) (mul_node->nb[1] / 4);
-                    pc.nb2  = (uint32_t) (mul_node->nb[2] / 4); pc.nb3 = (uint32_t) (mul_node->nb[3] / 4);
-                    pc.op_kind = 5u;
-                    pc.total   = (uint32_t) ggml_nelements(mul_node);
-                    const bool vec4_ok = ggml_are_same_shape(a, b) && ggml_are_same_shape(a, mul_node) &&
-                                         ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(mul_node) &&
-                                         (pc.total & 3u) == 0u && ((pc.a_va | pc.b_va | pc.d_va) & 15ull) == 0ull;
-                    if (vec4_ok) pc.op_kind |= 0x100u;
+            struct ggml_tensor * silu_n = cgraph->nodes[st->exec_nodes[e + 1u]];
+            if (silu_n && silu_n->op == GGML_OP_UNARY && ggml_get_unary_op(silu_n) == GGML_UNARY_OP_SILU &&
+                silu_n->type == GGML_TYPE_F32 && ggml_is_contiguous(silu_n) &&
+                silu_n->ne[1] == node->ne[1] && silu_n->ne[2] == 1 && silu_n->ne[3] == 1 &&
+                silu_n->src[0] && agx_tensor_gpu_va(silu_n) != 0) {
+                const bool pure_chain = chain_uses_exact(silu_n->src[0], node) && silu_n->ne[0] == node->ne[0];
+                const bool split_view = !pure_chain &&
+                    silu_n->src[0]->op == GGML_OP_VIEW && silu_n->src[0]->view_src == node &&
+                    silu_n->src[0]->view_offs == 0 &&
+                    silu_n->src[0]->ne[0] == silu_n->ne[0] && silu_n->ne[0] <= node->ne[0] &&
+                    silu_n->src[0]->ne[1] == node->ne[1] && silu_n->src[0]->ne[2] == 1 && silu_n->src[0]->ne[3] == 1 &&
+                    silu_n->src[0]->nb[0] == sizeof(float) && silu_n->src[0]->nb[1] == node->nb[1];
+                const struct ggml_tensor * a = node->src[0];
+                if ((pure_chain || split_view) &&
+                    (pure_chain ? va_same_or_disjoint(a, silu_n) : va_disjoint(a, silu_n)) &&
+                    (pure_chain || (va_disjoint(node, silu_n) && va_same_or_disjoint(a, node)))) {
+                    unary_op_push pc{};
+                    pc.a_va    = agx_tensor_gpu_va(a);
+                    pc.d_va    = agx_tensor_gpu_va(silu_n);
+                    pc.d2_va   = pure_chain ? 0ull : agx_tensor_gpu_va(node);
+                    pc.ne0     = (uint32_t) node->ne[0];
+                    pc.ne1     = (uint32_t) node->ne[1];
+                    pc.ne2     = 1u;
+                    pc.ne3     = 1u;
+                    pc.nb00    = 1u;
+                    pc.nb01    = (uint32_t) (a->nb[1] / 4u);
+                    pc.nb0     = 1u;
+                    pc.nb1     = (uint32_t) (silu_n->nb[1] / 4u);
+                    pc.op_kind = 32u;
+                    pc.total   = (uint32_t) ggml_nelements(node);
+                    read_scale_params(node, &pc.p0, &pc.p1);
+                    pc.split_n = (uint32_t) silu_n->ne[0];
+                    pc.d2_nb1  = (uint32_t) (node->nb[1] / 4u);
 
                     int32_t fset[2] = { (int32_t) e, (int32_t) (e + 1u) };
                     agx_exec_item it{};
-                    it.kind = ITEM_BIN_OP;
-                    it.gx = vec4_ok ? (((pc.total >> 2u) + 255u) / 256u) : ((pc.total + 255u) / 256u);
-                    it.gy = 1u; it.gz = 1u;
+                    it.kind          = ITEM_UNARY_OP;
+                    it.gx            = (pc.ne0 <= 1024u) ? 1u : ((pc.ne0 + 255u) / 256u);
+                    it.gy            = pc.ne1;
+                    it.gz            = 1u;
                     it.nodes_covered = 2u;
                     it.add_read(tensor_va_range(a));
-                    it.add_read(tensor_va_range(b));
-                    it.add_write(tensor_va_range(mul_node));
+                    it.add_write(tensor_va_range(silu_n));
+                    if (!pure_chain) it.add_write(tensor_va_range(node));
                     it.set_push(pc);
                     commit_single_item((int32_t) e, fset, 2, it);
-                    st->stats.fused_sig_mul_hits++;
-                    g_sig_mul++;
+                    g_sc_silu++;
                     continue;
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 15 (Qwen4 HC Combine): `SIGMOID(inject) -> [SCALE(2.0)] -> DSV4_HC_POST`
+        //   Absorbs tiny 4-float SIGMOID + SCALE(2.0) directly into k_glsl_dsv4_hc_post!
+        // --------------------------------------------------------------------
+        if (!no_fusion && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+            node->type == GGML_TYPE_F32 && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
+            node->ne[0] == 4 && node->ne[2] == 1 && node->ne[3] == 1) {
+            struct ggml_tensor * sc_n   = nullptr;
+            struct ggml_tensor * post_n = next_single_use_compute(node, false);
+            float p_scale = 1.0f, p_bias = 0.0f;
+            if (post_n && post_n->op == GGML_OP_SCALE && post_n->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(node, post_n)) {
+                sc_n = post_n;
+                read_scale_params(sc_n, &p_scale, &p_bias);
+                post_n = next_single_use_compute(sc_n, false);
+            }
+            const struct ggml_tensor * p_leaf = sc_n ? (const struct ggml_tensor *) sc_n : (const struct ggml_tensor *) node;
+            if (post_n && post_n->op == GGML_OP_DSV4_HC_POST && post_n->src[0] && post_n->src[1] && post_n->src[2] &&
+                chain_uses_exact(post_n->src[2], p_leaf)) {
+                const struct ggml_tensor * x     = post_n->src[0];
+                const struct ggml_tensor * r     = post_n->src[1];
+                const struct ggml_tensor * p_raw = node->src[0];
+                const struct ggml_tensor * c     = post_n->src[3];
+                if (p_raw->ne[0] == 4 && p_raw->ne[1] == x->ne[1] && p_raw->ne[2] == 1 && p_raw->ne[3] == 1 &&
+                    (p_raw->nb[0] & 3u) == 0 && (p_raw->nb[1] & 3u) == 0 && agx_tensor_gpu_va(p_raw) != 0) {
+                    int32_t fset[3];
+                    int fn = 0;
+                    fset[fn++] = (int32_t) e;
+                    if (sc_n) fset[fn++] = st->exec_idx_map.get(sc_n);
+                    const int32_t e_post = st->exec_idx_map.get(post_n);
+                    fset[fn++] = e_post;
+
+                    agx_va_range all_ins[4];
+                    int32_t      all_prods[4];
+                    int n_ins = 0;
+                    all_ins[n_ins] = tensor_va_range(x);     all_prods[n_ins++] = tensor_prod_idx(x);
+                    all_ins[n_ins] = tensor_va_range(r);     all_prods[n_ins++] = tensor_prod_idx(r);
+                    all_ins[n_ins] = tensor_va_range(p_raw); all_prods[n_ins++] = tensor_prod_idx(p_raw);
+                    if (c) { all_ins[n_ins] = tensor_va_range(c); all_prods[n_ins++] = tensor_prod_idx(c); }
+                    agx_va_range extra_ins[3] = { tensor_va_range(x), tensor_va_range(r), c ? tensor_va_range(c) : agx_va_range{0, 0} };
+                    const int n_extra = c ? 3 : 2;
+                    agx_va_range outs[1] = { tensor_va_range(post_n) };
+                    int32_t outs_ex[1]   = { e_post };
+
+                    const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                                         extra_ins, n_extra, outs, outs_ex, 1);
+                    // Wave 4 (W4-1): Fuse trailing grouped RMSNorm+MUL (`build_hc_mix`) directly into DSV4_HC_POST!
+                    //   Computes BOTH res_hc = DSV4_HC_POST(...) and xn = RMSNorm(res_hc) * w_norm in 1 pass (80x/tok)!
+                    bool did_hcpn = false;
+                    if (anc >= 0 && (w4_mask & 1u) != 0u &&
+                        post_n->ne[1] == 4 && post_n->ne[3] == 1 && (x->ne[0] & 3) == 0 &&
+                        x->nb[0] == sizeof(float) && r->nb[0] == sizeof(float) && post_n->nb[0] == sizeof(float) &&
+                        (x->nb[1] & 15u) == 0 && (r->nb[1] & 15u) == 0 && (r->nb[2] & 15u) == 0 &&
+                        (post_n->nb[1] & 15u) == 0 && (post_n->nb[2] & 15u) == 0 &&
+                        (((agx_tensor_gpu_va(x) | agx_tensor_gpu_va(r) | agx_tensor_gpu_va(post_n)) & 15ull) == 0ull)) {
+                        struct ggml_tensor * rms_n = nullptr;
+                        struct ggml_tensor * mul_n = nullptr;
+                        const struct ggml_tensor * w_norm = nullptr;
+                        const size_t rms_end = std::min(n_exec, (size_t) e_post + 8u);
+                        for (size_t j = (size_t) e_post + 1u; j < rms_end; ++j) {
+                            if (consumed[j]) continue;
+                            struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                            if (cand->op == GGML_OP_RMS_NORM && cand->type == GGML_TYPE_F32 &&
+                                cand->src[0] && strip_reshape(cand->src[0]) == post_n &&
+                                ggml_are_same_shape(cand, post_n)) {
+                                struct ggml_tensor * mn = next_single_use_compute(cand, false);
+                                if (mn && mn->op == GGML_OP_MUL && mn->type == GGML_TYPE_F32 &&
+                                    ggml_are_same_shape(mn, cand) && mn->nb[0] == sizeof(float) &&
+                                    (mn->nb[1] & 15u) == 0 && (mn->nb[2] & 15u) == 0 &&
+                                    (agx_tensor_gpu_va(mn) & 15ull) == 0ull) {
+                                    const struct ggml_tensor * wn = nullptr;
+                                    if (chain_uses_exact(mn->src[0], cand))      wn = mn->src[1];
+                                    else if (chain_uses_exact(mn->src[1], cand)) wn = mn->src[0];
+                                    if (wn && wn->type == GGML_TYPE_F32 && wn->nb[0] == sizeof(float) &&
+                                        wn->ne[0] == x->ne[0] && (wn->ne[1] == 4 || wn->ne[1] == 1) &&
+                                        wn->ne[2] == 1 && wn->ne[3] == 1 &&
+                                        (wn->ne[1] == 1 || (wn->nb[1] & 15u) == 0) &&
+                                        (agx_tensor_gpu_va(wn) & 15ull) == 0ull) {
+                                        rms_n  = cand;
+                                        mul_n  = mn;
+                                        w_norm = wn;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        const bool mul_r_safe = (c == nullptr && x->ne[0] <= 4096 &&
+                                                 mul_n && mul_n->nb[1] == r->nb[1] && mul_n->nb[2] == r->nb[2])
+                                              ? va_same_or_disjoint(mul_n, r)
+                                              : va_disjoint(mul_n, r);
+                        const bool fast_4wg_ok =
+                            rms_n && mul_n && w_norm &&
+                            va_disjoint(mul_n, post_n) && va_disjoint(mul_n, x) && mul_r_safe &&
+                            va_disjoint(mul_n, p_raw)  && va_disjoint(mul_n, c) && va_disjoint(mul_n, w_norm) &&
+                            va_disjoint(post_n, x)     && va_disjoint(post_n, p_raw) &&
+                            va_disjoint(post_n, c)     && va_disjoint(post_n, w_norm) &&
+                            (c == nullptr ? va_same_or_disjoint(post_n, r) : va_disjoint(post_n, r));
+                        // 1-WG-per-token alias-safe rescue (flags |= 4u, gx=1, n_embd <= 2048):
+                        //   Reads ALL inputs (x, r[0..3], p_raw, c) into registers before barrier(), then writes
+                        //   post_n & mul_n -> 100% race-free at M==1 (single WG) or token-aligned in-place for M>=2!
+                        const bool tok1_r_safe = (x->ne[1] == 1) ||
+                            ((mul_n && mul_n->nb[2] == r->nb[2]) ? va_same_or_disjoint(mul_n, r) : va_disjoint(mul_n, r));
+                        const bool tok1_pr_safe = (x->ne[1] == 1) ||
+                            ((post_n->nb[2] == r->nb[2]) ? va_same_or_disjoint(post_n, r) : va_disjoint(post_n, r));
+                        const bool safe_1wg_ok =
+                            !fast_4wg_ok && rms_n && mul_n && w_norm && x->ne[0] <= 2048 &&
+                            va_disjoint(mul_n, post_n) && va_disjoint(mul_n, w_norm) && va_disjoint(post_n, w_norm) &&
+                            (x->ne[1] == 1
+                                ? true
+                                : (va_disjoint(mul_n, x) && va_disjoint(mul_n, p_raw) && va_disjoint(mul_n, c) &&
+                                   va_disjoint(post_n, x) && va_disjoint(post_n, p_raw) && va_disjoint(post_n, c) &&
+                                   tok1_r_safe && tok1_pr_safe));
+                        // 1-WG 2-pass all-token alias-safe rescue (flags |= 8u, gx=1, gy=1, M=2..16):
+                        //   Preloads all tokens of (p, c) into SRAM before Pass 1 writes post_n (and loads
+                        //   rv0..rv3 before writing db[0..3]), then Pass 2 normalizes post_n -> mul_n!
+                        const bool r_same_2p = (post_n->nb[1] == r->nb[1] && post_n->nb[2] == r->nb[2])
+                                             ? va_same_or_disjoint(post_n, r)
+                                             : va_disjoint(post_n, r);
+                        const bool safe_2pass_ok =
+                            !fast_4wg_ok && !safe_1wg_ok && rms_n && mul_n && w_norm &&
+                            x->ne[1] >= 2 && x->ne[1] <= 16 &&
+                            va_disjoint(mul_n, post_n) && va_disjoint(mul_n, w_norm) && va_disjoint(post_n, w_norm) &&
+                            va_disjoint(post_n, x) && r_same_2p;
+                        if (fast_4wg_ok || safe_1wg_ok || safe_2pass_ok) {
+                            const bool use_1wg    = safe_1wg_ok;
+                            const bool use_2pass  = safe_2pass_ok;
+                            int32_t pfset[5];
+                            int pfn = 0;
+                            for (int k = 0; k < fn; ++k) pfset[pfn++] = fset[k];
+                            pfset[pfn++] = st->exec_idx_map.get(rms_n);
+                            const int32_t e_mul = st->exec_idx_map.get(mul_n);
+                            pfset[pfn++] = e_mul;
+
+                            agx_va_range p_ins[5];
+                            int32_t      p_prods[5];
+                            int np_ins = 0;
+                            for (int k = 0; k < n_ins; ++k) { p_ins[np_ins] = all_ins[k]; p_prods[np_ins++] = all_prods[k]; }
+                            p_ins[np_ins] = tensor_va_range(w_norm); p_prods[np_ins++] = tensor_prod_idx(w_norm);
+
+                            agx_va_range p_extra[5];
+                            int np_extra = 0;
+                            for (int k = 0; k < np_ins; ++k) {
+                                if (p_prods[k] >= (int32_t) e) p_extra[np_extra++] = p_ins[k];
+                            }
+                            agx_va_range p_outs[2]   = { tensor_va_range(post_n), tensor_va_range(mul_n) };
+                            int32_t      p_out_ex[2] = { e_post, e_mul };
+                            const int32_t panc = find_safe_anchor(pfset, pfn, p_ins, p_prods, np_ins,
+                                                                  p_extra, np_extra, p_outs, p_out_ex, 2);
+                            if (panc >= 0) {
+                                hc_post_norm_push hpc{};
+                                hpc.x_va     = agx_tensor_gpu_va(x);
+                                hpc.r_va     = agx_tensor_gpu_va(r);
+                                hpc.p_va     = agx_tensor_gpu_va(p_raw);
+                                hpc.c_va     = c ? agx_tensor_gpu_va(c) : 0ull;
+                                hpc.d_va     = agx_tensor_gpu_va(post_n);
+                                hpc.w_va     = agx_tensor_gpu_va(w_norm);
+                                hpc.xn_va    = agx_tensor_gpu_va(mul_n);
+                                hpc.n_embd   = (uint32_t) x->ne[0];
+                                hpc.n_tokens = (uint32_t) x->ne[1];
+                                hpc.nbx1     = (uint32_t) (x->nb[1] / 4u);
+                                hpc.nbr1     = (uint32_t) (r->nb[1] / 4u);
+                                hpc.nbr2     = (uint32_t) (r->nb[2] / 4u);
+                                hpc.nbp0     = (uint32_t) (p_raw->nb[0] / 4u);
+                                hpc.nbp1     = (uint32_t) (p_raw->nb[1] / 4u);
+                                if (c) {
+                                    hpc.nbc0 = (uint32_t) (c->nb[0] / 4u);
+                                    hpc.nbc1 = (uint32_t) (c->nb[1] / 4u);
+                                    hpc.nbc2 = (uint32_t) (c->nb[2] / 4u);
+                                }
+                                hpc.nbd1     = (uint32_t) (post_n->nb[1] / 4u);
+                                hpc.nbd2     = (uint32_t) (post_n->nb[2] / 4u);
+                                hpc.nbw1     = (uint32_t) (w_norm->nb[1] / 4u);
+                                hpc.nbxn1    = (uint32_t) (mul_n->nb[1] / 4u);
+                                hpc.nbxn2    = (uint32_t) (mul_n->nb[2] / 4u);
+                                hpc.flags    = 1u | (w_norm->ne[1] == 1 ? 2u : 0u) | (use_1wg ? 4u : 0u) |
+                                               (use_2pass ? 8u : 0u);
+                                hpc.p_scale  = p_scale;
+                                hpc.p_bias   = p_bias;
+                                std::memcpy(&hpc.norm_eps, rms_n->op_params, sizeof(float));
+
+                                agx_exec_item it{};
+                                it.kind          = ITEM_HC_POST_NORM;
+                                it.gx            = (use_1wg || use_2pass) ? 1u : 4u;
+                                it.gy            = use_2pass ? 1u : hpc.n_tokens;
+                                it.gz            = 1u;
+                                it.nodes_covered = (uint32_t) pfn;
+                                for (int k = 0; k < np_ins; ++k) it.add_read(p_ins[k]);
+                                it.add_write(p_outs[0]);
+                                it.add_write(p_outs[1]);
+                                it.set_push(hpc);
+                                commit_single_item(panc, pfset, pfn, it);
+                                g_hcpn++;
+                                g_hc_post++;
+                                g_rms_mul++;
+                                did_hcpn = true;
+                            }
+                        }
+                    }
+                    if (did_hcpn) continue;
+                    const bool hcp_va_ok = va_disjoint(post_n, x) && va_disjoint(post_n, p_raw) &&
+                                           va_disjoint(post_n, c) &&
+                                           (c == nullptr ? va_same_or_disjoint(post_n, r) : va_disjoint(post_n, r));
+                    if (anc >= 0 && hcp_va_ok) {
+                        dsv4_hc_post_push pc{};
+                        pc.x_va     = agx_tensor_gpu_va(x);
+                        pc.r_va     = agx_tensor_gpu_va(r);
+                        pc.p_va     = agx_tensor_gpu_va(p_raw);
+                        pc.c_va     = c ? agx_tensor_gpu_va(c) : 0ull;
+                        pc.d_va     = agx_tensor_gpu_va(post_n);
+                        pc.n_embd   = (uint32_t) x->ne[0];
+                        pc.n_tokens = (uint32_t) x->ne[1];
+                        pc.nbx0     = (uint32_t) (x->nb[0] / 4);
+                        pc.nbx1     = (uint32_t) (x->nb[1] / 4);
+                        pc.nbr0     = (uint32_t) (r->nb[0] / 4);
+                        pc.nbr1     = (uint32_t) (r->nb[1] / 4);
+                        pc.nbr2     = (uint32_t) (r->nb[2] / 4);
+                        pc.nbp0     = (uint32_t) (p_raw->nb[0] / 4);
+                        pc.nbp1     = (uint32_t) (p_raw->nb[1] / 4);
+                        if (c) {
+                            pc.nbc0 = (uint32_t) (c->nb[0] / 4);
+                            pc.nbc1 = (uint32_t) (c->nb[1] / 4);
+                            pc.nbc2 = (uint32_t) (c->nb[2] / 4);
+                        }
+                        pc.nbd0    = (uint32_t) (post_n->nb[0] / 4);
+                        pc.nbd1    = (uint32_t) (post_n->nb[1] / 4);
+                        pc.nbd2    = (uint32_t) (post_n->nb[2] / 4);
+                        pc.flags   = 1u;
+                        pc.p_scale = p_scale;
+                        pc.p_bias  = p_bias;
+                        const bool v4_ok = (pc.nbx0 == 1u && pc.nbr0 == 1u && pc.nbd0 == 1u) &&
+                                           ((pc.n_embd & 3u) == 0u) &&
+                                           ((pc.nbx1 & 3u) == 0u) && ((pc.nbr1 & 3u) == 0u) && ((pc.nbr2 & 3u) == 0u) &&
+                                           ((pc.nbd1 & 3u) == 0u) && ((pc.nbd2 & 3u) == 0u) &&
+                                           (((pc.x_va | pc.r_va | pc.d_va) & 15ull) == 0ull);
+                        if (v4_ok) pc.flags |= 2u;
+
+                        agx_exec_item it{};
+                        it.kind          = ITEM_DSV4_HC_POST;
+                        it.gx            = v4_ok ? (((pc.n_embd >> 2u) + 255u) / 256u) : ((pc.n_embd + 255u) / 256u);
+                        it.gy            = pc.n_tokens;
+                        it.gz            = 1u;
+                        it.nodes_covered = (uint32_t) fn;
+                        for (int k = 0; k < n_ins; ++k) it.add_read(all_ins[k]);
+                        it.add_write(outs[0]);
+                        it.set_push(pc);
+                        commit_single_item(anc, fset, fn, it);
+                        g_hc_post++;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 7 (Upgraded): Sigmoid Gate (`SIGMOID(b) -> MUL(a, sig_b) [-> ADD(c, mul)]`)
+        //   Covers Qwen4 Shared Experts (`moe_out + ffn_shexp * sigmoid(shared_gate)`) and FullAttn Gate!
+        // --------------------------------------------------------------------
+        if (!no_fusion && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+            struct ggml_tensor * mul_node = next_single_use_compute(node, false);
+            if (mul_node && mul_node->op == GGML_OP_MUL && mul_node->type == GGML_TYPE_F32 &&
+                agx_tensor_gpu_va(mul_node) != 0) {
+                const struct ggml_tensor * a = nullptr;
+                const struct ggml_tensor * sig_arg = nullptr;
+                if (chain_uses_exact(mul_node->src[1], node))      { a = mul_node->src[0]; sig_arg = mul_node->src[1]; }
+                else if (chain_uses_exact(mul_node->src[0], node)) { a = mul_node->src[1]; sig_arg = mul_node->src[0]; }
+                const struct ggml_tensor * b = node->src[0];
+                const int32_t e_mul = st->exec_idx_map.get(mul_node);
+                if (a && b && sig_arg && ggml_are_same_shape(sig_arg, node) &&
+                    e_mul > (int32_t) e && !consumed[(size_t) e_mul] &&
+                    a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(b, node) && agx_tensor_gpu_va(a) != 0) {
+                    auto elem_va_safe = [&](const struct ggml_tensor * dst_t, const struct ggml_tensor * src_t) -> bool {
+                        if (!src_t || va_disjoint(dst_t, src_t)) return true;
+                        return ggml_are_same_shape(src_t, dst_t) && ggml_is_contiguous(src_t) &&
+                               ggml_is_contiguous(dst_t) && agx_tensor_gpu_va(src_t) == agx_tensor_gpu_va(dst_t);
+                    };
+                    struct ggml_tensor *       dst_node = mul_node;
+                    const struct ggml_tensor * c        = nullptr;
+                    int32_t fset[3] = { (int32_t) e, e_mul, -1 };
+                    int     fn      = 2;
+                    int32_t anc     = -1;
+
+                    // Optional trailing ADD(c, mul_node): `c + a * sigmoid(b)` (40x/tok in Qwen4 Shared Experts!)
+                    struct ggml_tensor * add_n = next_single_use_compute(mul_node, false);
+                    if (add_n && add_n->op == GGML_OP_ADD && add_n->type == GGML_TYPE_F32 &&
+                        ggml_are_same_shape(mul_node, add_n) && ggml_is_contiguous(add_n) &&
+                        agx_tensor_gpu_va(add_n) != 0) {
+                        const struct ggml_tensor * c_cand =
+                            chain_uses_exact(add_n->src[0], mul_node) ? add_n->src[1] :
+                            (chain_uses_exact(add_n->src[1], mul_node) ? add_n->src[0] : nullptr);
+                        const int32_t e_add = st->exec_idx_map.get(add_n);
+                        if (c_cand && e_add > e_mul && !consumed[(size_t) e_add] &&
+                            c_cand->type == GGML_TYPE_F32 && ggml_is_contiguous(c_cand) &&
+                            ggml_are_same_shape(c_cand, add_n) && agx_tensor_gpu_va(c_cand) != 0 &&
+                            elem_va_safe(add_n, a) && elem_va_safe(add_n, b) && elem_va_safe(add_n, c_cand)) {
+                            int32_t cand_fset[3] = { (int32_t) e, e_mul, e_add };
+                            agx_va_range all_ins[3] = { tensor_va_range(a), tensor_va_range(b), tensor_va_range(c_cand) };
+                            int32_t all_prods[3]    = { tensor_prod_idx(a), tensor_prod_idx(b), tensor_prod_idx(c_cand) };
+                            agx_va_range extra_ins[2] = { tensor_va_range(a), tensor_va_range(c_cand) };
+                            agx_va_range outs[1]    = { tensor_va_range(add_n) };
+                            int32_t outs_ex[1]      = { e_add };
+                            const int32_t cand_anc = find_safe_anchor(cand_fset, 3, all_ins, all_prods, 3,
+                                                                      extra_ins, 2, outs, outs_ex, 1);
+                            if (cand_anc >= 0) {
+                                dst_node = add_n;
+                                c        = c_cand;
+                                fset[2]  = e_add;
+                                fn       = 3;
+                                anc      = cand_anc;
+                            }
+                        }
+                    }
+
+                    if (anc < 0 && elem_va_safe(mul_node, a) && elem_va_safe(mul_node, b)) {
+                        agx_va_range all_ins[2] = { tensor_va_range(a), tensor_va_range(b) };
+                        int32_t all_prods[2]    = { tensor_prod_idx(a), tensor_prod_idx(b) };
+                        agx_va_range extra_ins[1] = { tensor_va_range(a) };
+                        agx_va_range outs[1]    = { tensor_va_range(mul_node) };
+                        int32_t outs_ex[1]      = { e_mul };
+                        anc = find_safe_anchor(fset, 2, all_ins, all_prods, 2,
+                                               extra_ins, 1, outs, outs_ex, 1);
+                    }
+
+                    if (anc >= 0) {
+                        bin_op_push pc{};
+                        pc.a_va = agx_tensor_gpu_va(a);
+                        pc.b_va = agx_tensor_gpu_va(b);
+                        pc.d_va = agx_tensor_gpu_va(dst_node);
+                        pc.c_va = c ? agx_tensor_gpu_va(c) : 0ull;
+                        pc.ne0  = (uint32_t) dst_node->ne[0]; pc.ne1  = (uint32_t) dst_node->ne[1];
+                        pc.ne2  = (uint32_t) dst_node->ne[2]; pc.ne3  = (uint32_t) dst_node->ne[3];
+                        pc.ne00 = (uint32_t) a->ne[0];        pc.ne01 = (uint32_t) a->ne[1];
+                        pc.ne02 = (uint32_t) a->ne[2];        pc.ne03 = (uint32_t) a->ne[3];
+                        pc.ne10 = (uint32_t) b->ne[0];        pc.ne11 = (uint32_t) b->ne[1];
+                        pc.ne12 = (uint32_t) b->ne[2];        pc.ne13 = (uint32_t) b->ne[3];
+                        pc.nb00 = (uint32_t) (a->nb[0] / 4);  pc.nb01 = (uint32_t) (a->nb[1] / 4);
+                        pc.nb02 = (uint32_t) (a->nb[2] / 4);  pc.nb03 = (uint32_t) (a->nb[3] / 4);
+                        pc.nb10 = (uint32_t) (b->nb[0] / 4);  pc.nb11 = (uint32_t) (b->nb[1] / 4);
+                        pc.nb12 = (uint32_t) (b->nb[2] / 4);  pc.nb13 = (uint32_t) (b->nb[3] / 4);
+                        pc.nb0  = (uint32_t) (dst_node->nb[0] / 4); pc.nb1 = (uint32_t) (dst_node->nb[1] / 4);
+                        pc.nb2  = (uint32_t) (dst_node->nb[2] / 4); pc.nb3 = (uint32_t) (dst_node->nb[3] / 4);
+                        pc.op_kind = c ? 6u : 5u;
+                        pc.total   = (uint32_t) ggml_nelements(dst_node);
+                        const bool c_v4_ok = (!c || (pc.c_va & 15ull) == 0ull);
+                        const bool vec4_ok = c_v4_ok && ggml_are_same_shape(a, b) && ggml_are_same_shape(a, dst_node) &&
+                                             ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(dst_node) &&
+                                             (pc.total & 3u) == 0u && ((pc.a_va | pc.b_va | pc.d_va) & 15ull) == 0ull;
+                        const bool bcast3d_ok = !vec4_ok && c_v4_ok && ggml_are_same_shape(a, dst_node) &&
+                                                ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(dst_node) &&
+                                                dst_node->ne[3] == 1 && b->ne[3] == 1 &&
+                                                (pc.ne0 & 3u) == 0u && pc.ne1 <= 65535u && pc.ne2 <= 65535u &&
+                                                (pc.ne10 == pc.ne0 || pc.ne10 == 1u) &&
+                                                (pc.ne11 == pc.ne1 || pc.ne11 == 1u) &&
+                                                (pc.ne12 == pc.ne2 || pc.ne12 == 1u) &&
+                                                ((pc.a_va | pc.d_va) & 15ull) == 0ull &&
+                                                (pc.ne10 == 1u || (pc.b_va & 15ull) == 0ull);
+
+                        agx_exec_item it{};
+                        it.kind = ITEM_BIN_OP;
+                        if (vec4_ok) {
+                            pc.op_kind |= 0x100u;
+                            it.gx = ((pc.total >> 2u) + 255u) / 256u;
+                            it.gy = 1u; it.gz = 1u;
+                        } else if (bcast3d_ok) {
+                            pc.op_kind |= 0x200u;
+                            it.gx = ((pc.ne0 >> 2u) + 255u) / 256u;
+                            it.gy = pc.ne1; it.gz = pc.ne2;
+                        } else {
+                            it.gx = (pc.total + 255u) / 256u;
+                            it.gy = 1u; it.gz = 1u;
+                        }
+                        it.nodes_covered = (uint32_t) fn;
+                        it.add_read(tensor_va_range(a));
+                        it.add_read(tensor_va_range(b));
+                        if (c) it.add_read(tensor_va_range(c));
+                        it.add_write(tensor_va_range(dst_node));
+                        it.set_push(pc);
+                        commit_single_item(anc, fset, fn, it);
+                        st->stats.fused_sig_mul_hits++;
+                        g_sig_mul++;
+                        if (c) g_sig_add++;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion W4-2a (Qwen4 HC Down+Inject):
+        //   MUL_MAT(w_down_inject, xn) -> SCALE(0.25) -> [VIEW_2D(0..n_lo)] -> SILU
+        //   Fused via Track A `AGX_GEMM_EPILOGUE_SCALE_SPLIT_SILU` (81x/tok)!
+        // --------------------------------------------------------------------
+        if (!no_fusion && (w4_mask & 2u) != 0u && node->op == GGML_OP_MUL_MAT &&
+            node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            ggml_is_contiguous(node) && node->src[0] && node->src[1] &&
+            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->nb[0] == sizeof(float) &&
+            (node->src[1]->nb[1] & 3u) == 0 && agx_gemm_supports_mul_mat(node)) {
+            struct ggml_tensor * sc_n = next_single_use_compute(node, false);
+            if (sc_n && sc_n->op == GGML_OP_SCALE && sc_n->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(sc_n) && ggml_are_same_shape(sc_n, node) &&
+                (sc_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                const int32_t e_sc = st->exec_idx_map.get(sc_n);
+                struct ggml_tensor * silu_n = nullptr;
+                bool pure_chain = false;
+                bool split_view = false;
+                const size_t s_end = (e_sc >= 0) ? std::min(n_exec, (size_t) e_sc + 4u) : 0u;
+                for (size_t j = (size_t) e_sc + 1u; j < s_end; ++j) {
+                    if (consumed[j]) continue;
+                    struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                    if (cand->op == GGML_OP_UNARY && ggml_get_unary_op(cand) == GGML_UNARY_OP_SILU &&
+                        cand->type == GGML_TYPE_F32 && ggml_is_contiguous(cand) &&
+                        cand->ne[1] == sc_n->ne[1] && cand->ne[2] == 1 && cand->ne[3] == 1 &&
+                        cand->src[0] && agx_tensor_gpu_va(cand) != 0ull) {
+                        if (chain_uses_exact(cand->src[0], sc_n) && cand->ne[0] == sc_n->ne[0]) {
+                            silu_n = cand; pure_chain = true; break;
+                        }
+                        if (cand->src[0]->op == GGML_OP_VIEW && cand->src[0]->view_src == sc_n &&
+                            cand->src[0]->view_offs == 0 &&
+                            cand->src[0]->ne[0] == cand->ne[0] && cand->ne[0] < sc_n->ne[0] &&
+                            cand->src[0]->ne[1] == sc_n->ne[1] && cand->src[0]->ne[2] == 1 && cand->src[0]->ne[3] == 1 &&
+                            cand->src[0]->nb[0] == sizeof(float) && cand->src[0]->nb[1] == sc_n->nb[1] &&
+                            st->use_map.get(cand->src[0]) == 1u && st->use_map.get(sc_n) == 2u) {
+                            const size_t n_lo_B = (size_t) cand->ne[0] * sizeof(float);
+                            bool other_is_tail_view = false;
+                            const int k_sc = st->exec_nodes[(size_t) e_sc];
+                            for (int k = k_sc + 1; k < cgraph->n_nodes; ++k) {
+                                const struct ggml_tensor * u = cgraph->nodes[k];
+                                if (u && u != cand->src[0] && u->op == GGML_OP_VIEW &&
+                                    u->view_src == sc_n && u->view_offs >= n_lo_B) {
+                                    other_is_tail_view = true;
+                                    break;
+                                }
+                            }
+                            if (other_is_tail_view) {
+                                silu_n = cand; split_view = true; break;
+                            }
+                        }
+                    }
+                }
+                if (silu_n && (pure_chain || split_view)) {
+                    const struct ggml_tensor * w = node->src[0];
+                    const struct ggml_tensor * x = node->src[1];
+                    agx_weight_layout w_layout = AGX_WEIGHT_F32;
+                    if (agx_gemm_infer_weight_layout(w, &w_layout)) {
+                        const uint32_t n_lo = (uint32_t) silu_n->ne[0];
+                        agx_gemm_desc desc{};
+                        desc.w_va           = agx_tensor_gpu_va(w);
+                        desc.x_va           = agx_tensor_gpu_va(x);
+                        desc.y_va           = agx_tensor_gpu_va(silu_n);
+                        desc.M              = (uint32_t) x->ne[1];
+                        desc.N              = (uint32_t) w->ne[1];
+                        desc.K              = (uint32_t) w->ne[0];
+                        desc.x_stride_elems = (uint32_t) (x->nb[1] / 4u);
+                        desc.y_stride_elems = (uint32_t) (silu_n->nb[1] / 4u);
+                        desc.batch_count    = 1u;
+                        desc.w_bcast_div    = 1u;
+                        desc.layout         = w_layout;
+                        desc.prec_f32       = (ggml_get_op_params_i32(node, 0) == GGML_PREC_F32);
+                        desc.post_barrier   = AGX_BARRIER_NONE;
+                        desc.epilogue       = AGX_GEMM_EPILOGUE_SCALE_SPLIT_SILU;
+                        desc.ep_aux_va      = split_view ? (agx_tensor_gpu_va(sc_n) + (uint64_t) n_lo * sizeof(float)) : 0ull;
+                        desc.ep_aux_stride  = split_view ? (uint32_t) (sc_n->nb[1] / 4u) : 0u;
+                        desc.ep_split_n     = n_lo;
+                        read_scale_params(sc_n, &desc.ep_scale, &desc.ep_bias);
+
+                        if (agx_gemm_supports_epilogue(desc) &&
+                            va_disjoint(x, silu_n) && va_disjoint(w, silu_n) &&
+                            (!split_view || (va_disjoint(x, sc_n) && va_disjoint(w, sc_n) && va_disjoint(silu_n, sc_n)))) {
+                            const int32_t e_silu = st->exec_idx_map.get(silu_n);
+                            int32_t fset[3] = { (int32_t) e, e_sc, e_silu };
+                            agx_va_range all_ins[2]  = { tensor_va_range(w), tensor_va_range(x) };
+                            int32_t      all_prods[2] = { tensor_prod_idx(w), tensor_prod_idx(x) };
+                            agx_va_range outs[2]     = { tensor_va_range(silu_n), split_view ? tensor_va_range(sc_n) : agx_va_range{0, 0} };
+                            int32_t      outs_ex[2]  = { e_silu, e_sc };
+                            const int    n_outs      = split_view ? 2 : 1;
+                            const int32_t anc = find_safe_anchor(fset, 3, all_ins, all_prods, 2,
+                                                                 nullptr, 0, outs, outs_ex, n_outs);
+                            if (anc >= 0) {
+                                agx_exec_item it{};
+                                it.kind          = ITEM_GEMM_EPILOGUE;
+                                it.node          = node;
+                                it.nodes_covered = 3u;
+                                it.add_read(all_ins[0]);
+                                it.add_read(all_ins[1]);
+                                for (int ow = 0; ow < n_outs; ++ow) it.add_write(outs[ow]);
+                                it.set_push(desc);
+                                commit_single_item(anc, fset, 3, it);
+                                g_ep_ss++;
+                                g_sc_silu++;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion W4-2b (Qwen4 HC Up + Pre-Gated):
+        //   MUL_MAT(w_up, lo) -> DSV4_HC_PRE_GATED(xn, gate, 0.25)
+        //   Fused via Track A `AGX_GEMM_EPILOGUE_DSV4_HC_PRE` (80x/tok, eliminates gate DRAM!)
+        // --------------------------------------------------------------------
+        if (!no_fusion && (w4_mask & 4u) != 0u && node->op == GGML_OP_MUL_MAT &&
+            node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            ggml_is_contiguous(node) && node->src[0] && node->src[1] &&
+            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->nb[0] == sizeof(float) &&
+            (node->src[1]->nb[1] & 3u) == 0 && agx_gemm_supports_mul_mat(node)) {
+            struct ggml_tensor * hc_n = next_single_use_compute(node, false);
+            if (hc_n && hc_n->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(hc_n, 1) != 0 &&
+                hc_n->type == GGML_TYPE_F32 && hc_n->src[0] && hc_n->src[1] &&
+                strip_reshape(hc_n->src[1]) == node && chain_uses_exact(hc_n->src[1], node)) {
+                const struct ggml_tensor * xn = hc_n->src[0];
+                const int64_t D = xn->ne[0];
+                const int64_t M = xn->ne[2];
+                if (xn->type == GGML_TYPE_F32 && xn->ne[1] == 4 && xn->ne[3] == 1 &&
+                    xn->nb[0] == sizeof(float) && xn->nb[1] == (size_t) D * sizeof(float) && (xn->nb[2] & 3u) == 0 &&
+                    node->ne[0] == 4 * D && node->ne[1] == M &&
+                    hc_n->ne[0] == D && hc_n->ne[1] == M && hc_n->ne[2] == 1 && hc_n->ne[3] == 1 &&
+                    hc_n->nb[0] == sizeof(float) && (hc_n->nb[1] & 3u) == 0) {
+                    const struct ggml_tensor * w = node->src[0];
+                    const struct ggml_tensor * x = node->src[1];
+                    agx_weight_layout w_layout = AGX_WEIGHT_F32;
+                    if (agx_gemm_infer_weight_layout(w, &w_layout)) {
+                        agx_gemm_desc desc{};
+                        desc.w_va           = agx_tensor_gpu_va(w);
+                        desc.x_va           = agx_tensor_gpu_va(x);
+                        desc.y_va           = agx_tensor_gpu_va(hc_n);
+                        desc.M              = (uint32_t) M;
+                        desc.N              = (uint32_t) (4 * D);
+                        desc.K              = (uint32_t) w->ne[0];
+                        desc.x_stride_elems = (uint32_t) (x->nb[1] / 4u);
+                        desc.y_stride_elems = (uint32_t) (hc_n->nb[1] / 4u);
+                        desc.batch_count    = 1u;
+                        desc.w_bcast_div    = 1u;
+                        desc.layout         = w_layout;
+                        desc.prec_f32       = (ggml_get_op_params_i32(node, 0) == GGML_PREC_F32);
+                        desc.post_barrier   = AGX_BARRIER_NONE;
+                        desc.epilogue       = AGX_GEMM_EPILOGUE_DSV4_HC_PRE;
+                        desc.ep_aux_va      = agx_tensor_gpu_va(xn);
+                        desc.ep_aux_stride  = (uint32_t) (xn->nb[2] / 4u);
+                        desc.ep_split_n     = (uint32_t) D;
+                        desc.ep_scale       = ggml_get_op_params_f32(hc_n, 0);
+                        desc.ep_bias        = 0.0f;
+
+                        const bool x_va_ok = va_disjoint(hc_n, x);
+                        int32_t e_lo_ep = -1;
+                        if (!x_va_ok && st->redirect_tmp_bo && st->use_map.get(x) == 1u &&
+                            (x->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_nbytes(x) <= redir_slot_cap_B) {
+                            const int32_t ex = st->exec_idx_map.get(x);
+                            if (ex >= 0 && (size_t) ex < e) {
+                                const size_t j_lo = (ex > 4) ? (size_t) (ex - 4) : 0u;
+                                for (size_t j = (size_t) ex + 1u; j-- > j_lo; ) {
+                                    if (anchors[j].cnt == 1u && st->items[anchors[j].beg].kind == ITEM_GEMM_EPILOGUE) {
+                                        agx_gemm_desc ldesc{};
+                                        std::memcpy(&ldesc, st->items[anchors[j].beg].push, sizeof(ldesc));
+                                        if (ldesc.y_va == agx_tensor_gpu_va(x)) {
+                                            e_lo_ep = (int32_t) j;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (agx_gemm_supports_epilogue(desc) &&
+                            va_disjoint(hc_n, w) && (x_va_ok || e_lo_ep >= 0) && va_disjoint(hc_n, xn)) {
+                            const int32_t e_hc = st->exec_idx_map.get(hc_n);
+                            int32_t fset[2] = { (int32_t) e, e_hc };
+                            agx_va_range all_ins[3]   = { tensor_va_range(w), tensor_va_range(xn),
+                                                          x_va_ok ? tensor_va_range(x) : agx_va_range{0, 0} };
+                            int32_t      all_prods[3] = { tensor_prod_idx(w), tensor_prod_idx(xn),
+                                                          x_va_ok ? tensor_prod_idx(x) : -1 };
+                            const int    n_ins        = x_va_ok ? 3 : 2;
+                            agx_va_range extra_ins[1];
+                            int n_extra = 0;
+                            if (all_prods[1] >= (int32_t) e) extra_ins[n_extra++] = all_ins[1];
+                            agx_va_range out_r  = tensor_va_range(hc_n);
+                            int32_t      out_ex = e_hc;
+                            const int32_t anc = find_safe_anchor(fset, 2, all_ins, all_prods, n_ins,
+                                                                 extra_ins, n_extra, &out_r, &out_ex, 1);
+                            agx_va_range lo_redir = { 0, 0 };
+                            bool lo_redir_ok = x_va_ok;
+                            if (anc >= 0 && !x_va_ok) {
+                                lo_redir_ok = try_reserve_redir_slot((size_t) e_lo_ep, (size_t) anc,
+                                                                     ggml_nbytes(x), &lo_redir);
+                            }
+                            if (anc >= 0 && lo_redir_ok) {
+                                if (!x_va_ok) {
+                                    auto & lit = st->items[anchors[(size_t) e_lo_ep].beg];
+                                    agx_gemm_desc ldesc{};
+                                    std::memcpy(&ldesc, lit.push, sizeof(ldesc));
+                                    ldesc.y_va = lo_redir.beg;
+                                    lit.set_push(ldesc);
+                                    for (uint8_t ow = 0u; ow < lit.n_writes; ++ow) {
+                                        if (lit.writes[ow].beg == agx_tensor_gpu_va(x)) {
+                                            lit.writes[ow] = lo_redir;
+                                            break;
+                                        }
+                                    }
+                                    desc.x_va = lo_redir.beg;
+                                    g_redir++;
+                                }
+                                agx_exec_item it{};
+                                it.kind          = ITEM_GEMM_EPILOGUE;
+                                it.node          = node;
+                                it.nodes_covered = 2u;
+                                for (int r = 0; r < n_ins; ++r) it.add_read(all_ins[r]);
+                                if (!x_va_ok) it.add_read(lo_redir);
+                                it.add_write(out_r);
+                                it.set_push(desc);
+                                commit_single_item(anc, fset, 2, it);
+                                g_ep_hc++;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion W4-4a (Qwen4 Shared Expert Gate+Up+SwiGLU + optional Shared Gate Sigmoid, M=1..8):
+        //   MUL_MAT(w_up, x) + MUL_MAT(w_gate, x) -> GLU(SWIGLU) [+ MUL_MAT(w_sg, x) -> SIGMOID] -> 1 dispatch!
+        // --------------------------------------------------------------------
+        if (!no_fusion && (w4_mask & 16u) != 0u && node->op == GGML_OP_MUL_MAT &&
+            node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[1] >= 1 && node->ne[1] <= 8 && node->ne[0] > 0 && node->ne[0] <= 4096 &&
+            ggml_is_contiguous(node) && node->src[0] && node->src[1] &&
+            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->nb[0] == sizeof(float) &&
+            (node->src[1]->nb[1] & 15u) == 0 && (agx_tensor_gpu_va(node->src[1]) & 15ull) == 0ull &&
+            e + 1u < n_exec && !consumed[e + 1u]) {
+            auto shexp_w_mode = [](const struct ggml_tensor * w, uint32_t * out_row_B) -> uint32_t {
+                if (!w || w->ne[2] != 1 || w->ne[3] != 1 || (w->ne[0] & 3) != 0) return 99u;
+                const uint64_t va = agx_tensor_gpu_va(w);
+                if (w->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(w) &&
+                    (w->ne[0] & 255) == 0 && (va & 15ull) == 0ull) {
+                    *out_row_B = (uint32_t) ((w->ne[0] >> 8) * 272);
+                    return 0u;
+                }
+                if (w->type == GGML_TYPE_BF16 && !agx_tensor_is_repacked(w) &&
+                    w->nb[0] == 2u && (w->nb[1] & 7u) == 0u && (va & 7ull) == 0ull) {
+                    *out_row_B = (uint32_t) w->nb[1];
+                    return 1u;
+                }
+                if (w->type == GGML_TYPE_F32 && !agx_tensor_is_repacked(w) &&
+                    w->nb[0] == 4u && (w->nb[1] & 15u) == 0u && (va & 15ull) == 0ull) {
+                    *out_row_B = (uint32_t) w->nb[1];
+                    return 2u;
+                }
+                return 99u;
+            };
+            uint32_t w1_row_B = 0u, w2_row_B = 0u;
+            const uint32_t wm1 = shexp_w_mode(node->src[0], &w1_row_B);
+            struct ggml_tensor * mm2 = cgraph->nodes[st->exec_nodes[e + 1u]];
+            if (wm1 <= 2u && mm2 && mm2->op == GGML_OP_MUL_MAT && mm2->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(mm2) && ggml_are_same_shape(mm2, node) &&
+                mm2->src[0] && mm2->src[1] == node->src[1] &&
+                shexp_w_mode(mm2->src[0], &w2_row_B) == wm1 && w2_row_B == w1_row_B &&
+                st->use_map.get(node) == 1u && st->use_map.get(mm2) == 1u &&
+                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && (mm2->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                const struct ggml_tensor * w_gate = nullptr;
+                const struct ggml_tensor * w_up   = nullptr;
+                struct ggml_tensor * silu_n = nullptr;
+                struct ggml_tensor * act_n  = nullptr;
+                const size_t a_end = std::min(n_exec, e + 6u);
+                for (size_t j = e + 2u; j < a_end; ++j) {
+                    if (consumed[j]) continue;
+                    struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                    if (cand->op == GGML_OP_GLU && ggml_get_glu_op(cand) == GGML_GLU_OP_SWIGLU &&
+                        cand->type == GGML_TYPE_F32 && ggml_is_contiguous(cand) &&
+                        ggml_are_same_shape(cand, node) && cand->src[0] && cand->src[1]) {
+                        if (cand->src[0] == node && cand->src[1] == mm2) {
+                            w_gate = node->src[0]; w_up = mm2->src[0]; act_n = cand; break;
+                        }
+                        if (cand->src[0] == mm2 && cand->src[1] == node) {
+                            w_gate = mm2->src[0]; w_up = node->src[0]; act_n = cand; break;
+                        }
+                    } else if (!silu_n && cand->op == GGML_OP_UNARY && ggml_get_unary_op(cand) == GGML_UNARY_OP_SILU &&
+                               cand->type == GGML_TYPE_F32 && ggml_are_same_shape(cand, node) &&
+                               (cand->src[0] == node || cand->src[0] == mm2)) {
+                        struct ggml_tensor * mn = next_single_use_compute(cand, false);
+                        if (mn && mn->op == GGML_OP_MUL && mn->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(mn) && ggml_are_same_shape(mn, node)) {
+                            const struct ggml_tensor * other_mm = (cand->src[0] == node) ? mm2 : node;
+                            if ((mn->src[0] == cand && mn->src[1] == other_mm) ||
+                                (mn->src[1] == cand && mn->src[0] == other_mm)) {
+                                silu_n = cand;
+                                act_n  = mn;
+                                w_gate = cand->src[0]->src[0];
+                                w_up   = other_mm->src[0];
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (act_n && w_gate && w_up) {
+                    const struct ggml_tensor * x = node->src[1];
+                    const int64_t K = w_gate->ne[0];
+                    const int64_t N = w_gate->ne[1];
+                    const int64_t M = x->ne[1];
+                    struct ggml_tensor * sg_mm  = nullptr;
+                    struct ggml_tensor * sg_sig = nullptr;
+                    uint32_t wsg_mode = 99u;
+                    const int32_t e_act = st->exec_idx_map.get(act_n);
+                    const size_t sg_end = std::min(n_exec, (size_t) e_act + 12u);
+                    for (size_t j = (size_t) e_act + 1u; j < sg_end; ++j) {
+                        if (consumed[j]) continue;
+                        struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                        if (cand->op == GGML_OP_MUL_MAT && cand->type == GGML_TYPE_F32 &&
+                            cand->ne[0] == 1 && cand->ne[1] == M && cand->ne[2] == 1 && cand->ne[3] == 1 &&
+                            cand->src[0] && cand->src[1] == x && cand->src[0]->ne[0] == K && cand->src[0]->ne[1] == 1 &&
+                            st->use_map.get(cand) == 1u && (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                            const struct ggml_tensor * wsg = cand->src[0];
+                            const uint64_t wsg_va = agx_tensor_gpu_va(wsg);
+                            uint32_t wm = 99u;
+                            if (wsg->type == GGML_TYPE_F32 && !agx_tensor_is_repacked(wsg) && (wsg_va & 15ull) == 0ull) wm = 0u;
+                            else if (wsg->type == GGML_TYPE_F16 && !agx_tensor_is_repacked(wsg) && (wsg_va & 7ull) == 0ull) wm = 1u;
+                            else if (wsg->type == GGML_TYPE_BF16 && !agx_tensor_is_repacked(wsg) && (wsg_va & 7ull) == 0ull) wm = 2u;
+                            else if (wsg->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(wsg) && (K & 255) == 0 && (wsg_va & 15ull) == 0ull) wm = 3u;
+                            if (wm <= 3u) {
+                                struct ggml_tensor * sn = next_single_use_compute(cand, false);
+                                if (sn && sn->op == GGML_OP_UNARY && ggml_get_unary_op(sn) == GGML_UNARY_OP_SIGMOID &&
+                                    sn->type == GGML_TYPE_F32 && ggml_is_contiguous(sn) && ggml_are_same_shape(sn, cand) &&
+                                    va_disjoint(sn, x) && va_disjoint(sn, w_gate) && va_disjoint(sn, w_up) &&
+                                    va_disjoint(sn, wsg) && va_disjoint(sn, act_n)) {
+                                    sg_mm = cand; sg_sig = sn; wsg_mode = wm;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (va_disjoint(act_n, x) && va_disjoint(act_n, w_gate) && va_disjoint(act_n, w_up)) {
+                        for (int spass = (sg_sig ? 0 : 1); spass < 2; ++spass) {
+                            const bool with_sg = (spass == 0);
+                            int32_t fset[6];
+                            int fn = 0;
+                            fset[fn++] = (int32_t) e;
+                            fset[fn++] = (int32_t) (e + 1u);
+                            if (silu_n) fset[fn++] = st->exec_idx_map.get(silu_n);
+                            fset[fn++] = e_act;
+                            if (with_sg) {
+                                fset[fn++] = st->exec_idx_map.get(sg_mm);
+                                fset[fn++] = st->exec_idx_map.get(sg_sig);
+                            }
+
+                            agx_va_range all_ins[4]   = { tensor_va_range(w_gate), tensor_va_range(w_up), tensor_va_range(x),
+                                                          with_sg ? tensor_va_range(sg_mm->src[0]) : agx_va_range{0, 0} };
+                            int32_t      all_prods[4] = { tensor_prod_idx(w_gate), tensor_prod_idx(w_up), tensor_prod_idx(x),
+                                                          with_sg ? tensor_prod_idx(sg_mm->src[0]) : -1 };
+                            const int    n_ins        = with_sg ? 4 : 3;
+                            agx_va_range outs[2]      = { tensor_va_range(act_n), with_sg ? tensor_va_range(sg_sig) : agx_va_range{0, 0} };
+                            int32_t      outs_ex[2]   = { e_act, with_sg ? st->exec_idx_map.get(sg_sig) : -1 };
+                            const int    n_outs       = with_sg ? 2 : 1;
+
+                            const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                                                 nullptr, 0, outs, outs_ex, n_outs);
+                            if (anc >= 0) {
+                                const uint32_t n_gu_wgs = (uint32_t) ((N + 3) / 4);
+                                shexp_gu_silu_push spc{};
+                                spc.wg_va     = agx_tensor_gpu_va(w_gate);
+                                spc.wu_va     = agx_tensor_gpu_va(w_up);
+                                spc.x_va      = agx_tensor_gpu_va(x);
+                                spc.act_va    = agx_tensor_gpu_va(act_n);
+                                spc.wsg_va    = with_sg ? agx_tensor_gpu_va(sg_mm->src[0]) : 0ull;
+                                spc.sg_dst_va = with_sg ? agx_tensor_gpu_va(sg_sig) : 0ull;
+                                spc.K         = (uint32_t) K;
+                                spc.N         = (uint32_t) N;
+                                spc.M         = (uint32_t) M;
+                                spc.n_gu_wgs  = n_gu_wgs;
+                                spc.w_row_B   = w1_row_B;
+                                spc.x_nb1_v4  = (uint32_t) (x->nb[1] / 16u);
+                                spc.act_nb1   = (uint32_t) (act_n->nb[1] / 4u);
+                                spc.w_mode    = wm1;
+                                spc.wsg_mode  = with_sg ? wsg_mode : 0u;
+
+                                agx_exec_item it{};
+                                it.kind          = ITEM_SHEXP_GU_SILU;
+                                it.gx            = n_gu_wgs + (with_sg ? 1u : 0u);
+                                it.gy            = 1u;
+                                it.gz            = 1u;
+                                it.nodes_covered = (uint32_t) fn;
+                                for (int r = 0; r < n_ins; ++r)  it.add_read(all_ins[r]);
+                                for (int ow = 0; ow < n_outs; ++ow) it.add_write(outs[ow]);
+                                it.set_push(spc);
+                                commit_single_item(anc, fset, fn, it);
+                                g_sh_gu++;
+                                goto w4_shexp_gu_done;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (false) { w4_shexp_gu_done: continue; }
+
+        // --------------------------------------------------------------------
+        // Fusion W4-4b (Qwen4 Shared Expert Down*Sigmoid(Gate) + Concurrent MoE res_va, M=1..8):
+        //   MUL_MAT(w_down, act) -> MUL(down, [SIGMOID](sg)) [-> ADD(moe_out, shexp_g)]
+        //   When paired with preceding ITEM_FUSED_MOE, folds down_shexp (AGX_BARRIER_NONE concurrent
+        //   with MoE Stage 5!) + MoE Stage 6 `res_va` into the SAME wave — 0 extra barriers, 0 ADD!
+        // --------------------------------------------------------------------
+        if (!no_fusion && (w4_mask & 16u) != 0u && node->op == GGML_OP_MUL_MAT &&
+            node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[1] >= 1 && node->ne[1] <= 8 && node->ne[0] > 0 && node->ne[0] <= 8192 &&
+            ggml_is_contiguous(node) && node->src[0] && node->src[1] &&
+            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->nb[0] == sizeof(float) &&
+            (node->src[1]->nb[1] & 15u) == 0 && (agx_tensor_gpu_va(node->src[1]) & 15ull) == 0ull) {
+            const struct ggml_tensor * wd  = node->src[0];
+            const struct ggml_tensor * act = node->src[1];
+            uint32_t wd_row_B = 0u;
+            uint32_t wd_mode  = 99u;
+            const uint64_t wd_va = agx_tensor_gpu_va(wd);
+            if (wd->ne[2] == 1 && wd->ne[3] == 1 && (wd->ne[0] & 3) == 0) {
+                if (wd->type == GGML_TYPE_Q8_0 && agx_tensor_is_repacked(wd) &&
+                    (wd->ne[0] & 255) == 0 && (wd_va & 15ull) == 0ull) {
+                    wd_mode = 0u; wd_row_B = (uint32_t) ((wd->ne[0] >> 8) * 272);
+                } else if (wd->type == GGML_TYPE_BF16 && !agx_tensor_is_repacked(wd) &&
+                           wd->nb[0] == 2u && (wd->nb[1] & 7u) == 0u && (wd_va & 7ull) == 0ull) {
+                    wd_mode = 1u; wd_row_B = (uint32_t) wd->nb[1];
+                } else if (wd->type == GGML_TYPE_F32 && !agx_tensor_is_repacked(wd) &&
+                           wd->nb[0] == 4u && (wd->nb[1] & 15u) == 0u && (wd_va & 15ull) == 0ull) {
+                    wd_mode = 2u; wd_row_B = (uint32_t) wd->nb[1];
+                }
+            }
+            struct ggml_tensor * mul_sg = (wd_mode <= 2u) ? next_single_use_compute(node, false) : nullptr;
+            if (mul_sg && mul_sg->op == GGML_OP_MUL && mul_sg->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(mul_sg) && ggml_are_same_shape(mul_sg, node)) {
+                const struct ggml_tensor * sg_arg = nullptr;
+                if (chain_uses_exact(mul_sg->src[0], node))      sg_arg = mul_sg->src[1];
+                else if (chain_uses_exact(mul_sg->src[1], node)) sg_arg = mul_sg->src[0];
+                if (sg_arg && sg_arg->type == GGML_TYPE_F32 && ggml_is_contiguous(sg_arg) &&
+                    sg_arg->ne[0] == 1 && sg_arg->ne[1] == node->ne[1] && sg_arg->ne[2] == 1 && sg_arg->ne[3] == 1 &&
+                    va_disjoint(mul_sg, wd)) {
+                    const bool act_va_ok = va_disjoint(mul_sg, act);
+                    const bool sg_va_ok  = va_disjoint(mul_sg, sg_arg);
+                    int32_t e_act_gu = -1;
+                    int32_t e_sg_gu  = -1;
+                    const bool want_act_gu = st->redirect_tmp_bo && st->use_map.get(act) == 1u &&
+                                             (act->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                             ggml_nbytes(act) <= redir_slot_cap_B;
+                    const bool want_sg_gu  = !sg_va_ok && st->redirect_tmp_bo && st->use_map.get(sg_arg) == 1u &&
+                                             (sg_arg->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                             ggml_nbytes(sg_arg) <= redir_slot_cap_B;
+                    if (want_act_gu || want_sg_gu) {
+                        const size_t j_lo = (e > 96u) ? (e - 96u) : 0u;
+                        for (size_t j = e; j-- > j_lo; ) {
+                            if (anchors[j].cnt == 1u && st->items[anchors[j].beg].kind == ITEM_SHEXP_GU_SILU) {
+                                shexp_gu_silu_push gpc{};
+                                std::memcpy(&gpc, st->items[anchors[j].beg].push, sizeof(gpc));
+                                if (want_act_gu && e_act_gu < 0 && gpc.act_va == agx_tensor_gpu_va(act)) {
+                                    e_act_gu = (int32_t) j;
+                                }
+                                if (want_sg_gu && e_sg_gu < 0 && gpc.sg_dst_va == agx_tensor_gpu_va(sg_arg)) {
+                                    e_sg_gu = (int32_t) j;
+                                }
+                                if ((!want_act_gu || e_act_gu >= 0) && (!want_sg_gu || e_sg_gu >= 0)) break;
+                            }
+                        }
+                    }
+                    const struct ggml_tensor * sg_in = sg_arg;
+                    bool sg_is_raw = false;
+                    int32_t e_abs_sg = -1;
+                    int32_t e_fwd_sg = -1;
+                    if (sg_arg->op == GGML_OP_UNARY && ggml_get_unary_op(sg_arg) == GGML_UNARY_OP_SIGMOID &&
+                        sg_arg->src[0] && sg_arg->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(sg_arg->src[0]) &&
+                        st->use_map.get(sg_arg) == 1u && (sg_arg->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        va_disjoint(mul_sg, sg_arg->src[0])) {
+                        const int32_t esg = st->exec_idx_map.get(sg_arg);
+                        if (esg > (int32_t) e && !consumed[(size_t) esg]) {
+                            e_fwd_sg  = esg;
+                            sg_in     = sg_arg->src[0];
+                            sg_is_raw = true;
+                        } else if (esg >= 0 && (size_t) esg < e) {
+                            agx_va_range sr = tensor_va_range(sg_arg->src[0]);
+                            if (can_absorb_prev(esg, e, &sr, 1)) {
+                                e_abs_sg  = esg;
+                                sg_in     = sg_arg->src[0];
+                                sg_is_raw = true;
+                            }
+                        }
+                    }
+
+                    bool did_moe_res = false;
+                    struct ggml_tensor * add_n = next_single_use_compute(mul_sg, false);
+                    if (add_n && add_n->op == GGML_OP_ADD && add_n->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(add_n) && ggml_are_same_shape(add_n, mul_sg) &&
+                        (mul_sg->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                        const struct ggml_tensor * moe_t = nullptr;
+                        if (chain_uses_exact(add_n->src[0], mul_sg))      moe_t = add_n->src[1];
+                        else if (chain_uses_exact(add_n->src[1], mul_sg)) moe_t = add_n->src[0];
+                        if (moe_t && st->use_map.get(moe_t) == 1u && (moe_t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                            const uint64_t moe_va = agx_tensor_gpu_va(moe_t);
+                            int32_t anc_moe = -1;
+                            const size_t j_lo = (e > 96u) ? (e - 96u) : 0u;
+                            for (size_t j = e; j-- > j_lo; ) {
+                                if (anchors[j].cnt == 1u) {
+                                    const auto & cand_it = st->items[anchors[j].beg];
+                                    if (cand_it.kind == ITEM_FUSED_MOE &&
+                                        cand_it.moe_args.moe_out_va == moe_va &&
+                                        cand_it.moe_args.res_va == 0ull &&
+                                        !cand_it.moe_args.accumulate_out &&
+                                        (cand_it.u0 & 7u) == 0u &&
+                                        cand_it.moe_args.n_tokens == (uint32_t) node->ne[1] &&
+                                        cand_it.moe_args.n_embd == (uint32_t) node->ne[0] &&
+                                        (cand_it.moe_args.n_ff & 15u) == 0u) {
+                                        anc_moe = (int32_t) j;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (anc_moe >= 0) {
+                                const auto & orig_moe = st->items[anchors[(size_t) anc_moe].beg];
+                                const agx_va_range msg_r = tensor_va_range(mul_sg);
+                                const agx_va_range add_r = tensor_va_range(add_n);
+                                // Check whether mul_sg itself is disjoint from orig_moe reads & wd/act/sg_in;
+                                // if not, redirect mul_sg (purely internal between down_shexp and MoE Stage 6!) into redirect_tmp_bo!
+                                // Note: down_shexp finishes BEFORE MoE Stage 5->6 STRONG_USC, so add_n (written in Stage 6)
+                                // may safely overlap act, sg_in, or ffn_x_va!
+                                bool need_msg_redir = !act_va_ok || !va_disjoint(mul_sg, sg_in) || !va_same_or_disjoint(add_n, mul_sg);
+                                bool move_ok = va_disjoint(add_n, wd);
+                                for (uint8_t r = 0u; r < orig_moe.n_reads && move_ok; ++r) {
+                                    if (va_range_overlap(orig_moe.reads[r], msg_r)) need_msg_redir = true;
+                                    const bool is_x = (orig_moe.reads[r].beg == orig_moe.moe_args.ffn_x_va);
+                                    if (!is_x && va_range_overlap(orig_moe.reads[r], add_r)) move_ok = false;
+                                }
+                                // Only verify intervening items (anc_moe, e) do not clobber orig_moe's inputs or use moe_scratch!
+                                for (size_t j = (size_t) anc_moe + 1u; j < e && move_ok; ++j) {
+                                    const auto & sl = anchors[j];
+                                    for (uint32_t k = 0u; k < sl.cnt && move_ok; ++k) {
+                                        const auto & jit = st->items[sl.beg + k];
+                                        if (jit.uses_moe_scratch) { move_ok = false; break; }
+                                        for (uint8_t w = 0u; w < jit.n_writes; ++w) {
+                                            for (uint8_t r = 0u; r < orig_moe.n_reads; ++r) {
+                                                if (va_range_overlap(jit.writes[w], orig_moe.reads[r])) { move_ok = false; break; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (move_ok) {
+                                    const int32_t e_mul = st->exec_idx_map.get(mul_sg);
+                                    const int32_t e_add = st->exec_idx_map.get(add_n);
+                                    int32_t fset[4];
+                                    int fn = 0;
+                                    fset[fn++] = (int32_t) e;
+                                    if (e_fwd_sg >= 0) fset[fn++] = e_fwd_sg;
+                                    fset[fn++] = e_mul;
+                                    fset[fn++] = e_add;
+
+                                    agx_va_range all_ins[12];
+                                    int32_t      all_prods[12];
+                                    int n_ins = 0;
+                                    auto add_mi = [&](agx_va_range r, int32_t p) {
+                                        if (r.beg < r.end && n_ins < 12) { all_ins[n_ins] = r; all_prods[n_ins++] = p; }
+                                    };
+                                    add_mi(tensor_va_range(wd),    tensor_prod_idx(wd));
+                                    add_mi(tensor_va_range(act),   tensor_prod_idx(act));
+                                    add_mi(tensor_va_range(sg_in), tensor_prod_idx(sg_in));
+                                    for (uint8_t r = 0u; r < orig_moe.n_reads; ++r) add_mi(orig_moe.reads[r], -1);
+
+                                    agx_va_range extra_ins[3];
+                                    int n_extra = 0;
+                                    for (int k = 0; k < std::min(n_ins, 3); ++k) {
+                                        if (all_prods[k] >= (int32_t) e) extra_ins[n_extra++] = all_ins[k];
+                                    }
+                                    agx_va_range outs[2]    = { add_r, msg_r };
+                                    int32_t      outs_ex[2] = { e_add, e_mul };
+                                    const bool   can_redir  = (st->redirect_tmp_bo != nullptr && ggml_nbytes(mul_sg) <= redir_slot_cap_B);
+                                    bool         use_act_redir = false;
+                                    int32_t      anc        = -1;
+                                    if (!need_msg_redir) {
+                                        anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                                               extra_ins, n_extra, outs, outs_ex, 2);
+                                        if (anc < 0 && can_redir) {
+                                            need_msg_redir = true;
+                                        }
+                                    }
+                                    if (need_msg_redir && can_redir) {
+                                        anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                                               extra_ins, n_extra, outs, outs_ex, 1);
+                                    }
+                                    // Rescue when intervening sg_mm (when shexp_gu ran without with_sg) clobbers act's freed VA:
+                                    // redirect sole-use act out of ITEM_SHEXP_GU_SILU into redirect_tmp_bo!
+                                    if (anc < 0 && e_act_gu >= 0) {
+                                        agx_va_range na_ins[12];
+                                        int32_t      na_prods[12];
+                                        int na_n = 0;
+                                        auto add_na = [&](agx_va_range r, int32_t p) {
+                                            if (r.beg < r.end && na_n < 12) { na_ins[na_n] = r; na_prods[na_n++] = p; }
+                                        };
+                                        add_na(tensor_va_range(wd),    tensor_prod_idx(wd));
+                                        add_na(tensor_va_range(sg_in), tensor_prod_idx(sg_in));
+                                        for (uint8_t r = 0u; r < orig_moe.n_reads; ++r) add_na(orig_moe.reads[r], -1);
+                                        agx_va_range na_extra[2];
+                                        int na_ne = 0;
+                                        for (int k = 0; k < std::min(na_n, 2); ++k) {
+                                            if (na_prods[k] >= (int32_t) e) na_extra[na_ne++] = na_ins[k];
+                                        }
+                                        if (!need_msg_redir) {
+                                            anc = find_safe_anchor(fset, fn, na_ins, na_prods, na_n,
+                                                                   na_extra, na_ne, outs, outs_ex, 2);
+                                            if (anc < 0 && can_redir) {
+                                                need_msg_redir = true;
+                                            }
+                                        }
+                                        if (anc < 0 && need_msg_redir && can_redir) {
+                                            anc = find_safe_anchor(fset, fn, na_ins, na_prods, na_n,
+                                                                   na_extra, na_ne, outs, outs_ex, 1);
+                                        }
+                                        if (anc >= 0) {
+                                            use_act_redir = true;
+                                        }
+                                    }
+                                    agx_va_range act_m_redir = { 0, 0 };
+                                    agx_va_range msg_redir   = { 0, 0 };
+                                    int act_m_slot = -1;
+                                    bool act_m_ok     = !use_act_redir;
+                                    bool msg_redir_ok = !need_msg_redir;
+                                    if (anc >= 0 && use_act_redir) {
+                                        act_m_ok = try_reserve_redir_slot((size_t) e_act_gu, (size_t) anc,
+                                                                          ggml_nbytes(act), &act_m_redir, &act_m_slot);
+                                    }
+                                    if (anc >= 0 && act_m_ok && need_msg_redir) {
+                                        msg_redir_ok = try_reserve_redir_slot((size_t) anc, (size_t) anc,
+                                                                              ggml_nbytes(mul_sg), &msg_redir);
+                                        if (!msg_redir_ok && act_m_slot >= 0) {
+                                            unlock_redir_slot(act_m_slot, (size_t) e_act_gu, (size_t) anc);
+                                        }
+                                    }
+                                    if (anc >= 0 && act_m_ok && msg_redir_ok) {
+                                        if (use_act_redir) {
+                                            auto & git = st->items[anchors[(size_t) e_act_gu].beg];
+                                            shexp_gu_silu_push gpc{};
+                                            std::memcpy(&gpc, git.push, sizeof(gpc));
+                                            gpc.act_va = act_m_redir.beg;
+                                            git.set_push(gpc);
+                                            for (uint8_t ow = 0u; ow < git.n_writes; ++ow) {
+                                                if (git.writes[ow].beg == agx_tensor_gpu_va(act)) {
+                                                    git.writes[ow] = act_m_redir;
+                                                    break;
+                                                }
+                                            }
+                                            g_redir++;
+                                        }
+                                        if (e_abs_sg >= 0) {
+                                            anchors[(size_t) e_abs_sg].cnt = 0u;
+                                            consumed[(size_t) e_abs_sg]    = 1u;
+                                        }
+                                        agx_exec_item merged_it = orig_moe;
+                                        anchors[(size_t) anc_moe].cnt = 0u;
+                                        shexp_down_gated_push dpc{};
+                                        dpc.wd_va      = wd_va;
+                                        dpc.act_va     = use_act_redir ? act_m_redir.beg : agx_tensor_gpu_va(act);
+                                        dpc.sg_va      = agx_tensor_gpu_va(sg_in);
+                                        dpc.dst_va     = need_msg_redir ? msg_redir.beg : agx_tensor_gpu_va(mul_sg);
+                                        dpc.K          = (uint32_t) wd->ne[0];
+                                        dpc.N_out      = (uint32_t) wd->ne[1];
+                                        dpc.M          = (uint32_t) act->ne[1];
+                                        dpc.w_row_B    = wd_row_B;
+                                        dpc.act_nb1_v4 = (uint32_t) (act->nb[1] / 16u);
+                                        dpc.dst_nb1    = (uint32_t) (mul_sg->nb[1] / 4u);
+                                        dpc.w_mode     = wd_mode;
+                                        dpc.sg_is_raw  = sg_is_raw ? 1u : 0u;
+
+                                        merged_it.u0                 |= 4u;
+                                        merged_it.alias_flags         = 0u;
+                                        merged_it.uses_alias_scratch  = false;
+                                        merged_it.moe_args.res_va     = dpc.dst_va;
+                                        merged_it.moe_args.moe_out_va = agx_tensor_gpu_va(add_n);
+                                        merged_it.nodes_covered      += (uint32_t) fn + (e_abs_sg >= 0 ? 1u : 0u);
+                                        merged_it.add_read(tensor_va_range(wd));
+                                        merged_it.add_read(use_act_redir ? act_m_redir : tensor_va_range(act));
+                                        merged_it.add_read(tensor_va_range(sg_in));
+                                        merged_it.n_writes = 0u;
+                                        merged_it.add_write(need_msg_redir ? msg_redir : msg_r);
+                                        merged_it.add_write(add_r);
+                                        merged_it.set_push(dpc);
+                                        commit_single_item(anc, fset, fn, merged_it);
+                                        if (need_msg_redir) g_redir++;
+                                        g_sh_dn++;
+                                        g_moe_res++;
+                                        did_moe_res = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (did_moe_res) continue;
+                    if ((sg_va_ok || e_sg_gu >= 0) && (act_va_ok || e_act_gu >= 0)) {
+
+                    const int32_t e_mul = st->exec_idx_map.get(mul_sg);
+                    int32_t fset[3];
+                    int fn = 0;
+                    fset[fn++] = (int32_t) e;
+                    if (e_fwd_sg >= 0) fset[fn++] = e_fwd_sg;
+                    fset[fn++] = e_mul;
+                    agx_va_range all_ins[3];
+                    int32_t      all_prods[3];
+                    int          n_ins = 0;
+                    all_ins[n_ins] = tensor_va_range(wd); all_prods[n_ins++] = tensor_prod_idx(wd);
+                    const int sg_in_idx = sg_va_ok ? n_ins : -1;
+                    if (sg_va_ok) { all_ins[n_ins] = tensor_va_range(sg_in); all_prods[n_ins++] = tensor_prod_idx(sg_in); }
+                    if (act_va_ok) { all_ins[n_ins] = tensor_va_range(act); all_prods[n_ins++] = tensor_prod_idx(act); }
+                    agx_va_range extra_ins[1];
+                    int n_extra = 0;
+                    if (sg_in_idx >= 0 && all_prods[sg_in_idx] >= (int32_t) e) extra_ins[n_extra++] = all_ins[sg_in_idx];
+                    agx_va_range out_r  = tensor_va_range(mul_sg);
+                    int32_t      out_ex = e_mul;
+                    bool force_act_redir = !act_va_ok;
+                    int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                                   extra_ins, n_extra, &out_r, &out_ex, 1);
+                    if (anc < 0 && !force_act_redir && e_act_gu >= 0) {
+                        // Retry with act redirected out of ITEM_SHEXP_GU_SILU (e.g. sg_mm clobbered act!)
+                        n_ins--;
+                        anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                               extra_ins, n_extra, &out_r, &out_ex, 1);
+                        if (anc >= 0) force_act_redir = true;
+                    }
+                    agx_va_range act_redir = { 0, 0 };
+                    agx_va_range sg_redir  = { 0, 0 };
+                    int act_slot = -1;
+                    bool act_redir_ok = !force_act_redir;
+                    bool sg_redir_ok  = sg_va_ok;
+                    if (anc >= 0 && force_act_redir) {
+                        act_redir_ok = try_reserve_redir_slot((size_t) e_act_gu, (size_t) anc,
+                                                              ggml_nbytes(act), &act_redir, &act_slot);
+                    }
+                    if (anc >= 0 && act_redir_ok && !sg_va_ok) {
+                        sg_redir_ok = try_reserve_redir_slot((size_t) e_sg_gu, (size_t) anc,
+                                                             ggml_nbytes(sg_arg), &sg_redir);
+                        if (!sg_redir_ok && act_slot >= 0) {
+                            unlock_redir_slot(act_slot, (size_t) e_act_gu, (size_t) anc);
+                        }
+                    }
+                    if (anc >= 0 && act_redir_ok && sg_redir_ok) {
+                        if (force_act_redir) {
+                            auto & git = st->items[anchors[(size_t) e_act_gu].beg];
+                            shexp_gu_silu_push gpc{};
+                            std::memcpy(&gpc, git.push, sizeof(gpc));
+                            gpc.act_va = act_redir.beg;
+                            git.set_push(gpc);
+                            for (uint8_t ow = 0u; ow < git.n_writes; ++ow) {
+                                if (git.writes[ow].beg == agx_tensor_gpu_va(act)) {
+                                    git.writes[ow] = act_redir;
+                                    break;
+                                }
+                            }
+                            g_redir++;
+                        }
+                        if (!sg_va_ok) {
+                            auto & git = st->items[anchors[(size_t) e_sg_gu].beg];
+                            shexp_gu_silu_push gpc{};
+                            std::memcpy(&gpc, git.push, sizeof(gpc));
+                            gpc.sg_dst_va = sg_redir.beg;
+                            git.set_push(gpc);
+                            for (uint8_t ow = 0u; ow < git.n_writes; ++ow) {
+                                if (git.writes[ow].beg == agx_tensor_gpu_va(sg_arg)) {
+                                    git.writes[ow] = sg_redir;
+                                    break;
+                                }
+                            }
+                            g_redir++;
+                        }
+                        if (e_abs_sg >= 0) {
+                            anchors[(size_t) e_abs_sg].cnt = 0u;
+                            consumed[(size_t) e_abs_sg]    = 1u;
+                        }
+                        shexp_down_gated_push dpc{};
+                        dpc.wd_va      = wd_va;
+                        dpc.act_va     = force_act_redir ? act_redir.beg : agx_tensor_gpu_va(act);
+                        dpc.sg_va      = sg_va_ok ? agx_tensor_gpu_va(sg_in) : sg_redir.beg;
+                        dpc.dst_va     = agx_tensor_gpu_va(mul_sg);
+                        dpc.K          = (uint32_t) wd->ne[0];
+                        dpc.N_out      = (uint32_t) wd->ne[1];
+                        dpc.M          = (uint32_t) act->ne[1];
+                        dpc.w_row_B    = wd_row_B;
+                        dpc.act_nb1_v4 = (uint32_t) (act->nb[1] / 16u);
+                        dpc.dst_nb1    = (uint32_t) (mul_sg->nb[1] / 4u);
+                        dpc.w_mode     = wd_mode;
+                        dpc.sg_is_raw  = (sg_va_ok && sg_is_raw) ? 1u : 0u;
+
+                        agx_exec_item it{};
+                        it.kind          = ITEM_SHEXP_DOWN_GATED;
+                        it.gx            = (dpc.N_out + 7u) / 8u;
+                        it.gy            = 1u;
+                        it.gz            = 1u;
+                        it.nodes_covered = (uint32_t) fn + (e_abs_sg >= 0 ? 1u : 0u);
+                        for (int r = 0; r < n_ins; ++r) it.add_read(all_ins[r]);
+                        if (force_act_redir) it.add_read(act_redir);
+                        if (!sg_va_ok)       it.add_read(sg_redir);
+                        it.add_write(out_r);
+                        it.set_push(dpc);
+                        commit_single_item(anc, fset, fn, it);
+                        g_sh_dn++;
+                        continue;
+                    }
+                    }
                 }
             }
         }
@@ -4266,7 +6285,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 M >= 1 && M <= 8192 && top_k >= 2 && top_k <= 32 &&
                 n_expert > 0 && n_expert <= (int64_t) AGX_MOE_MAX_EXPERTS &&
                 agx_gemm_infer_weight_layout(w_gu, &gu_layout) &&
-                (gu_layout != AGX_WEIGHT_NVFP4_REPACKED || (n_ff & 15) == 0)) {
+                ((gu_layout != AGX_WEIGHT_NVFP4_REPACKED && gu_layout != AGX_WEIGHT_Q4_0_REPACKED) || (n_ff & 15) == 0)) {
 
                 struct mmid_scale2_match {
                     struct ggml_tensor *       out = nullptr;
@@ -4537,34 +6556,27 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                     agx_va_range out_r  = tensor_va_range(prev_add);
                                     int32_t      out_ex = st->exec_idx_map.get(prev_add);
 
-                                    const bool is_repacked_gu = (gu_layout == AGX_WEIGHT_NVFP4_REPACKED ||
-                                                                 gu_layout == AGX_WEIGHT_Q8_0_REPACKED);
-                                    const bool is_repacked_dn = (dn_layout == AGX_WEIGHT_NVFP4_REPACKED ||
-                                                                 dn_layout == AGX_WEIGHT_Q8_0_REPACKED);
+                                    const bool is_repacked_gu = agx_weight_layout_is_repacked(gu_layout);
+                                    const bool is_repacked_dn = agx_weight_layout_is_repacked(dn_layout);
                                     const size_t dn_scratch_B = (size_t) M * (size_t) top_k * (size_t) n_embd *
                                                                 (is_repacked_dn ? sizeof(uint16_t) : sizeof(float));
                                     const bool m8_mma_ok = (M >= 2 && M <= 8) && is_repacked_gu && is_repacked_dn &&
                                         (n_embd & 3) == 0 && (n_ff & 3) == 0 &&
-                                        (gu_layout != AGX_WEIGHT_NVFP4_REPACKED || (n_embd >= 64 && (n_embd & 63) == 0)) &&
-                                        (dn_layout != AGX_WEIGHT_NVFP4_REPACKED || (n_ff >= 64 && (n_ff & 63) == 0));
+                                        ((gu_layout != AGX_WEIGHT_NVFP4_REPACKED && gu_layout != AGX_WEIGHT_Q4_0_REPACKED) || (n_embd >= 64 && (n_embd & 63) == 0)) &&
+                                        ((dn_layout != AGX_WEIGHT_NVFP4_REPACKED && dn_layout != AGX_WEIGHT_Q4_0_REPACKED) || (n_ff >= 64 && (n_ff & 63) == 0)) &&
+                                        (gu_layout != AGX_WEIGHT_Q4_K_PLANAR || (n_embd >= 256 && (n_embd & 255) == 0)) &&
+                                        (dn_layout != AGX_WEIGHT_Q4_K_PLANAR || (n_ff >= 256 && (n_ff & 255) == 0));
                                     // Direct s5/s6 (M<=4) and zero-atomic noscatter (down_bo) finish reading x_in
                                     // before writing moe_out_va (separated by STRONG_USC barriers), so x_in == prev_add is safe!
-                                    const bool x_alias_safe = (M <= 4) ||
+                                    const bool x_alias_safe = (M <= 8) ||
                                         ((m8_mma_ok || M >= (int64_t) AGX_MOE_GEMM_MIN_M) && dn_scratch_B <= 256u * 1024u * 1024u);
-                                    const bool moe_alias = (!x_alias_safe && !va_disjoint(x_in, prev_add)) ||
-                                                           !va_disjoint(ids, prev_add) ||
-                                                           !va_disjoint(weights, prev_add);
+                                    bool moe_alias = (!x_alias_safe && !va_disjoint(x_in, prev_add)) ||
+                                                     !va_disjoint(ids, prev_add) ||
+                                                     !va_disjoint(weights, prev_add);
                                     const int32_t anc = find_safe_anchor(fset, n_fset, all_ins, all_prods, n_ins,
                                                                          extra_ins, n_extra, &out_r, &out_ex, 1);
-                                    if (anc >= 0 && (!moe_alias || !alias_scratch_locked[(size_t) anc])) {
-                                        uint32_t abs_cnt = 0u;
-                                        for (int b = 0; b < n_bset; ++b) {
-                                            if (can_absorb_prev(bset[b], e, all_ins, n_ins)) {
-                                                anchors[(size_t) bset[b]].cnt = 0u;
-                                                consumed[(size_t) bset[b]]    = 1u;
-                                                abs_cnt++;
-                                            }
-                                        }
+                                    const bool x_only_alias = !x_alias_safe && !va_disjoint(x_in, prev_add);
+                                    if (anc >= 0 && (!x_only_alias || !alias_scratch_locked[(size_t) anc])) {
                                         const struct ggml_tensor * w_dn = mm_dn->src[0];
                                         agx_moe_stage_args ma{};
                                         ma.n_tokens         = (uint32_t) M;
@@ -4601,11 +6613,132 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                             ((size_t) M * (size_t) n_embd * sizeof(uint16_t) <= 24u * 1024u * 1024u) &&
                                             (dn_scratch_B <= 256u * 1024u * 1024u);
 
+                                        // Patch preceding ITEM_ROUTER_GEMM_TOP8:
+                                        //  1) Redirect sole-use ids/weights into rtr_io_bo (eliminates moe_alias AND
+                                        //     gallocr VA-reuse blocks on mres/shdn across ALL M=1..8!)
+                                        //  2) Precompute M=2..8 AgxMoeM8Group (W4-3, 128-anchor window)!
+                                        int32_t rtr_anc_j = -1;
+                                        uint32_t rtr_item_k = 0u;
+                                        bool can_rtr_io = false;
+                                        if ((w4_mask & 8u) != 0u && M >= 1 && M <= 8 && top_k == 8 && !emit_cvt_x) {
+                                            const size_t r_lo = (anc > 128) ? (size_t) (anc - 128) : 0u;
+                                            for (size_t j = (size_t) anc + 1u; j-- > r_lo; ) {
+                                                const auto & sl = anchors[j];
+                                                bool scratch_hit = false;
+                                                for (uint32_t k = sl.cnt; k-- > 0u; ) {
+                                                    const auto & rit = st->items[sl.beg + k];
+                                                    if (rit.uses_moe_scratch) { scratch_hit = true; break; }
+                                                    if (rit.kind == ITEM_ROUTER_GEMM_TOP8) {
+                                                        router_gemm_top8_push rpc{};
+                                                        std::memcpy(&rpc, rit.push, sizeof(rpc));
+                                                        if (rpc.ids_dst_va == ma.topk_ids_va && rpc.w_dst_va == ma.topk_w_va &&
+                                                            rpc.n_tokens == ma.n_tokens && rpc.moe_grp_header_va == 0ull) {
+                                                            rtr_anc_j  = (int32_t) j;
+                                                            rtr_item_k = sl.beg + k;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if (scratch_hit || rtr_anc_j >= 0) break;
+                                            }
+                                            if (rtr_anc_j >= 0 && st->rtr_io_bo &&
+                                                st->use_map.get(ids) == 3u && (ids->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                                st->use_map.get(weights) == 1u && (weights->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                                (weights->op != GGML_OP_RESHAPE ||
+                                                 (weights->view_src && st->use_map.get(weights->view_src) == 1u &&
+                                                  (weights->view_src->flags & GGML_TENSOR_FLAG_OUTPUT) == 0))) {
+                                                can_rtr_io = true;
+                                                const agx_va_range ids_orig_r = tensor_va_range(ids);
+                                                const agx_va_range w_orig_r   = tensor_va_range(weights);
+                                                for (size_t j = (size_t) rtr_anc_j + 1u; j < (size_t) anc && can_rtr_io; ++j) {
+                                                    const auto & sl = anchors[j];
+                                                    for (uint32_t k = 0u; k < sl.cnt && can_rtr_io; ++k) {
+                                                        const auto & mid = st->items[sl.beg + k];
+                                                        for (uint8_t r = 0u; r < mid.n_reads; ++r) {
+                                                            if (va_range_overlap(mid.reads[r], ids_orig_r) ||
+                                                                va_range_overlap(mid.reads[r], w_orig_r)) {
+                                                                can_rtr_io = false;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (can_rtr_io) {
+                                            moe_alias = x_only_alias;
+                                        }
+                                        if (moe_alias && alias_scratch_locked[(size_t) anc]) {
+                                            // Cannot commit without alias scratch
+                                        } else {
+                                        uint32_t abs_cnt = 0u;
+                                        for (int b = 0; b < n_bset; ++b) {
+                                            if (can_absorb_prev(bset[b], e, all_ins, n_ins)) {
+                                                anchors[(size_t) bset[b]].cnt = 0u;
+                                                consumed[(size_t) bset[b]]    = 1u;
+                                                abs_cnt++;
+                                            }
+                                        }
+                                        if (rtr_anc_j >= 0) {
+                                            auto & rit = st->items[rtr_item_k];
+                                            router_gemm_top8_push rpc{};
+                                            std::memcpy(&rpc, rit.push, sizeof(rpc));
+                                            bool rpc_changed = false;
+                                            if (can_rtr_io) {
+                                                const uint64_t slot_base = st->rtr_io_bo->gpu_va + (uint64_t) rit.u1 * 16384ull;
+                                                const uint64_t ids_io_va = slot_base + 8192ull;
+                                                const uint64_t w_io_va   = slot_base + 8704ull;
+                                                const agx_va_range ids_io_r = { ids_io_va, ids_io_va + (uint64_t) M * 8u * sizeof(int32_t) };
+                                                const agx_va_range w_io_r   = { w_io_va,   w_io_va   + (uint64_t) M * 8u * sizeof(float) };
+                                                const uint64_t old_ids_va = ma.topk_ids_va;
+                                                const uint64_t old_w_va   = ma.topk_w_va;
+                                                rpc.ids_dst_va = ids_io_va;
+                                                rpc.ids_nb1    = 8u;
+                                                rpc.w_dst_va   = w_io_va;
+                                                for (uint8_t ow = 0u; ow < rit.n_writes; ++ow) {
+                                                    if (rit.writes[ow].beg == old_ids_va) rit.writes[ow] = ids_io_r;
+                                                    else if (rit.writes[ow].beg == old_w_va) rit.writes[ow] = w_io_r;
+                                                }
+                                                for (int r = 0; r < n_ins; ++r) {
+                                                    if (all_ins[r].beg == old_ids_va) all_ins[r] = ids_io_r;
+                                                    else if (all_ins[r].beg == old_w_va) all_ins[r] = w_io_r;
+                                                }
+                                                ma.topk_ids_va    = ids_io_va;
+                                                ma.ids_row_stride = 8u;
+                                                ma.topk_w_va      = w_io_va;
+                                                rpc_changed       = true;
+                                                g_redir++;
+                                            }
+                                            if (M >= 2) {
+                                                if (!ctx->moe_state) {
+                                                    ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
+                                                }
+                                                if (ctx->moe_state) {
+                                                    agx_moe_m8_grp_meta gmeta{};
+                                                    if (agx_moe_prepare_m8_grp(static_cast<agx_moe_runner *>(ctx->moe_state),
+                                                                               ma.n_tokens, ma.n_embd, ma.n_ff, ma.top_k,
+                                                                               ma.gate_up_layout, ma.down_layout, &gmeta)) {
+                                                        rpc.moe_grp_header_va = gmeta.header_va;
+                                                        rpc.moe_grp_groups_va = gmeta.groups_va;
+                                                        rpc.moe_gu_grid_z     = gmeta.gu_grid_z;
+                                                        rpc.moe_dn_grid_z     = gmeta.dn_grid_z;
+                                                        rpc.moe_s5_lx         = gmeta.s5_lx;
+                                                        rpc.moe_s6_lx         = gmeta.s6_lx;
+                                                        rit.uses_moe_scratch  = true;
+                                                        ma.grp_precomputed    = true;
+                                                        rpc_changed           = true;
+                                                        g_rtr_grp++;
+                                                    }
+                                                }
+                                            }
+                                            if (rpc_changed) rit.set_push(rpc);
+                                        }
+
                                         agx_exec_item it{};
                                         it.kind             = ITEM_FUSED_MOE;
                                         it.nodes_covered    = (uint32_t) n_fset + abs_cnt;
                                         it.uses_moe_scratch = true;
-                                        it.u0               = emit_cvt_x ? 1u : 0u; // bit0=preconverted_x_f16, bit1=skip_down_reduce
+                                        it.u0               = emit_cvt_x ? 1u : 0u; // bit0=preconverted_x_f16, bit1=skip_down_reduce, bit2=concurrent_shexp_down
                                         it.moe_args         = ma;
                                         if (moe_alias) {
                                             const uint32_t out_floats = ma.n_tokens * ma.n_embd;
@@ -4637,6 +6770,327 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                         st->stats.fused_moe_wsum_hits++;
                                         g_fused_moe++;
                                         continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 13b: Separate Gate + Up MoE Block (`M = 1..8192`, e.g. Qwen4)
+        //   MUL_MAT_ID(up_exps) + MUL_MAT_ID(gate_exps) -> GLU(SWIGLU/GEGLU) ->
+        //   MUL_MAT_ID(down_exps) -> MUL(router_w) -> (K-1)x ADD
+        //   Collapsed into ONE `agx_moe_dispatch_fused_situ_down` (SEPARATE_GU)!
+        // --------------------------------------------------------------------
+        if (!no_fusion && node->op == GGML_OP_MUL_MAT_ID &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && node->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(node) && agx_moe_supports_mul_mat_id(node) &&
+            st->use_map.get(node) == 1u) {
+            struct ggml_tensor * mm_a = node;
+            const struct ggml_tensor * w_a  = mm_a->src[0];
+            const struct ggml_tensor * x_in = mm_a->src[1];
+            const struct ggml_tensor * ids  = mm_a->src[2];
+            agx_weight_layout gu_layout = AGX_WEIGHT_F32;
+            const int64_t n_embd   = w_a->ne[0];
+            const int64_t n_ff     = w_a->ne[1];
+            const int64_t n_expert = w_a->ne[2];
+            const int64_t top_k    = ids->ne[0];
+            const int64_t M        = ids->ne[1];
+            struct ggml_tensor * act_out = st->first_use.get(mm_a);
+            if (x_in->ne[1] == 1 && n_ff > 0 && n_embd > 0 &&
+                M >= 1 && M <= 8192 && top_k >= 2 && top_k <= 32 &&
+                n_expert > 0 && n_expert <= (int64_t) AGX_MOE_MAX_EXPERTS &&
+                agx_gemm_infer_weight_layout(w_a, &gu_layout) &&
+                act_out && act_out->op == GGML_OP_GLU &&
+                (act_out->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && act_out->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(act_out) && ggml_get_op_params_i32(act_out, 1) == 0 &&
+                st->use_map.get(act_out) == 1u && act_out->src[0] && act_out->src[1]) {
+                const auto gop = ggml_get_glu_op(act_out);
+                struct ggml_tensor * mm_gate = act_out->src[0];
+                struct ggml_tensor * mm_up   = act_out->src[1];
+                struct ggml_tensor * mm_b    = (mm_a == mm_gate) ? mm_up : ((mm_a == mm_up) ? mm_gate : nullptr);
+                const int32_t e_b            = mm_b ? st->exec_idx_map.get(mm_b) : -1;
+                agx_weight_layout b_layout   = AGX_WEIGHT_F32;
+                if ((gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_GEGLU) &&
+                    mm_b && e_b > (int32_t) e && !consumed[(size_t) e_b] &&
+                    mm_b->op == GGML_OP_MUL_MAT_ID && (mm_b->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    mm_b->type == GGML_TYPE_F32 && ggml_is_contiguous(mm_b) &&
+                    agx_moe_supports_mul_mat_id(mm_b) && st->use_map.get(mm_b) == 1u &&
+                    mm_b->src[1] == x_in && mm_b->src[2] == ids &&
+                    mm_b->src[0] && mm_b->src[0]->ne[0] == n_embd &&
+                    mm_b->src[0]->ne[1] == n_ff && mm_b->src[0]->ne[2] == n_expert &&
+                    agx_gemm_infer_weight_layout(mm_b->src[0], &b_layout) && b_layout == gu_layout) {
+                    const struct ggml_tensor * w_gate = mm_gate->src[0];
+                    const struct ggml_tensor * w_up   = mm_up->src[0];
+                    const uint64_t g_slice = agx_tensor_is_repacked(w_gate)
+                        ? (uint64_t) agx_repack_slice_stride(w_gate->type, w_gate->ne[0], w_gate->ne[1])
+                        : (uint64_t) w_gate->nb[2];
+                    const uint64_t u_slice = agx_tensor_is_repacked(w_up)
+                        ? (uint64_t) agx_repack_slice_stride(w_up->type, w_up->ne[0], w_up->ne[1])
+                        : (uint64_t) w_up->nb[2];
+                    struct ggml_tensor * mm_dn = st->first_use.get(act_out);
+                    const int32_t e_act = st->exec_idx_map.get(act_out);
+                    const int32_t e_dn  = mm_dn ? st->exec_idx_map.get(mm_dn) : -1;
+                    agx_weight_layout dn_layout = AGX_WEIGHT_F32;
+                    if (g_slice == u_slice && e_act > (int32_t) e && !consumed[(size_t) e_act] &&
+                        mm_dn && e_dn > (int32_t) e && !consumed[(size_t) e_dn] &&
+                        mm_dn->op == GGML_OP_MUL_MAT_ID && mm_dn->src[1] == act_out && mm_dn->src[2] == ids &&
+                        mm_dn->src[0] && mm_dn->src[0]->ne[0] == n_ff &&
+                        mm_dn->src[0]->ne[1] == n_embd && mm_dn->src[0]->ne[2] == n_expert &&
+                        (mm_dn->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && mm_dn->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(mm_dn) && agx_moe_supports_mul_mat_id(mm_dn) &&
+                        agx_gemm_infer_weight_layout(mm_dn->src[0], &dn_layout)) {
+                        struct ggml_tensor * mul_w = next_single_use_compute(mm_dn, false);
+                        const struct ggml_tensor * weights = nullptr;
+                        if (mul_w && mul_w->op == GGML_OP_MUL && mul_w->type == GGML_TYPE_F32 &&
+                            (mul_w->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_is_contiguous(mul_w) &&
+                            mul_w->ne[0] == n_embd && mul_w->ne[1] == top_k && mul_w->ne[2] == M && mul_w->ne[3] == 1 &&
+                            st->use_map.get(mul_w) == (uint32_t) top_k) {
+                            weights = (mul_w->src[0] == mm_dn) ? mul_w->src[1]
+                                    : ((mul_w->src[1] == mm_dn) ? mul_w->src[0] : nullptr);
+                        }
+                        if (weights && weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) &&
+                            weights->ne[0] == 1 && weights->ne[1] == top_k && weights->ne[2] == M && weights->ne[3] == 1 &&
+                            agx_tensor_gpu_va(weights) != 0) {
+                            const int32_t e_mul_w = st->exec_idx_map.get(mul_w);
+                            auto is_w_view = [&](const struct ggml_tensor * v, int64_t k_idx) -> bool {
+                                return v && v->op == GGML_OP_VIEW && v->view_src == mul_w &&
+                                       v->view_offs == (size_t) k_idx * mul_w->nb[1] &&
+                                       v->ne[0] == n_embd && v->ne[1] == M && v->ne[2] == 1 && v->ne[3] == 1 &&
+                                       v->nb[1] == mul_w->nb[2] &&
+                                       st->use_map.get(v) == 1u && (v->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+                            };
+                            bool adds_ok = (e_mul_w > (int32_t) e && !consumed[(size_t) e_mul_w] &&
+                                            (size_t) e_mul_w + (size_t) (top_k - 1) < n_exec);
+                            struct ggml_tensor * prev_add = nullptr;
+                            int32_t add_idxs[32];
+                            int     n_adds = 0;
+                            for (int64_t k = 1; adds_ok && k < top_k; ++k) {
+                                const size_t ek = (size_t) e_mul_w + (size_t) k;
+                                if (consumed[ek]) { adds_ok = false; break; }
+                                struct ggml_tensor * ak = cgraph->nodes[st->exec_nodes[ek]];
+                                if (ak->op != GGML_OP_ADD || ak->type != GGML_TYPE_F32) { adds_ok = false; break; }
+                                if (k == 1) {
+                                    if (!((is_w_view(ak->src[0], 0) && is_w_view(ak->src[1], 1)) ||
+                                          (is_w_view(ak->src[1], 0) && is_w_view(ak->src[0], 1)))) {
+                                        adds_ok = false; break;
+                                    }
+                                } else {
+                                    if (!((chain_uses_exact(ak->src[0], prev_add) && is_w_view(ak->src[1], k)) ||
+                                          (chain_uses_exact(ak->src[1], prev_add) && is_w_view(ak->src[0], k)))) {
+                                        adds_ok = false; break;
+                                    }
+                                }
+                                prev_add = ak;
+                                add_idxs[n_adds++] = (int32_t) ek;
+                            }
+                            if (adds_ok && prev_add && ggml_is_contiguous(prev_add) &&
+                                prev_add->ne[0] == n_embd && prev_add->ne[1] == M &&
+                                prev_add->ne[2] == 1 && prev_add->ne[3] == 1 &&
+                                agx_tensor_gpu_va(prev_add) != 0) {
+                                int32_t fset[64];
+                                int     n_fset = 0;
+                                fset[n_fset++] = (int32_t) e;
+                                fset[n_fset++] = e_b;
+                                fset[n_fset++] = e_act;
+                                fset[n_fset++] = e_dn;
+                                fset[n_fset++] = e_mul_w;
+                                for (int k = 0; k < n_adds; ++k) fset[n_fset++] = add_idxs[k];
+
+                                agx_va_range all_ins[6];
+                                int32_t      all_prods[6];
+                                int          n_ins = 0;
+                                auto push_in = [&](const struct ggml_tensor * t) {
+                                    all_ins[n_ins]   = tensor_va_range(t);
+                                    all_prods[n_ins] = tensor_prod_idx(t);
+                                    n_ins++;
+                                };
+                                push_in(w_gate);
+                                push_in(w_up);
+                                push_in(x_in);
+                                push_in(ids);
+                                push_in(mm_dn->src[0]);
+                                push_in(weights);
+
+                                agx_va_range extra_ins[3] = {
+                                    tensor_va_range(mm_b->src[0]),
+                                    tensor_va_range(mm_dn->src[0]),
+                                    tensor_va_range(weights)
+                                };
+                                agx_va_range out_r  = tensor_va_range(prev_add);
+                                int32_t      out_ex = st->exec_idx_map.get(prev_add);
+
+                                const bool is_repacked_dn = agx_weight_layout_is_repacked(dn_layout);
+                                const size_t dn_scratch_B = (size_t) M * (size_t) top_k * (size_t) n_embd *
+                                                            (is_repacked_dn ? sizeof(uint16_t) : sizeof(float));
+                                const bool x_alias_safe = (M <= 8) ||
+                                    (M >= (int64_t) AGX_MOE_GEMM_MIN_M && dn_scratch_B <= 256u * 1024u * 1024u);
+                                const bool x_only_alias = !x_alias_safe && !va_disjoint(x_in, prev_add);
+                                bool moe_alias = x_only_alias ||
+                                                 !va_disjoint(ids, prev_add) ||
+                                                 !va_disjoint(weights, prev_add);
+                                const int32_t anc = find_safe_anchor(fset, n_fset, all_ins, all_prods, n_ins,
+                                                                     extra_ins, 3, &out_r, &out_ex, 1);
+                                if (anc >= 0 && (!x_only_alias || !alias_scratch_locked[(size_t) anc])) {
+                                    const struct ggml_tensor * w_dn = mm_dn->src[0];
+                                    agx_moe_stage_args ma{};
+                                    ma.n_tokens         = (uint32_t) M;
+                                    ma.n_embd           = (uint32_t) n_embd;
+                                    ma.n_ff             = (uint32_t) n_ff;
+                                    ma.n_expert         = (uint32_t) n_expert;
+                                    ma.top_k            = (uint32_t) top_k;
+                                    ma.act_op           = (gop == GGML_GLU_OP_SWIGLU) ? AGX_MOE_ACT_SILU : AGX_MOE_ACT_GELU;
+                                    ma.exp_scale0       = 1.0f;
+                                    ma.ffn_x_va         = agx_tensor_gpu_va(x_in);
+                                    ma.topk_ids_va      = agx_tensor_gpu_va(ids);
+                                    ma.ids_row_stride   = (uint32_t) (ids->nb[1] / sizeof(int32_t));
+                                    ma.topk_w_va        = agx_tensor_gpu_va(weights);
+                                    ma.moe_out_va       = agx_tensor_gpu_va(prev_add);
+                                    ma.gate_up_va       = 0ull;
+                                    ma.gate_va          = agx_tensor_gpu_va(w_gate);
+                                    ma.up_va            = agx_tensor_gpu_va(w_up);
+                                    ma.down_va          = agx_tensor_gpu_va(w_dn);
+                                    ma.gate_up_slice_B  = g_slice;
+                                    ma.down_slice_B     = agx_tensor_is_repacked(w_dn)
+                                        ? (uint64_t) agx_repack_slice_stride(w_dn->type, w_dn->ne[0], w_dn->ne[1])
+                                        : (uint64_t) w_dn->nb[2];
+                                    ma.gate_up_layout   = gu_layout;
+                                    ma.down_layout      = dn_layout;
+
+                                    // Patch preceding ITEM_ROUTER_GEMM_TOP8:
+                                    //  1) Redirect sole-use ids/weights into rtr_io_bo (eliminates moe_alias AND
+                                    //     gallocr VA-reuse blocks on mres/shdn across ALL M=1..8!)
+                                    //  2) Precompute M=2..8 AgxMoeM8Group (W4-3, 128-anchor window)!
+                                    int32_t rtr_anc_j = -1;
+                                    uint32_t rtr_item_k = 0u;
+                                    bool can_rtr_io = false;
+                                    if ((w4_mask & 8u) != 0u && M >= 1 && M <= 8 && top_k == 8) {
+                                        const size_t r_lo = (anc > 128) ? (size_t) (anc - 128) : 0u;
+                                        for (size_t j = (size_t) anc + 1u; j-- > r_lo; ) {
+                                            const auto & sl = anchors[j];
+                                            bool scratch_hit = false;
+                                            for (uint32_t k = sl.cnt; k-- > 0u; ) {
+                                                const auto & rit = st->items[sl.beg + k];
+                                                if (rit.uses_moe_scratch) { scratch_hit = true; break; }
+                                                if (rit.kind == ITEM_ROUTER_GEMM_TOP8) {
+                                                    router_gemm_top8_push rpc{};
+                                                    std::memcpy(&rpc, rit.push, sizeof(rpc));
+                                                    if (rpc.ids_dst_va == ma.topk_ids_va && rpc.w_dst_va == ma.topk_w_va &&
+                                                        rpc.n_tokens == ma.n_tokens && rpc.moe_grp_header_va == 0ull) {
+                                                        rtr_anc_j  = (int32_t) j;
+                                                        rtr_item_k = sl.beg + k;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (scratch_hit || rtr_anc_j >= 0) break;
+                                        }
+                                        if (rtr_anc_j >= 0 && st->rtr_io_bo &&
+                                            st->use_map.get(ids) == 4u && (ids->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                            st->use_map.get(weights) == 1u && (weights->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                            (weights->op != GGML_OP_RESHAPE ||
+                                             (weights->view_src && st->use_map.get(weights->view_src) == 1u &&
+                                              (weights->view_src->flags & GGML_TENSOR_FLAG_OUTPUT) == 0))) {
+                                            can_rtr_io = true;
+                                            const agx_va_range ids_orig_r = tensor_va_range(ids);
+                                            const agx_va_range w_orig_r   = tensor_va_range(weights);
+                                            for (size_t j = (size_t) rtr_anc_j + 1u; j < (size_t) anc && can_rtr_io; ++j) {
+                                                const auto & sl = anchors[j];
+                                                for (uint32_t k = 0u; k < sl.cnt && can_rtr_io; ++k) {
+                                                    const auto & mid = st->items[sl.beg + k];
+                                                    for (uint8_t r = 0u; r < mid.n_reads; ++r) {
+                                                        if (va_range_overlap(mid.reads[r], ids_orig_r) ||
+                                                            va_range_overlap(mid.reads[r], w_orig_r)) {
+                                                            can_rtr_io = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (can_rtr_io) {
+                                        moe_alias = x_only_alias;
+                                    }
+                                    if (!moe_alias || !alias_scratch_locked[(size_t) anc]) {
+                                    if (rtr_anc_j >= 0) {
+                                        auto & rit = st->items[rtr_item_k];
+                                        router_gemm_top8_push rpc{};
+                                        std::memcpy(&rpc, rit.push, sizeof(rpc));
+                                        bool rpc_changed = false;
+                                        if (can_rtr_io) {
+                                            const uint64_t slot_base = st->rtr_io_bo->gpu_va + (uint64_t) rit.u1 * 16384ull;
+                                            const uint64_t ids_io_va = slot_base + 8192ull;
+                                            const uint64_t w_io_va   = slot_base + 8704ull;
+                                            const agx_va_range ids_io_r = { ids_io_va, ids_io_va + (uint64_t) M * 8u * sizeof(int32_t) };
+                                            const agx_va_range w_io_r   = { w_io_va,   w_io_va   + (uint64_t) M * 8u * sizeof(float) };
+                                            const uint64_t old_ids_va = ma.topk_ids_va;
+                                            const uint64_t old_w_va   = ma.topk_w_va;
+                                            rpc.ids_dst_va = ids_io_va;
+                                            rpc.ids_nb1    = 8u;
+                                            rpc.w_dst_va   = w_io_va;
+                                            for (uint8_t ow = 0u; ow < rit.n_writes; ++ow) {
+                                                if (rit.writes[ow].beg == old_ids_va) rit.writes[ow] = ids_io_r;
+                                                else if (rit.writes[ow].beg == old_w_va) rit.writes[ow] = w_io_r;
+                                            }
+                                            for (int r = 0; r < n_ins; ++r) {
+                                                if (all_ins[r].beg == old_ids_va) all_ins[r] = ids_io_r;
+                                                else if (all_ins[r].beg == old_w_va) all_ins[r] = w_io_r;
+                                            }
+                                            ma.topk_ids_va    = ids_io_va;
+                                            ma.ids_row_stride = 8u;
+                                            ma.topk_w_va      = w_io_va;
+                                            rpc_changed       = true;
+                                            g_redir++;
+                                        }
+                                        if (M >= 2) {
+                                            if (!ctx->moe_state) {
+                                                ctx->moe_state = agx_moe_create(ctx->drm, ctx->compiler);
+                                            }
+                                            if (ctx->moe_state) {
+                                                agx_moe_m8_grp_meta gmeta{};
+                                                if (agx_moe_prepare_m8_grp(static_cast<agx_moe_runner *>(ctx->moe_state),
+                                                                           ma.n_tokens, ma.n_embd, ma.n_ff, ma.top_k,
+                                                                           ma.gate_up_layout, ma.down_layout, &gmeta)) {
+                                                    rpc.moe_grp_header_va = gmeta.header_va;
+                                                    rpc.moe_grp_groups_va = gmeta.groups_va;
+                                                    rpc.moe_gu_grid_z     = gmeta.gu_grid_z;
+                                                    rpc.moe_dn_grid_z     = gmeta.dn_grid_z;
+                                                    rpc.moe_s5_lx         = gmeta.s5_lx;
+                                                    rpc.moe_s6_lx         = gmeta.s6_lx;
+                                                    rit.uses_moe_scratch  = true;
+                                                    ma.grp_precomputed    = true;
+                                                    rpc_changed           = true;
+                                                    g_rtr_grp++;
+                                                }
+                                            }
+                                        }
+                                        if (rpc_changed) rit.set_push(rpc);
+                                    }
+
+                                    agx_exec_item it{};
+                                    it.kind             = ITEM_FUSED_MOE;
+                                    it.nodes_covered    = (uint32_t) n_fset;
+                                    it.uses_moe_scratch = true;
+                                    it.u0               = 0u;
+                                    it.moe_args         = ma;
+                                    if (moe_alias) {
+                                        const uint32_t out_floats = ma.n_tokens * ma.n_embd;
+                                        it.uses_alias_scratch = true;
+                                        it.alias_flags        = 1u;
+                                        it.alias_floats0      = out_floats;
+                                        it.alias_tmp_need_B   = agx_align_up((size_t) out_floats * sizeof(float), AGX_PAGE_SIZE);
+                                    }
+                                    for (int r = 0; r < n_ins; ++r) it.add_read(all_ins[r]);
+                                    it.add_write(out_r);
+                                    commit_single_item(anc, fset, n_fset, it);
+                                    st->stats.fused_moe_wsum_hits++;
+                                    g_fused_moe++;
+                                    continue;
                                     }
                                 }
                             }
@@ -4721,6 +7175,1576 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     st->stats.fused_moe_wsum_hits++;
                     g_moe_wsum++;
                     continue;
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 17 (Qwen4 GDN Conv Prep):
+        //   [GET_ROWS(conv_states_all)] + [GET_ROWS(hist, win_cols)] + CONCAT + [CONT(TRANSPOSE)]
+        //   + CPY(conv_state) + SSM_CONV(nc=4) + SILU + L2_NORM(Q) + L2_NORM(K) -> 1 dispatch!
+        //   Supports both standard (dim=0) and MTP rs_replay (dim=1, keep=0/1) modes!
+        // --------------------------------------------------------------------
+        if (!no_fusion && node->op == GGML_OP_CONCAT && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            node->ne[3] == 1 && node->src[0] && node->src[1] &&
+            node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32) {
+            const int32_t cat_dim = ggml_get_op_params_i32(node, 0);
+            bool replay_mode = false;
+            bool replay_keep = false;
+            const struct ggml_tensor * past_t     = nullptr;
+            const struct ggml_tensor * cur_3d     = nullptr;
+            const struct ggml_tensor * win_cols_t = nullptr;
+            struct ggml_tensor *       gr_win_n   = nullptr;
+            struct ggml_tensor *       cont_n     = nullptr;
+            struct ggml_tensor *       conv_in_n  = nullptr;
+            int64_t n_ch = 0, n_t = 0, n_s = 0;
+
+            if (cat_dim == 0 && node->src[0]->ne[0] == 3 && node->src[0]->nb[0] == sizeof(float) &&
+                node->src[1]->op == GGML_OP_TRANSPOSE && node->src[1]->src[0]) {
+                past_t    = node->src[0];
+                cur_3d    = node->src[1]->src[0];
+                conv_in_n = node;
+                n_ch      = past_t->ne[1];
+                n_s       = past_t->ne[2];
+                n_t       = node->ne[0] - 3;
+            } else if (cat_dim == 1 && node->src[0]->op == GGML_OP_GET_ROWS &&
+                       node->src[0]->ne[1] == 3 && node->src[0]->ne[3] == 1 &&
+                       node->src[0]->src[0] && node->src[0]->src[1] &&
+                       node->src[0]->src[0]->type == GGML_TYPE_F32 &&
+                       node->src[0]->src[1]->type == GGML_TYPE_I32 &&
+                       node->src[0]->src[1]->ne[0] == 3 &&
+                       st->use_map.get(node->src[0]) == 1u &&
+                       (node->src[0]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                replay_mode = true;
+                gr_win_n    = node->src[0];
+                past_t      = gr_win_n->src[0];
+                win_cols_t  = gr_win_n->src[1];
+                cur_3d      = node->src[1];
+                n_ch        = node->ne[0];
+                n_t         = cur_3d->ne[1];
+                n_s         = node->ne[2];
+            }
+
+            if (past_t && cur_3d && n_ch > 0 && n_t > 0 && n_s > 0 &&
+                cur_3d->type == GGML_TYPE_F32 && cur_3d->nb[0] == sizeof(float) &&
+                (cur_3d->nb[1] & 3u) == 0 && (cur_3d->nb[2] & 3u) == 0 &&
+                cur_3d->ne[0] == n_ch && cur_3d->ne[1] == n_t && cur_3d->ne[2] == n_s && cur_3d->ne[3] == 1 &&
+                past_t->nb[0] == sizeof(float) && (past_t->nb[1] & 3u) == 0 && (past_t->nb[2] & 3u) == 0 &&
+                st->use_map.get(node) == 2u) {
+                struct ggml_tensor * cpy_n = nullptr;
+                struct ggml_tensor * ssm_n = nullptr;
+                const size_t w_end = std::min(n_exec, e + 48u);
+                for (size_t j = e + 1u; j < w_end; ++j) {
+                    if (consumed[j]) continue;
+                    struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                    if (replay_mode && !cont_n && cand->op == GGML_OP_CONT && cand->type == GGML_TYPE_F32 &&
+                        cand->src[0] && cand->src[0]->op == GGML_OP_TRANSPOSE && cand->src[0]->src[0] == node &&
+                        st->use_map.get(cand->src[0]) == 1u && st->use_map.get(cand) == 1u &&
+                        (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                        cont_n    = cand;
+                        conv_in_n = cand;
+                    } else if (!cpy_n && cand->op == GGML_OP_CPY && cand->type == GGML_TYPE_F32 &&
+                               cand->src[0] && cand->src[0]->op == GGML_OP_VIEW && cand->src[0]->view_src == node &&
+                               st->use_map.get(cand->src[0]) == 1u && st->use_map.get(cand) == 0u &&
+                               (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                               cand->nb[0] == sizeof(float) && (cand->nb[1] & 3u) == 0 && (cand->nb[2] & 3u) == 0) {
+                        const struct ggml_tensor * vsrc = cand->src[0];
+                        if (!replay_mode) {
+                            if (vsrc->view_offs == (size_t) n_t * sizeof(float) &&
+                                vsrc->ne[0] == 3 && vsrc->ne[1] == n_ch && vsrc->ne[2] == n_s && vsrc->ne[3] == 1 &&
+                                cand->ne[0] == 3 * n_ch && cand->ne[1] == n_s && cand->ne[2] == 1 && cand->ne[3] == 1) {
+                                cpy_n = cand;
+                            }
+                        } else {
+                            const int64_t n_dst = vsrc->ne[1];
+                            if (vsrc->ne[0] == n_ch && vsrc->ne[2] == n_s && vsrc->ne[3] == 1 &&
+                                cand->ne[0] == n_ch && cand->ne[1] == n_dst && cand->ne[2] == n_s && cand->ne[3] == 1 &&
+                                ((n_dst == 3 && vsrc->view_offs == (size_t) n_t * node->nb[1]) ||
+                                 (n_dst == 3 + n_t && vsrc->view_offs == 0))) {
+                                cpy_n       = cand;
+                                replay_keep = (n_dst == 3 + n_t);
+                            }
+                        }
+                    } else if (conv_in_n && !ssm_n && cand->op == GGML_OP_SSM_CONV &&
+                               cand->src[0] == conv_in_n && cand->src[1] &&
+                               cand->src[1]->type == GGML_TYPE_F32 &&
+                               cand->src[1]->ne[0] == 4 && cand->src[1]->ne[1] == n_ch) {
+                        ssm_n = cand;
+                    }
+                    if (cpy_n && ssm_n && (!replay_mode || cont_n)) break;
+                }
+
+                struct ggml_tensor * silu_n = (cpy_n && ssm_n && (!replay_mode || cont_n))
+                    ? next_single_use_compute(ssm_n, false) : nullptr;
+                if (silu_n && silu_n->op == GGML_OP_UNARY && ggml_get_unary_op(silu_n) == GGML_UNARY_OP_SILU &&
+                    silu_n->type == GGML_TYPE_F32 && ggml_is_contiguous(silu_n) &&
+                    ggml_nelements(silu_n) == n_ch * n_t * n_s &&
+                    st->use_map.get(silu_n) == 3u && (silu_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    const int32_t e_silu = st->exec_idx_map.get(silu_n);
+                    struct ggml_tensor * q_rms = nullptr;
+                    struct ggml_tensor * k_rms = nullptr;
+                    const size_t qk_end = (e_silu >= 0) ? std::min(n_exec, (size_t) e_silu + 64u) : 0u;
+                    for (size_t j = (size_t) e_silu + 1u; j < qk_end; ++j) {
+                        if (consumed[j]) continue;
+                        struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                        if (cand->op == GGML_OP_RMS_NORM && cand->type == GGML_TYPE_F32 &&
+                            cand->src[0] && cand->src[0]->op == GGML_OP_VIEW && cand->src[0]->view_src == silu_n &&
+                            cand->src[0]->ne[2] == n_t && cand->src[0]->ne[3] == n_s &&
+                            cand->src[0]->nb[0] == sizeof(float) &&
+                            cand->src[0]->nb[1] == (size_t) cand->src[0]->ne[0] * sizeof(float) &&
+                            cand->src[0]->nb[2] == (size_t) n_ch * sizeof(float) &&
+                            cand->src[0]->nb[3] == (size_t) (n_ch * n_t) * sizeof(float)) {
+                            // NOTE: In MTP rs_replay (`store(k, ck, 0)`), k_rms appears BEFORE q_rms!
+                            if (!q_rms && cand->src[0]->view_offs == 0) {
+                                q_rms = cand;
+                            } else if (!k_rms &&
+                                       cand->src[0]->view_offs == (size_t) (cand->src[0]->ne[0] * cand->src[0]->ne[1]) * sizeof(float)) {
+                                k_rms = cand;
+                            }
+                            if (q_rms && k_rms) break;
+                        }
+                    }
+                    if (q_rms && k_rms &&
+                        (k_rms->src[0]->ne[0] != q_rms->src[0]->ne[0] || k_rms->src[0]->ne[1] != q_rms->src[0]->ne[1])) {
+                        k_rms = nullptr;
+                    }
+
+                    struct ggml_tensor * q_sc = q_rms ? next_single_use_compute(q_rms, false) : nullptr;
+                    struct ggml_tensor * k_sc = k_rms ? next_single_use_compute(k_rms, false) : nullptr;
+                    if (q_sc && k_sc && q_sc->op == GGML_OP_SCALE && k_sc->op == GGML_OP_SCALE &&
+                        ggml_are_same_shape(q_rms, q_sc) && ggml_are_same_shape(k_rms, k_sc) &&
+                        q_sc->nb[0] == sizeof(float) && k_sc->nb[0] == sizeof(float)) {
+                        const int64_t head_dim = q_rms->ne[0];
+                        const int64_t n_kh     = q_rms->ne[1];
+                        const int64_t v_ch     = n_ch - 2 * head_dim * n_kh;
+                        float q_eps = 0.0f, k_eps = 0.0f, q_s = 0.0f, q_b = 0.0f, k_s = 0.0f, k_b = 0.0f;
+                        std::memcpy(&q_eps, q_rms->op_params, sizeof(float));
+                        std::memcpy(&k_eps, k_rms->op_params, sizeof(float));
+                        read_scale_params(q_sc, &q_s, &q_b);
+                        read_scale_params(k_sc, &k_s, &k_b);
+
+                        if (head_dim > 0 && head_dim <= 128 && v_ch > 0 && (v_ch % head_dim) == 0 &&
+                            q_b == 0.0f && k_b == 0.0f && q_eps == k_eps && q_s == k_s) {
+                            const int64_t n_vh = v_ch / head_dim;
+                            const struct ggml_tensor * w_t = ssm_n->src[1];
+
+                            // Check optional backward absorption of GET_ROWS(conv_states_all, s_copy) (single-seq decode)
+                            const struct ggml_tensor * past_act  = past_t;
+                            const struct ggml_tensor * scopy_t   = nullptr;
+                            int32_t e_gr0 = -1;
+                            int32_t e_gr1 = replay_mode ? st->exec_idx_map.get(gr_win_n) : -1;
+                            uint32_t past_nb1_f = (uint32_t) (past_t->nb[1] / 4u);
+                            uint32_t past_nb2_f = (uint32_t) (past_t->nb[2] / 4u);
+
+                            // Try joint backward absorption of GET_ROWS(conv_states_all, s_copy) + GET_ROWS(hist, win_cols)
+                            // FIRST! Absorbing both eliminates `past_t` (which gallocr frees right after gr1 and reuses
+                            // for qkvz between e_gr1 and e, causing standalone gr1_ok to falsely reject on rs_replay!).
+                            bool gr1_ok = !replay_mode;
+                            if (n_s >= 1) {
+                                const struct ggml_tensor * pr = strip_reshape(past_t);
+                                const struct ggml_tensor * gr0_cand = pr;
+                                if (pr && pr->op == GGML_OP_VIEW && pr->view_src && pr->view_offs == 0 &&
+                                    st->use_map.get(pr) == 1u && pr->view_src->op == GGML_OP_GET_ROWS) {
+                                    gr0_cand = pr->view_src;
+                                }
+                                const size_t cpy_seq_stride = replay_mode ? cpy_n->nb[2] : cpy_n->nb[1];
+                                if (gr0_cand && gr0_cand->op == GGML_OP_GET_ROWS && gr0_cand->type == GGML_TYPE_F32 &&
+                                    gr0_cand->ne[1] == n_s && gr0_cand->ne[2] == 1 && gr0_cand->ne[3] == 1 &&
+                                    gr0_cand->src[0] && gr0_cand->src[1] &&
+                                    gr0_cand->src[0]->type == GGML_TYPE_F32 && gr0_cand->src[0]->nb[0] == sizeof(float) &&
+                                    (gr0_cand->src[0]->nb[1] & 3u) == 0 &&
+                                    gr0_cand->src[1]->type == GGML_TYPE_I32 && gr0_cand->src[1]->nb[0] == sizeof(int32_t) &&
+                                    (!replay_mode || past_t->view_offs == 0) &&
+                                    is_scopy_inplace_safe(gr0_cand->src[0], gr0_cand->src[1], cpy_n, cpy_seq_stride, n_s)) {
+                                    const int32_t cand_e0 = st->exec_idx_map.get(gr0_cand);
+                                    if (cand_e0 >= 0 && is_single_live_use(gr0_cand, cand_e0)) {
+                                        int32_t pset[2] = { cand_e0, e_gr1 };
+                                        const int np = replay_mode ? 2 : 1;
+                                        agx_va_range pins[3] = {
+                                            tensor_va_range(gr0_cand->src[0]),
+                                            tensor_va_range(gr0_cand->src[1]),
+                                            win_cols_t ? tensor_va_range(win_cols_t) : agx_va_range{0, 0}
+                                        };
+                                        if (can_absorb_prev_set(pset, np, e, pins, replay_mode ? 3 : 2)) {
+                                            e_gr0      = cand_e0;
+                                            gr1_ok     = true;
+                                            past_act   = gr0_cand->src[0];
+                                            scopy_t    = gr0_cand->src[1];
+                                            past_nb1_f = replay_mode ? (uint32_t) n_ch : 3u;
+                                            past_nb2_f = (uint32_t) (past_act->nb[1] / 4u);
+                                        }
+                                    }
+                                }
+                            }
+                            if (replay_mode && !gr1_ok) {
+                                agx_va_range gr1_ins[2] = { tensor_va_range(past_t), tensor_va_range(win_cols_t) };
+                                gr1_ok = can_absorb_prev_set(&e_gr1, 1, e, gr1_ins, 2);
+                            }
+
+                            const bool cur_va_ok =
+                                va_disjoint(cur_3d, cpy_n) && va_disjoint(cur_3d, q_sc) &&
+                                va_disjoint(cur_3d, k_sc)  && va_disjoint(cur_3d, silu_n);
+                            // Zero-copy redirect rescue when gallocr reuses cur_3d's freed VA for silu_n/q_sc/k_sc
+                            // (e.g. MTP M=2 rs_replay after n_outputs==0 compute buffer shift!).
+                            int32_t e_cur_mm = -1;
+                            const struct ggml_tensor * cur_mm_base = nullptr;
+                            if (!cur_va_ok && st->redirect_tmp_bo) {
+                                const struct ggml_tensor * cb = strip_reshape(cur_3d);
+                                if (cb && cb->op == GGML_OP_MUL_MAT && can_gemm_redirect(cb) &&
+                                    cur_3d->view_offs == 0 && ggml_is_contiguous(cur_3d) &&
+                                    ggml_nelements(cur_3d) == ggml_nelements(cb) &&
+                                    chain_uses_exact(cur_3d, cb, 1u) &&
+                                    ggml_nbytes(cb) <= redir_slot_cap_B) {
+                                    const int32_t ecb = st->exec_idx_map.get(cb);
+                                    if (ecb >= 0 && (size_t) ecb < e &&
+                                        anchors[(size_t) ecb].cnt == 1u &&
+                                        st->items[anchors[(size_t) ecb].beg].kind == ITEM_GENERIC_NODE) {
+                                        e_cur_mm    = ecb;
+                                        cur_mm_base = cb;
+                                    }
+                                }
+                            }
+
+                            if (gr1_ok &&
+                                (cur_va_ok || e_cur_mm >= 0) &&
+                                va_disjoint(q_sc, k_sc)    && va_disjoint(q_sc, silu_n) &&
+                                va_disjoint(k_sc, silu_n)  && va_disjoint(cpy_n, q_sc) &&
+                                va_disjoint(cpy_n, k_sc)   && va_disjoint(cpy_n, silu_n) &&
+                                (e_gr0 >= 0 || va_disjoint(past_act, cpy_n)) &&
+                                va_disjoint(past_act, q_sc) && va_disjoint(past_act, k_sc) && va_disjoint(past_act, silu_n)) {
+                                int32_t fset[10];
+                                int fn = 0;
+                                fset[fn++] = (int32_t) e;
+                                if (cont_n) fset[fn++] = st->exec_idx_map.get(cont_n);
+                                const int32_t e_cpy = st->exec_idx_map.get(cpy_n);
+                                const int32_t e_qsc = st->exec_idx_map.get(q_sc);
+                                const int32_t e_ksc = st->exec_idx_map.get(k_sc);
+                                fset[fn++] = e_cpy;
+                                fset[fn++] = st->exec_idx_map.get(ssm_n);
+                                fset[fn++] = e_silu;
+                                fset[fn++] = st->exec_idx_map.get(q_rms);
+                                fset[fn++] = e_qsc;
+                                fset[fn++] = st->exec_idx_map.get(k_rms);
+                                fset[fn++] = e_ksc;
+
+                                agx_va_range all_ins[5];
+                                int32_t      all_prods[5];
+                                int n_ins = 0;
+                                all_ins[n_ins] = tensor_va_range(past_act); all_prods[n_ins++] = tensor_prod_idx(past_act);
+                                const int cur_in_idx = n_ins;
+                                if (cur_va_ok) {
+                                    all_ins[n_ins] = tensor_va_range(cur_3d); all_prods[n_ins++] = tensor_prod_idx(cur_3d);
+                                }
+                                all_ins[n_ins] = tensor_va_range(w_t);      all_prods[n_ins++] = tensor_prod_idx(w_t);
+                                if (scopy_t)    { all_ins[n_ins] = tensor_va_range(scopy_t);    all_prods[n_ins++] = tensor_prod_idx(scopy_t); }
+                                if (win_cols_t) { all_ins[n_ins] = tensor_va_range(win_cols_t); all_prods[n_ins++] = tensor_prod_idx(win_cols_t); }
+
+                                // Only inputs produced at or after e_min can block placing at e_min!
+                                // Inputs already live before e_min (e.g. cur_3d, past_act) are read AT e_min
+                                // before any later j > e_min can reuse their freed VA.
+                                agx_va_range extra_first[5];
+                                int n_extra_first = 0;
+                                for (int k = 0; k < n_ins; ++k) {
+                                    if (all_prods[k] >= (int32_t) e) {
+                                        extra_first[n_extra_first++] = all_ins[k];
+                                    }
+                                }
+
+                                agx_va_range outs[4] = {
+                                    tensor_va_range(cpy_n),
+                                    tensor_va_range(q_sc),
+                                    tensor_va_range(k_sc),
+                                    tensor_va_range(silu_n)
+                                };
+                                int32_t outs_ex[4] = { e_cpy, e_qsc, e_ksc, e_silu };
+                                const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                                                     extra_first, n_extra_first, outs, outs_ex, 4);
+                                agx_va_range cur_redir = { 0, 0 };
+                                bool cur_redir_ok = cur_va_ok;
+                                if (anc >= 0 && !cur_va_ok) {
+                                    cur_redir_ok = try_reserve_redir_slot((size_t) e_cur_mm, (size_t) anc,
+                                                                          ggml_nbytes(cur_mm_base), &cur_redir);
+                                }
+                                if (anc >= 0 && cur_redir_ok) {
+                                    if (!cur_va_ok) {
+                                        auto & prod_it = st->items[anchors[(size_t) e_cur_mm].beg];
+                                        prod_it.kind      = ITEM_GEMM_REDIRECT;
+                                        prod_it.va0       = cur_redir.beg;
+                                        prod_it.va1       = 0ull;
+                                        prod_it.n_writes  = 0u;
+                                        prod_it.add_write(cur_redir);
+                                        g_redir++;
+                                    }
+                                    if (e_gr1 >= 0) {
+                                        anchors[(size_t) e_gr1].cnt = 0u;
+                                        consumed[(size_t) e_gr1]    = 1u;
+                                    }
+                                    if (e_gr0 >= 0) {
+                                        anchors[(size_t) e_gr0].cnt = 0u;
+                                        consumed[(size_t) e_gr0]    = 1u;
+                                    }
+
+                                    const uint32_t tile_t = (e_gr0 >= 0 || n_t <= 32) ? (uint32_t) n_t : 32u;
+                                    gdn_conv_prep_push pc{};
+                                    pc.past_va     = agx_tensor_gpu_va(past_act);
+                                    pc.cur_va      = cur_va_ok ? agx_tensor_gpu_va(cur_3d) : cur_redir.beg;
+                                    pc.w_va        = agx_tensor_gpu_va(w_t);
+                                    pc.cell_va     = agx_tensor_gpu_va(cpy_n);
+                                    pc.q_dst_va    = agx_tensor_gpu_va(q_sc);
+                                    pc.k_dst_va    = agx_tensor_gpu_va(k_sc);
+                                    pc.v_dst_va    = agx_tensor_gpu_va(silu_n) + (uint64_t) (2 * head_dim * n_kh) * sizeof(float);
+                                    pc.scopy_va    = scopy_t ? agx_tensor_gpu_va(scopy_t) : 0ull;
+                                    pc.win_cols_va = win_cols_t ? agx_tensor_gpu_va(win_cols_t) : 0ull;
+                                    pc.head_dim    = (uint32_t) head_dim;
+                                    pc.n_kh        = (uint32_t) n_kh;
+                                    pc.n_vh        = (uint32_t) n_vh;
+                                    pc.n_t         = (uint32_t) n_t;
+                                    pc.n_s         = (uint32_t) n_s;
+                                    pc.tile_t      = tile_t;
+                                    pc.flags       = (replay_mode ? 1u : 0u) | (scopy_t ? 2u : 0u) | (replay_keep ? 4u : 0u);
+                                    pc.w_nb1       = (uint32_t) (w_t->nb[1] / 4u);
+                                    pc.past_nb1    = past_nb1_f;
+                                    pc.past_nb2    = past_nb2_f;
+                                    pc.cur_nb1     = (uint32_t) (cur_3d->nb[1] / 4u);
+                                    pc.cur_nb2     = (uint32_t) (cur_3d->nb[2] / 4u);
+                                    pc.cell_nb1    = (uint32_t) (cpy_n->nb[1] / 4u);
+                                    pc.cell_nb2    = replay_mode ? (uint32_t) (cpy_n->nb[2] / 4u) : 0u;
+                                    pc.win_nb1     = win_cols_t ? (uint32_t) (win_cols_t->nb[1] / 4u) : 0u;
+                                    pc.qd_nb1      = (uint32_t) (q_sc->nb[1] / 4u);
+                                    pc.qd_nb2      = (uint32_t) (q_sc->nb[2] / 4u);
+                                    pc.qd_nb3      = (uint32_t) (q_sc->nb[3] / 4u);
+                                    pc.kd_nb1      = (uint32_t) (k_sc->nb[1] / 4u);
+                                    pc.kd_nb2      = (uint32_t) (k_sc->nb[2] / 4u);
+                                    pc.kd_nb3      = (uint32_t) (k_sc->nb[3] / 4u);
+                                    pc.vd_nb1      = (uint32_t) head_dim;
+                                    pc.vd_nb2      = (uint32_t) n_ch;
+                                    pc.vd_nb3      = (uint32_t) (n_ch * n_t);
+                                    pc.eps_n       = q_eps;
+                                    pc.l2_scale    = q_s;
+
+                                    agx_exec_item it{};
+                                    it.kind          = ITEM_GDN_CONV_PREP;
+                                    it.gx            = (uint32_t) (2 * n_kh + n_vh);
+                                    it.gy            = (uint32_t) n_s;
+                                    it.gz            = ((uint32_t) n_t + tile_t - 1u) / tile_t;
+                                    it.nodes_covered = (uint32_t) fn + (e_gr1 >= 0 ? 1u : 0u) + (e_gr0 >= 0 ? 1u : 0u);
+                                    (void) cur_in_idx;
+                                    for (int k = 0; k < n_ins; ++k) it.add_read(all_ins[k]);
+                                    if (!cur_va_ok) it.add_read(cur_redir);
+                                    for (int k = 0; k < 4; ++k)     it.add_write(outs[k]);
+                                    it.set_push(pc);
+                                    commit_single_item(anc, fset, fn, it);
+                                    g_gdn_cp++;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 16 (Qwen4 GDN In-Place State + Fused Beta/Alpha/Gate Prep):
+        //   [GET_ROWS(ssm_states_all)] + [SIGMOID(beta) + ADD(alpha,dt) + SOFTPLUS + MUL(a)]
+        //   + GATED_DELTA_NET + [CPY(new_state -> ssm_states_all)] + [MTP CPY(g/b -> spgb)]
+        // --------------------------------------------------------------------
+        if (!no_fusion && node->op == GGML_OP_GATED_DELTA_NET) {
+            const struct ggml_tensor * sq   = node->src[0];
+            const struct ggml_tensor * sk   = node->src[1];
+            const struct ggml_tensor * sv   = node->src[2];
+            const struct ggml_tensor * sg   = node->src[3];
+            const struct ggml_tensor * sb   = node->src[4];
+            const struct ggml_tensor * ss   = node->src[5];
+            const struct ggml_tensor * spk  = node->src[6];
+            const struct ggml_tensor * spv  = node->src[7];
+            const struct ggml_tensor * spgb = node->src[8];
+            const struct ggml_tensor * snr  = node->src[9];
+
+            const uint32_t S_v      = (uint32_t) sv->ne[0];
+            const uint32_t H        = (uint32_t) sv->ne[1];
+            const uint32_t n_tokens = (uint32_t) sv->ne[2];
+            const uint32_t n_seqs   = (uint32_t) sv->ne[3];
+            const uint32_t s_off    = S_v * H * n_tokens * n_seqs;
+            const uint32_t K_val    = (uint32_t) ggml_get_op_params_i32(node, 0);
+            const bool     kda_f    = (sg->ne[0] == (int64_t) S_v);
+            const bool     replay_f = (spk != nullptr);
+            const uint32_t n_pend   = replay_f ? (uint32_t) ggml_get_op_params_i32(node, 1) : 0u;
+            const bool     keep_f   = replay_f && (ggml_get_op_params_i32(node, 2) != 0);
+
+            if (K_val == 1u && !kda_f) {
+                // 1. Forward absorption of CPY(new_state -> ssm_states_all[kv_head])
+                struct ggml_tensor * cpy_state = nullptr;
+                int32_t e_cpy_state = -1;
+                uint32_t dst_state_nb1 = S_v * S_v * H;
+                if (st->use_map.get(node) == 2u && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    const size_t w_end = std::min(n_exec, e + 24u);
+                    for (size_t j = e + 1u; j < w_end; ++j) {
+                        if (consumed[j]) continue;
+                        struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                        if (cand->op == GGML_OP_CPY && cand->type == GGML_TYPE_F32 &&
+                            cand->src[0] && cand->src[0]->op == GGML_OP_VIEW && cand->src[0]->view_src == node &&
+                            cand->src[0]->view_offs == (size_t) s_off * sizeof(float) &&
+                            ggml_is_contiguous(cand->src[0]) &&
+                            ggml_nelements(cand->src[0]) == (int64_t) S_v * S_v * H * n_seqs &&
+                            ggml_nelements(cand) == (int64_t) S_v * S_v * H * n_seqs &&
+                            st->use_map.get(cand->src[0]) == 1u && st->use_map.get(cand) == 0u &&
+                            (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && cand->nb[0] == sizeof(float)) {
+                            const bool ok_2d = (cand->ne[0] == (int64_t) S_v * S_v * H && cand->ne[1] == (int64_t) n_seqs &&
+                                                cand->ne[2] == 1 && cand->ne[3] == 1 && (cand->nb[1] & 3u) == 0);
+                            const bool ok_4d = (cand->ne[0] == (int64_t) S_v && cand->ne[1] == (int64_t) S_v &&
+                                                cand->ne[2] == (int64_t) H && cand->ne[3] == (int64_t) n_seqs &&
+                                                ggml_is_contiguous(cand));
+                            if (ok_2d || ok_4d) {
+                                cpy_state     = cand;
+                                e_cpy_state   = (int32_t) j;
+                                dst_state_nb1 = ok_2d ? (uint32_t) (cand->nb[1] / 4u) : (S_v * S_v * H);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Backward absorption of GET_ROWS(ssm_states_all, s_copy) (single-seq & identity multi-seq in-place!)
+                //    + optional joint absorption of replay GET_ROWS(spk/spv/spgb, s_copy) (90 dispatches on Qwen4 MTP!)
+                const struct ggml_tensor * state_act = ss;
+                const struct ggml_tensor * scopy_t   = nullptr;
+                const struct ggml_tensor * spk_act   = spk;
+                const struct ggml_tensor * spv_act   = spv;
+                const struct ggml_tensor * spgb_act  = spgb;
+                int32_t  e_gr_st   = -1;
+                int32_t  e_gr_pk   = -1;
+                int32_t  e_gr_pv   = -1;
+                int32_t  e_gr_pgb  = -1;
+                bool     read_p_scopy = false;
+                uint32_t state_nb1 = S_v * S_v * H;
+                if (n_seqs >= 1u) {
+                    const struct ggml_tensor * sr = strip_reshape(ss);
+                    const struct ggml_tensor * gr_cand = sr;
+                    if (sr && sr->op == GGML_OP_VIEW && sr->view_src && sr->view_offs == 0 &&
+                        st->use_map.get(sr) == 1u && sr->view_src->op == GGML_OP_GET_ROWS) {
+                        gr_cand = sr->view_src;
+                    }
+                    const size_t dst_st_stride = (size_t) dst_state_nb1 * sizeof(float);
+                    if (gr_cand && gr_cand->op == GGML_OP_GET_ROWS && gr_cand->type == GGML_TYPE_F32 &&
+                        gr_cand->ne[0] == (int64_t) S_v * S_v * H && gr_cand->ne[1] == (int64_t) n_seqs &&
+                        gr_cand->ne[2] == 1 && gr_cand->ne[3] == 1 &&
+                        gr_cand->src[0] && gr_cand->src[1] &&
+                        gr_cand->src[0]->type == GGML_TYPE_F32 && gr_cand->src[0]->nb[0] == sizeof(float) &&
+                        (gr_cand->src[0]->nb[1] & 3u) == 0 &&
+                        gr_cand->src[1]->type == GGML_TYPE_I32 && gr_cand->src[1]->nb[0] == sizeof(int32_t) &&
+                        is_scopy_inplace_safe(gr_cand->src[0], gr_cand->src[1], cpy_state, dst_st_stride, (int64_t) n_seqs)) {
+                        const int32_t cand_egr = st->exec_idx_map.get(gr_cand);
+                        if (cand_egr >= 0 && is_single_live_use(gr_cand, cand_egr)) {
+                            agx_va_range gins[2] = { tensor_va_range(gr_cand->src[0]), tensor_va_range(gr_cand->src[1]) };
+                            if (can_absorb_prev_set(&cand_egr, 1, e, gins, 2)) {
+                                e_gr_st   = cand_egr;
+                                state_act = gr_cand->src[0];
+                                scopy_t   = gr_cand->src[1];
+                                state_nb1 = (uint32_t) (state_act->nb[1] / 4u);
+                            }
+                        }
+                    }
+                    // Jointly absorb replay pk/pv/pgb GET_ROWS(..., s_copy) when S_v == 128 and sharing scopy_t
+                    if (replay_f && e_gr_st >= 0 && scopy_t && S_v == 128u && n_pend > 0u &&
+                        spk && spv && spgb) {
+                        auto match_p_gr = [&](const struct ggml_tensor * p, int64_t expect_ne0,
+                                              bool need_16B, int32_t * out_e) -> const struct ggml_tensor * {
+                            const struct ggml_tensor * pr = strip_reshape(p);
+                            if (pr && pr->op == GGML_OP_VIEW && pr->view_src && pr->view_offs == 0 &&
+                                st->use_map.get(pr) == 1u && pr->view_src->op == GGML_OP_GET_ROWS) {
+                                pr = pr->view_src;
+                            }
+                            if (!pr || pr->op != GGML_OP_GET_ROWS || pr->type != GGML_TYPE_F32 ||
+                                pr->ne[0] != expect_ne0 || pr->ne[1] != (int64_t) n_seqs ||
+                                pr->ne[2] != 1 || pr->ne[3] != 1 ||
+                                !pr->src[0] || !pr->src[1] || pr->src[1] != scopy_t ||
+                                pr->src[0]->type != GGML_TYPE_F32 || pr->src[0]->nb[0] != sizeof(float) ||
+                                pr->src[0]->nb[1] != (size_t) expect_ne0 * sizeof(float) ||
+                                (need_16B && (agx_tensor_gpu_va(pr->src[0]) & 15ull) != 0ull)) {
+                                return nullptr;
+                            }
+                            const int32_t ep = st->exec_idx_map.get(pr);
+                            if (ep < 0 || !is_single_live_use(pr, ep)) return nullptr;
+                            *out_e = ep;
+                            return pr->src[0];
+                        };
+                        int32_t epk = -1, epv = -1, epgb = -1;
+                        const struct ggml_tensor * pk_a  = match_p_gr(spk,  (int64_t) (128u * (uint32_t) sq->ne[1] * n_pend), true,  &epk);
+                        const struct ggml_tensor * pv_a  = match_p_gr(spv,  (int64_t) (128u * H * n_pend),                     true,  &epv);
+                        const struct ggml_tensor * pgb_a = match_p_gr(spgb, (int64_t) (2u * n_pend * H),                       false, &epgb);
+                        if (pk_a && pv_a && pgb_a) {
+                            int32_t pset[4] = { e_gr_st, epk, epv, epgb };
+                            agx_va_range pins[5] = {
+                                tensor_va_range(state_act),
+                                tensor_va_range(scopy_t),
+                                tensor_va_range(pk_a),
+                                tensor_va_range(pv_a),
+                                tensor_va_range(pgb_a)
+                            };
+                            if (can_absorb_prev_set(pset, 4, e, pins, 5)) {
+                                e_gr_pk      = epk;
+                                e_gr_pv      = epv;
+                                e_gr_pgb     = epgb;
+                                spk_act      = pk_a;
+                                spv_act      = pv_a;
+                                spgb_act     = pgb_a;
+                                read_p_scopy = true;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Backward absorption of SIGMOID(beta) + ADD(alpha, ssm_dt) + SOFTPLUS + MUL(ssm_a)
+                //    + optional MTP replay CPY(g/b -> spgb)
+                bool fuse_gb = false;
+                bool store_pgb = false;
+                const struct ggml_tensor * beta_raw  = sb;
+                const struct ggml_tensor * alpha_raw = sg;
+                const struct ggml_tensor * dt_t      = nullptr;
+                const struct ggml_tensor * a_t       = nullptr;
+                struct ggml_tensor *       cpy_g     = nullptr;
+                struct ggml_tensor *       cpy_b     = nullptr;
+                int32_t prev_gb[4] = { -1, -1, -1, -1 };
+                uint32_t gb_sb1 = (uint32_t) (sb->nb[1] / 4u);
+                uint32_t gb_sb2 = (uint32_t) (sb->nb[2] / 4u);
+                uint32_t gb_sb3 = (uint32_t) (sb->nb[3] / 4u);
+
+                const struct ggml_tensor * sig_b = strip_reshape(sb);
+                const struct ggml_tensor * mul_a = strip_reshape(sg);
+                if (sig_b && sig_b->op == GGML_OP_UNARY && ggml_get_unary_op(sig_b) == GGML_UNARY_OP_SIGMOID &&
+                    sig_b->src[0] && sig_b->src[0]->type == GGML_TYPE_F32 &&
+                    mul_a && mul_a->op == GGML_OP_MUL && mul_a->src[0] && mul_a->src[1]) {
+                    const struct ggml_tensor * sp_n   = nullptr;
+                    const struct ggml_tensor * a_cand = nullptr;
+                    if (mul_a->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(mul_a->src[0]) == GGML_UNARY_OP_SOFTPLUS) {
+                        sp_n = mul_a->src[0]; a_cand = mul_a->src[1];
+                    } else if (mul_a->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(mul_a->src[1]) == GGML_UNARY_OP_SOFTPLUS) {
+                        sp_n = mul_a->src[1]; a_cand = mul_a->src[0];
+                    }
+                    const struct ggml_tensor * add_dt = (sp_n && sp_n->src[0] && sp_n->src[0]->op == GGML_OP_ADD)
+                        ? sp_n->src[0] : nullptr;
+                    if (add_dt && add_dt->src[0] && add_dt->src[1] &&
+                        a_cand && a_cand->type == GGML_TYPE_F32 && ggml_is_contiguous(a_cand) &&
+                        a_cand->ne[0] == (int64_t) H && a_cand->ne[1] == 1 && a_cand->ne[2] == 1 && a_cand->ne[3] == 1 &&
+                        chain_uses_exact(sp_n, sp_n) && chain_uses_exact(add_dt, add_dt)) {
+                        const struct ggml_tensor * al_cand = nullptr;
+                        const struct ggml_tensor * dt_cand = nullptr;
+                        if (add_dt->src[1]->ne[0] == (int64_t) H && add_dt->src[1]->ne[1] == 1 &&
+                            add_dt->src[1]->ne[2] == 1 && add_dt->src[1]->ne[3] == 1 &&
+                            ggml_is_contiguous(add_dt->src[1]) && add_dt->src[1]->type == GGML_TYPE_F32) {
+                            al_cand = add_dt->src[0]; dt_cand = add_dt->src[1];
+                        } else if (add_dt->src[0]->ne[0] == (int64_t) H && add_dt->src[0]->ne[1] == 1 &&
+                                   add_dt->src[0]->ne[2] == 1 && add_dt->src[0]->ne[3] == 1 &&
+                                   ggml_is_contiguous(add_dt->src[0]) && add_dt->src[0]->type == GGML_TYPE_F32) {
+                            al_cand = add_dt->src[1]; dt_cand = add_dt->src[0];
+                        }
+                        const struct ggml_tensor * br_cand = sig_b->src[0];
+                        if (al_cand && dt_cand && al_cand->type == GGML_TYPE_F32 &&
+                            br_cand->ne[0] == 1 && br_cand->ne[1] == (int64_t) H &&
+                            br_cand->ne[2] == (int64_t) n_tokens && br_cand->ne[3] == (int64_t) n_seqs &&
+                            (br_cand->nb[1] & 3u) == 0 && (br_cand->nb[2] & 3u) == 0 && (br_cand->nb[3] & 3u) == 0) {
+                            const uint32_t b1 = (uint32_t) (br_cand->nb[1] / 4u);
+                            const uint32_t b2 = (uint32_t) (br_cand->nb[2] / 4u);
+                            const uint32_t b3 = (uint32_t) (br_cand->nb[3] / 4u);
+                            const bool al_3d = (al_cand->ne[0] == (int64_t) H && al_cand->ne[1] == (int64_t) n_tokens &&
+                                                al_cand->ne[2] == (int64_t) n_seqs && al_cand->ne[3] == 1 &&
+                                                (al_cand->nb[0] / 4u) == b1 && (al_cand->nb[1] / 4u) == b2 && (al_cand->nb[2] / 4u) == b3);
+                            const bool al_4d = (al_cand->ne[0] == 1 && al_cand->ne[1] == (int64_t) H &&
+                                                al_cand->ne[2] == (int64_t) n_tokens && al_cand->ne[3] == (int64_t) n_seqs &&
+                                                (al_cand->nb[1] / 4u) == b1 && (al_cand->nb[2] / 4u) == b2 && (al_cand->nb[3] / 4u) == b3);
+                            if (al_3d || al_4d) {
+                                bool gb_uses_ok = false;
+                                struct ggml_tensor * cg_cand = nullptr;
+                                struct ggml_tensor * cb_cand = nullptr;
+                                if (!replay_f &&
+                                    chain_uses_exact(sb, sig_b, 1u) && chain_uses_exact(sg, mul_a, 1u)) {
+                                    gb_uses_ok = true;
+                                } else if (replay_f && n_pend > 0u &&
+                                           st->use_map.get(sig_b) == 2u && (sig_b->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                           st->use_map.get(mul_a) == 1u && (mul_a->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                           sg->op == GGML_OP_RESHAPE && sg->src[0] == mul_a &&
+                                           st->use_map.get(sg) == 2u && (sg->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                    const int64_t n_st = std::min<int64_t>(n_tokens, n_pend);
+                                    const size_t w_end = std::min(n_exec, e + 48u);
+                                    for (size_t j = e + 1u; j < w_end; ++j) {
+                                        if (consumed[j]) continue;
+                                        struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                                        if (cand->op == GGML_OP_CPY && cand->type == GGML_TYPE_F32 &&
+                                            cand->src[0] && cand->src[0]->op == GGML_OP_VIEW &&
+                                            cand->src[0]->view_offs == 0 &&
+                                            cand->ne[0] == 1 && cand->ne[1] == (int64_t) H &&
+                                            cand->ne[2] == n_st && cand->ne[3] == (int64_t) n_seqs &&
+                                            cand->nb[0] == sizeof(float) && cand->nb[1] == sizeof(float) &&
+                                            cand->nb[2] == (size_t) H * sizeof(float) &&
+                                            cand->nb[3] == (size_t) (2u * n_pend * H) * sizeof(float) &&
+                                            st->use_map.get(cand->src[0]) == 1u && st->use_map.get(cand) == 0u &&
+                                            (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                            if (!cg_cand && (cand->src[0]->view_src == sg || cand->src[0]->view_src == mul_a)) {
+                                                cg_cand = cand;
+                                            } else if (!cb_cand && (cand->src[0]->view_src == sb || cand->src[0]->view_src == sig_b)) {
+                                                cb_cand = cand;
+                                            }
+                                        }
+                                    }
+                                    const bool pgb_safe = read_p_scopy
+                                        ? is_scopy_inplace_safe(spgb_act, scopy_t, cg_cand, (size_t) (2u * n_pend * H) * sizeof(float), (int64_t) n_seqs)
+                                        : (va_disjoint(spgb_act, cg_cand) && va_disjoint(spgb_act, cb_cand));
+                                    if (cg_cand && cb_cand &&
+                                        agx_tensor_gpu_va(cb_cand) == agx_tensor_gpu_va(cg_cand) + (uint64_t) (n_pend * H) * sizeof(float) &&
+                                        pgb_safe &&
+                                        va_disjoint(spk_act, cg_cand) && va_disjoint(spk_act, cb_cand) &&
+                                        va_disjoint(spv_act, cg_cand) && va_disjoint(spv_act, cb_cand) &&
+                                        va_disjoint(al_cand, cg_cand) && va_disjoint(al_cand, cb_cand) &&
+                                        va_disjoint(br_cand, cg_cand) && va_disjoint(br_cand, cb_cand) &&
+                                        va_disjoint(sq, cg_cand) && va_disjoint(sq, cb_cand) &&
+                                        va_disjoint(sk, cg_cand) && va_disjoint(sk, cb_cand) &&
+                                        va_disjoint(sv, cg_cand) && va_disjoint(sv, cb_cand) &&
+                                        va_disjoint(state_act, cg_cand) && va_disjoint(state_act, cb_cand) &&
+                                        va_disjoint(cpy_state, cg_cand) && va_disjoint(cpy_state, cb_cand)) {
+                                        gb_uses_ok = true;
+                                    }
+                                }
+
+                                if (gb_uses_ok) {
+                                    int32_t cand_prev[4] = {
+                                        st->exec_idx_map.get(sig_b),
+                                        st->exec_idx_map.get(add_dt),
+                                        st->exec_idx_map.get(sp_n),
+                                        st->exec_idx_map.get(mul_a)
+                                    };
+                                    agx_va_range gbins[4] = {
+                                        tensor_va_range(br_cand),
+                                        tensor_va_range(al_cand),
+                                        tensor_va_range(dt_cand),
+                                        tensor_va_range(a_cand)
+                                    };
+                                    if (can_absorb_prev_set(cand_prev, 4, e, gbins, 4)) {
+                                        fuse_gb   = true;
+                                        beta_raw  = br_cand;
+                                        alpha_raw = al_cand;
+                                        dt_t      = dt_cand;
+                                        a_t       = a_cand;
+                                        gb_sb1    = b1;
+                                        gb_sb2    = b2;
+                                        gb_sb3    = b3;
+                                        for (int p = 0; p < 4; ++p) prev_gb[p] = cand_prev[p];
+                                        if (cg_cand && cb_cand) {
+                                            cpy_g     = cg_cand;
+                                            cpy_b     = cb_cand;
+                                            store_pgb = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Forward absorption of build_norm_gated (`RMS_NORM(output) -> MUL(ssm_norm) -> SIGMOID(z) -> MUL`)
+                //    into k_glsl_gdn_s128_norm_gated (16-SG vec4 4-token tile)!
+                //    When gallocr reuses sq/sk/sv VA for ng_gmul, redirect ng_gmul -> ssm_out via SLC-pinned redir_tmp_bo (0 copy, 0 barrier)!
+                struct ggml_tensor *       ng_rms   = nullptr;
+                struct ggml_tensor *       ng_mul   = nullptr;
+                struct ggml_tensor *       ng_sig   = nullptr;
+                struct ggml_tensor *       ng_gmul  = nullptr;
+                struct ggml_tensor *       ng_mm    = nullptr;
+                int32_t                    e_ng_mm  = -1;
+                agx_va_range               ng_redir = { 0, 0 };
+                const struct ggml_tensor * ng_w     = nullptr;
+                const struct ggml_tensor * ng_z     = nullptr;
+                float                      ng_eps   = 0.0f;
+
+                const bool s128_base_ok = (S_v == 128u) &&
+                    ((agx_tensor_gpu_va(sq) | agx_tensor_gpu_va(sk) | agx_tensor_gpu_va(sv) |
+                      agx_tensor_gpu_va(state_act) | agx_tensor_gpu_va(node)) & 15ull) == 0ull &&
+                    (!cpy_state || (agx_tensor_gpu_va(cpy_state) & 15ull) == 0ull) &&
+                    ((sq->nb[1] | sq->nb[2] | sq->nb[3] |
+                      sk->nb[1] | sk->nb[2] | sk->nb[3] |
+                      sv->nb[1] | sv->nb[2] | sv->nb[3]) & 15u) == 0u &&
+                    (state_nb1 & 3u) == 0u && (dst_state_nb1 & 3u) == 0u &&
+                    (!replay_f || (ggml_is_contiguous(spk_act) && ggml_is_contiguous(spv_act) && ggml_is_contiguous(spgb_act) &&
+                                   ((agx_tensor_gpu_va(spk_act) | agx_tensor_gpu_va(spv_act)) & 15ull) == 0ull));
+
+                // 3b. Forward absorption of MTP replay CPY(v -> spv_all[kv_head]) (30 dispatches on Qwen4!)
+                //     Each head_id owns its disjoint slice [128] of spv_all, so in-place store after replay is 100% race-free!
+                struct ggml_tensor * cpy_v = nullptr;
+                bool store_pv = false;
+                if (s128_base_ok && replay_f && n_pend > 0u) {
+                    const int64_t n_st = std::min<int64_t>(n_tokens, n_pend);
+                    const size_t w_end = std::min(n_exec, e + 48u);
+                    for (size_t j = e + 1u; j < w_end; ++j) {
+                        if (consumed[j]) continue;
+                        struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                        if (cand->op == GGML_OP_CPY && cand->type == GGML_TYPE_F32 &&
+                            cand->src[0] && cand->src[0]->op == GGML_OP_VIEW &&
+                            cand->src[0]->view_src == sv && cand->src[0]->view_offs == 0 &&
+                            cand->ne[0] == 128 && cand->ne[1] == (int64_t) H &&
+                            cand->ne[2] == n_st && cand->ne[3] == (int64_t) n_seqs &&
+                            cand->nb[0] == sizeof(float) &&
+                            cand->nb[1] == 128u * sizeof(float) &&
+                            cand->nb[2] == (size_t) (128u * H) * sizeof(float) &&
+                            cand->nb[3] == (size_t) (128u * H * n_pend) * sizeof(float) &&
+                            (agx_tensor_gpu_va(cand) & 15ull) == 0ull &&
+                            st->use_map.get(cand->src[0]) == 1u && st->use_map.get(cand) == 0u &&
+                            (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                            const bool pv_safe = read_p_scopy
+                                ? is_scopy_inplace_safe(spv_act, scopy_t, cand, (size_t) (128u * H * n_pend) * sizeof(float), (int64_t) n_seqs)
+                                : va_disjoint(spv_act, cand);
+                            if (pv_safe &&
+                                va_disjoint(spk_act, cand) && va_disjoint(spgb_act, cand) &&
+                                va_disjoint(sq, cand) && va_disjoint(sk, cand) && va_disjoint(sv, cand) &&
+                                va_disjoint(alpha_raw, cand) && va_disjoint(beta_raw, cand) &&
+                                va_disjoint(state_act, cand) && va_disjoint(cpy_state, cand) &&
+                                va_disjoint(cpy_g, cand) && va_disjoint(cpy_b, cand) &&
+                                va_disjoint(snr, cand) && va_disjoint(scopy_t, cand)) {
+                                cpy_v    = cand;
+                                store_pv = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (s128_base_ok && cpy_state) {
+                    const size_t w_end = std::min(n_exec, e + 48u);
+                    for (size_t j = e + 1u; j < w_end; ++j) {
+                        if (consumed[j]) continue;
+                        struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                        if (cand->op == GGML_OP_RMS_NORM && cand->type == GGML_TYPE_F32 &&
+                            cand->src[0] && cand->src[0]->op == GGML_OP_VIEW && cand->src[0]->view_src == node &&
+                            cand->src[0]->view_offs == 0 && ggml_is_contiguous(cand->src[0]) &&
+                            ggml_nelements(cand->src[0]) == (int64_t) s_off &&
+                            cand->ne[0] == 128 && cand->ne[1] == (int64_t) H &&
+                            cand->ne[2] == (int64_t) n_tokens && cand->ne[3] == (int64_t) n_seqs &&
+                            st->use_map.get(cand->src[0]) == 1u) {
+                            struct ggml_tensor * m1 = next_single_use_compute(cand, false);
+                            if (m1 && m1->op == GGML_OP_MUL && m1->type == GGML_TYPE_F32 &&
+                                ggml_are_same_shape(cand, m1)) {
+                                const struct ggml_tensor * wc =
+                                    chain_uses_exact(m1->src[0], cand) ? m1->src[1] :
+                                    (chain_uses_exact(m1->src[1], cand) ? m1->src[0] : nullptr);
+                                if (wc && wc->type == GGML_TYPE_F32 && ggml_is_contiguous(wc) &&
+                                    wc->ne[0] == 128 && wc->ne[1] == 1 && wc->ne[2] == 1 && wc->ne[3] == 1 &&
+                                    (agx_tensor_gpu_va(wc) & 15ull) == 0ull) {
+                                    struct ggml_tensor * gm = next_single_use_compute(m1, false);
+                                    if (gm && gm->op == GGML_OP_MUL && gm->type == GGML_TYPE_F32 &&
+                                        ggml_is_contiguous(gm) && ggml_are_same_shape(m1, gm) &&
+                                        (agx_tensor_gpu_va(gm) & 15ull) == 0ull) {
+                                        const struct ggml_tensor * oleaf =
+                                            chain_uses_exact(gm->src[0], m1) ? gm->src[1] :
+                                            (chain_uses_exact(gm->src[1], m1) ? gm->src[0] : nullptr);
+                                        struct ggml_tensor * sn = oleaf ? const_cast<struct ggml_tensor *>(strip_reshape(oleaf)) : nullptr;
+                                        if (sn && sn->op == GGML_OP_UNARY && ggml_get_unary_op(sn) == GGML_UNARY_OP_SIGMOID &&
+                                            chain_uses_exact(oleaf, sn) && sn->src[0]) {
+                                            const struct ggml_tensor * zc = sn->src[0];
+                                            const int32_t e_sn = st->exec_idx_map.get(sn);
+                                            const int32_t e_gm = st->exec_idx_map.get(gm);
+                                            if (e_sn > (int32_t) e && e_gm > e_sn &&
+                                                !consumed[(size_t) e_sn] && !consumed[(size_t) e_gm] &&
+                                                zc->type == GGML_TYPE_F32 && zc->nb[0] == sizeof(float) &&
+                                                ggml_are_same_shape(zc, gm) &&
+                                                ((agx_tensor_gpu_va(zc) | zc->nb[1] | zc->nb[2] | zc->nb[3]) & 15ull) == 0ull) {
+                                                const bool native_ok =
+                                                    va_disjoint(gm, wc) && va_disjoint(gm, zc) &&
+                                                    va_disjoint(gm, state_act) && va_disjoint(gm, cpy_state) &&
+                                                    va_disjoint(gm, sq) && va_disjoint(gm, sk) && va_disjoint(gm, sv) &&
+                                                    va_disjoint(gm, alpha_raw) && va_disjoint(gm, beta_raw) &&
+                                                    va_disjoint(gm, spk_act) && va_disjoint(gm, spv_act) && va_disjoint(gm, spgb_act) &&
+                                                    va_disjoint(gm, snr) && va_disjoint(gm, scopy_t) &&
+                                                    va_disjoint(gm, cpy_g) && va_disjoint(gm, cpy_b) && va_disjoint(gm, cpy_v) &&
+                                                    va_disjoint(gm, dt_t) && va_disjoint(gm, a_t);
+                                                if (native_ok) {
+                                                    ng_rms  = cand;
+                                                    ng_mul  = m1;
+                                                    ng_sig  = sn;
+                                                    ng_gmul = gm;
+                                                    ng_w    = wc;
+                                                    ng_z    = zc;
+                                                    std::memcpy(&ng_eps, cand->op_params, sizeof(float));
+                                                } else {
+                                                    struct ggml_tensor * mm_c = next_single_use_compute(gm, false);
+                                                    if (mm_c && can_gemm_redirect(mm_c) && mm_c->src[1] &&
+                                                        strip_reshape(mm_c->src[1]) == gm &&
+                                                        chain_uses_exact(mm_c->src[1], gm) &&
+                                                        ggml_is_contiguous(mm_c->src[1]) &&
+                                                        mm_c->src[1]->view_offs == 0 &&
+                                                        ggml_nbytes(gm) <= redir_slot_cap_B) {
+                                                        const int32_t e_mc = st->exec_idx_map.get(mm_c);
+                                                        if (e_mc > e_gm && !consumed[(size_t) e_mc]) {
+                                                            ng_rms  = cand;
+                                                            ng_mul  = m1;
+                                                            ng_sig  = sn;
+                                                            ng_gmul = gm;
+                                                            ng_mm   = mm_c;
+                                                            e_ng_mm = e_mc;
+                                                            ng_w    = wc;
+                                                            ng_z    = zc;
+                                                            std::memcpy(&ng_eps, cand->op_params, sizeof(float));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (cpy_state || e_gr_st >= 0 || fuse_gb || s128_base_ok) {
+                    if (!s128_base_ok && read_p_scopy) {
+                        read_p_scopy = false;
+                        e_gr_pk = e_gr_pv = e_gr_pgb = -1;
+                        spk_act = spk; spv_act = spv; spgb_act = spgb;
+                    }
+                    int32_t fset[10];
+                    int fn = 0;
+                    fset[fn++] = (int32_t) e;
+                    if (cpy_state) fset[fn++] = e_cpy_state;
+                    if (store_pgb) {
+                        fset[fn++] = st->exec_idx_map.get(cpy_g);
+                        fset[fn++] = st->exec_idx_map.get(cpy_b);
+                    }
+                    if (store_pv) {
+                        fset[fn++] = st->exec_idx_map.get(cpy_v);
+                    }
+                    if (ng_gmul) {
+                        fset[fn++] = st->exec_idx_map.get(ng_rms);
+                        fset[fn++] = st->exec_idx_map.get(ng_mul);
+                        fset[fn++] = st->exec_idx_map.get(ng_sig);
+                        fset[fn++] = st->exec_idx_map.get(ng_gmul);
+                    }
+
+                    agx_va_range all_ins[12];
+                    int32_t      all_prods[12];
+                    int n_ins = 0;
+                    auto add_in = [&](const struct ggml_tensor * t) {
+                        if (t && n_ins < 12) {
+                            all_ins[n_ins]   = tensor_va_range(t);
+                            all_prods[n_ins] = tensor_prod_idx(t);
+                            n_ins++;
+                        }
+                    };
+                    add_in(sq); add_in(sk); add_in(sv);
+                    add_in(alpha_raw); add_in(beta_raw); add_in(state_act);
+                    if (ng_gmul)    { add_in(ng_z); } // ng_w, dt_t, a_t are read-only weights
+                    if (scopy_t)    { add_in(scopy_t); }
+                    if (replay_f)   { add_in(spk_act); add_in(spv_act); add_in(spgb_act); add_in(snr); }
+
+                    const uint64_t node_va = agx_tensor_gpu_va(node);
+                    const agx_va_range node_out_r = cpy_state
+                        ? agx_va_range{ node_va, node_va + (uint64_t) s_off * sizeof(float) }
+                        : tensor_va_range(node);
+                    auto node_out_gb_ok = [&]() -> bool {
+                        if (store_pv && va_range_overlap(node_out_r, tensor_va_range(cpy_v))) return false;
+                        if (!fuse_gb) return true;
+                        return !va_range_overlap(node_out_r, tensor_va_range(alpha_raw)) &&
+                               !va_range_overlap(node_out_r, tensor_va_range(beta_raw)) &&
+                               (!store_pgb || (!va_range_overlap(node_out_r, tensor_va_range(cpy_g)) &&
+                                               !va_range_overlap(node_out_r, tensor_va_range(cpy_b))));
+                    };
+                    if (!ng_gmul && !node_out_gb_ok()) {
+                        fuse_gb = false; store_pgb = false; store_pv = false;
+                        alpha_raw = sg; beta_raw = sb;
+                        dt_t = a_t = nullptr; cpy_g = cpy_b = cpy_v = nullptr;
+                        gb_sb1 = (uint32_t) (sb->nb[1] / 4u);
+                        gb_sb2 = (uint32_t) (sb->nb[2] / 4u);
+                        gb_sb3 = (uint32_t) (sb->nb[3] / 4u);
+                        fn = 1 + (cpy_state ? 1 : 0);
+                        n_ins = 0;
+                        add_in(sq); add_in(sk); add_in(sv);
+                        add_in(alpha_raw); add_in(beta_raw); add_in(state_act);
+                        if (scopy_t)  { add_in(scopy_t); }
+                        if (replay_f) { add_in(spk_act); add_in(spv_act); add_in(spgb_act); add_in(snr); }
+                    }
+
+                    agx_va_range outs[5];
+                    int32_t      outs_ex[5];
+                    int n_outs = 0;
+                    if (ng_gmul) {
+                        if (ng_mm) {
+                            // Redirected output is in redirect_tmp_bo (disjoint from all graph tensors)
+                            outs[n_outs]    = agx_va_range{ 0ull, 0ull };
+                            outs_ex[n_outs] = st->exec_idx_map.get(ng_gmul);
+                        } else {
+                            outs[n_outs]    = tensor_va_range(ng_gmul);
+                            outs_ex[n_outs] = st->exec_idx_map.get(ng_gmul);
+                        }
+                        n_outs++;
+                    } else {
+                        outs[n_outs]    = node_out_r;
+                        outs_ex[n_outs] = (int32_t) e;
+                        n_outs++;
+                    }
+                    if (cpy_state) {
+                        outs[n_outs]    = tensor_va_range(cpy_state);
+                        outs_ex[n_outs] = e_cpy_state;
+                        n_outs++;
+                    }
+                    if (store_pgb) {
+                        outs[n_outs]    = tensor_va_range(cpy_g);
+                        outs_ex[n_outs] = st->exec_idx_map.get(cpy_g);
+                        n_outs++;
+                        outs[n_outs]    = tensor_va_range(cpy_b);
+                        outs_ex[n_outs] = st->exec_idx_map.get(cpy_b);
+                        n_outs++;
+                    }
+                    if (store_pv) {
+                        outs[n_outs]    = tensor_va_range(cpy_v);
+                        outs_ex[n_outs] = st->exec_idx_map.get(cpy_v);
+                        n_outs++;
+                    }
+
+                    agx_va_range gdn_extra[12];
+                    int n_gdn_extra = 0;
+                    for (int k = 0; k < n_ins; ++k) {
+                        if (all_prods[k] >= (int32_t) e) {
+                            gdn_extra[n_gdn_extra++] = all_ins[k];
+                        }
+                    }
+
+                    int32_t anc = (fn == 1)
+                        ? (int32_t) e
+                        : find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                           gdn_extra, n_gdn_extra, outs, outs_ex, n_outs);
+                    if (anc >= 0 && ng_gmul && ng_mm) {
+                        if (anc < e_ng_mm &&
+                            try_reserve_redir_slot((size_t) anc, (size_t) e_ng_mm, ggml_nbytes(ng_gmul), &ng_redir)) {
+                            outs[0] = ng_redir;
+                        } else {
+                            anc = -1; // retry without norm_gated
+                        }
+                    }
+                    // If norm_gated forward absorption failed anchor or redir check, retry without norm_gated
+                    if (anc < 0 && ng_gmul) {
+                        ng_rms = ng_mul = ng_sig = ng_gmul = ng_mm = nullptr;
+                        e_ng_mm = -1;
+                        ng_redir = { 0, 0 };
+                        ng_w = ng_z = nullptr;
+                        fn -= 4;
+                        if (!node_out_gb_ok()) {
+                            fuse_gb = false;
+                            if (store_pv) {
+                                store_pv = false;
+                                fn -= 1;
+                                n_outs -= 1;
+                                cpy_v = nullptr;
+                            }
+                            if (store_pgb) {
+                                store_pgb = false;
+                                fn -= 2;
+                                n_outs -= 2;
+                            }
+                            alpha_raw = sg; beta_raw = sb;
+                            dt_t = a_t = nullptr; cpy_g = cpy_b = nullptr;
+                            gb_sb1 = (uint32_t) (sb->nb[1] / 4u);
+                            gb_sb2 = (uint32_t) (sb->nb[2] / 4u);
+                            gb_sb3 = (uint32_t) (sb->nb[3] / 4u);
+                        }
+                        n_ins = 0;
+                        add_in(sq); add_in(sk); add_in(sv);
+                        add_in(alpha_raw); add_in(beta_raw); add_in(state_act);
+                        if (scopy_t)    { add_in(scopy_t); }
+                        if (replay_f)   { add_in(spk_act); add_in(spv_act); add_in(spgb_act); add_in(snr); }
+                        n_gdn_extra = 0;
+                        for (int k = 0; k < n_ins; ++k) {
+                            if (all_prods[k] >= (int32_t) e) {
+                                gdn_extra[n_gdn_extra++] = all_ins[k];
+                            }
+                        }
+                        outs[0]    = node_out_r;
+                        outs_ex[0] = (int32_t) e;
+                        anc = (fn == 1)
+                            ? (int32_t) e
+                            : find_safe_anchor(fset, fn, all_ins, all_prods, n_ins,
+                                               gdn_extra, n_gdn_extra, outs, outs_ex, n_outs);
+                    }
+                    if (anc >= 0) {
+                        if (e_gr_st >= 0) {
+                            anchors[(size_t) e_gr_st].cnt = 0u;
+                            consumed[(size_t) e_gr_st]    = 1u;
+                        }
+                        if (read_p_scopy) {
+                            anchors[(size_t) e_gr_pk].cnt  = 0u; consumed[(size_t) e_gr_pk]  = 1u;
+                            anchors[(size_t) e_gr_pv].cnt  = 0u; consumed[(size_t) e_gr_pv]  = 1u;
+                            anchors[(size_t) e_gr_pgb].cnt = 0u; consumed[(size_t) e_gr_pgb] = 1u;
+                        }
+                        if (fuse_gb) {
+                            for (int p = 0; p < 4; ++p) {
+                                anchors[(size_t) prev_gb[p]].cnt = 0u;
+                                consumed[(size_t) prev_gb[p]]    = 1u;
+                            }
+                        }
+
+                        if (s128_base_ok) {
+                            // Wave 5 (W5-1): Numerically-safe Strict-FP32 Chunked WY-GDN (C=64, S_v=128)
+                            // for long-context prefill (n_tokens >= 64, !replay_f) using 8x8x8 FP32 Coopmat MMA!
+                            const uint32_t wy_n_chunks = (n_tokens + 63u) / 64u;
+                            const size_t   wy_ws_need  = (size_t) n_seqs * (size_t) H * (size_t) wy_n_chunks * (size_t) AGX_GDN_WY_CHUNK_BYTES;
+                            bool use_gdn_wy = (w5_mask & 1u) != 0u && !replay_f && n_tokens >= 64u &&
+                                              wy_ws_need > 0u && wy_ws_need <= 192u * 1024u * 1024u;
+                            if (use_gdn_wy) {
+                                const size_t cap_need = agx_align_up(wy_ws_need, AGX_PAGE_SIZE);
+                                if (!st->gdn_wy_ws_bo || st->gdn_wy_ws_cap_B < cap_need) {
+                                    agx_wait_and_free_bo(ctx, st->gdn_wy_ws_bo);
+                                    const uint32_t wflags = (cap_need <= 32u * 1024u * 1024u)
+                                        ? (AGX_BO_SLC_PIN | AGX_BO_WRITEBACK) : AGX_BO_WRITEBACK;
+                                    st->gdn_wy_ws_bo = agx_bo_alloc(ctx->drm, cap_need, wflags, "ge-gdn-wy-ws");
+                                    st->gdn_wy_ws_cap_B = st->gdn_wy_ws_bo ? cap_need : 0u;
+                                }
+                                if (!st->gdn_wy_ws_bo) use_gdn_wy = false;
+                            }
+                            if (use_gdn_wy) {
+                                gdn_wy_push wpc{};
+                                wpc.q_va          = agx_tensor_gpu_va(sq);
+                                wpc.k_va          = agx_tensor_gpu_va(sk);
+                                wpc.v_va          = agx_tensor_gpu_va(sv);
+                                wpc.g_va          = agx_tensor_gpu_va(alpha_raw);
+                                wpc.beta_va       = agx_tensor_gpu_va(beta_raw);
+                                wpc.state_va      = agx_tensor_gpu_va(state_act);
+                                wpc.dst_va        = ng_gmul ? (ng_mm ? ng_redir.beg : agx_tensor_gpu_va(ng_gmul)) : node_va;
+                                wpc.dst_state_va  = cpy_state ? agx_tensor_gpu_va(cpy_state) : 0ull;
+                                wpc.dt_va         = dt_t ? agx_tensor_gpu_va(dt_t) : 0ull;
+                                wpc.a_va          = a_t ? agx_tensor_gpu_va(a_t) : 0ull;
+                                wpc.scopy_va      = scopy_t ? agx_tensor_gpu_va(scopy_t) : 0ull;
+                                wpc.norm_w_va     = ng_w ? agx_tensor_gpu_va(ng_w) : 0ull;
+                                wpc.z_va          = ng_z ? agx_tensor_gpu_va(ng_z) : 0ull;
+                                wpc.ws_va         = st->gdn_wy_ws_bo->gpu_va;
+                                wpc.H             = H;
+                                wpc.n_tokens      = n_tokens;
+                                wpc.n_seqs        = n_seqs;
+                                wpc.s_off         = s_off;
+                                // NOTE: gdn_wy_chunk.comp takes FLOAT strides (nb / 4)!
+                                wpc.sq1           = (uint32_t) (sq->nb[1] / 4u);
+                                wpc.sq2           = (uint32_t) (sq->nb[2] / 4u);
+                                wpc.sq3           = (uint32_t) (sq->nb[3] / 4u);
+                                wpc.sk1           = (uint32_t) (sk->nb[1] / 4u);
+                                wpc.sk2           = (uint32_t) (sk->nb[2] / 4u);
+                                wpc.sk3           = (uint32_t) (sk->nb[3] / 4u);
+                                wpc.sv1           = (uint32_t) (sv->nb[1] / 4u);
+                                wpc.sv2           = (uint32_t) (sv->nb[2] / 4u);
+                                wpc.sv3           = (uint32_t) (sv->nb[3] / 4u);
+                                wpc.sb1           = gb_sb1;
+                                wpc.sb2           = gb_sb2;
+                                wpc.sb3           = gb_sb3;
+                                if (ng_z) {
+                                    wpc.sz1       = (uint32_t) (ng_z->nb[1] / 4u);
+                                    wpc.sz2       = (uint32_t) (ng_z->nb[2] / 4u);
+                                    wpc.sz3       = (uint32_t) (ng_z->nb[3] / 4u);
+                                }
+                                wpc.neq1          = (uint32_t) sq->ne[1];
+                                wpc.rq3           = (uint32_t) (sv->ne[3] / sq->ne[3]);
+                                wpc.scale         = 1.0f / std::sqrt(128.0f);
+                                wpc.norm_eps      = ng_eps;
+                                wpc.flags_pack    = (fuse_gb ? (1u << 19u) : 0u) |
+                                                    (scopy_t ? (1u << 20u) : 0u) |
+                                                    (cpy_state ? (1u << 21u) : 0u) |
+                                                    (ng_gmul ? (1u << 23u) : 0u);
+                                wpc.state_nb1     = state_nb1;
+                                wpc.dst_state_nb1 = dst_state_nb1;
+                                wpc.n_chunks      = wy_n_chunks;
+
+                                agx_exec_item it{};
+                                it.kind          = ITEM_GDN_WY;
+                                it.gx            = wy_n_chunks;
+                                it.gy            = H;
+                                it.gz            = n_seqs;
+                                it.nodes_covered = (uint32_t) fn + (e_gr_st >= 0 ? 1u : 0u) + (fuse_gb ? 4u : 0u);
+                                for (int k = 0; k < n_ins; ++k) it.add_read(all_ins[k]);
+                                for (int k = 0; k < n_outs; ++k) it.add_write(outs[k]);
+                                const agx_va_range ws_r = { wpc.ws_va, wpc.ws_va + (uint64_t) wy_ws_need };
+                                it.add_read(ws_r);
+                                it.add_write(ws_r);
+                                it.set_push(wpc);
+                                commit_single_item(anc, fset, fn, it);
+                                if (ng_gmul && ng_mm) {
+                                    agx_exec_item mit{};
+                                    mit.kind          = ITEM_GEMM_REDIRECT;
+                                    mit.node          = ng_mm;
+                                    mit.va0           = 0ull;
+                                    mit.va1           = ng_redir.beg;
+                                    mit.nodes_covered = 1u;
+                                    mit.add_read(tensor_va_range(ng_mm->src[0]));
+                                    mit.add_read(ng_redir);
+                                    mit.add_write(tensor_va_range(ng_mm));
+                                    const uint32_t mi = (uint32_t) st->items.size();
+                                    st->items.push_back(mit);
+                                    anchors[(size_t) e_ng_mm]  = { mi, 1u };
+                                    consumed[(size_t) e_ng_mm] = 1u;
+                                    g_redir++;
+                                }
+                                if (cpy_state || e_gr_st >= 0) g_gdn_ip++;
+                                if (fuse_gb) g_gdn_gb++;
+                                if (ng_gmul) g_gdn_ng++;
+                                g_gdn_wy++;
+                                continue;
+                            }
+
+                            gdn_s128_push pc{};
+                            pc.q_va          = agx_tensor_gpu_va(sq);
+                            pc.k_va          = agx_tensor_gpu_va(sk);
+                            pc.v_va          = agx_tensor_gpu_va(sv);
+                            pc.g_va          = agx_tensor_gpu_va(alpha_raw);
+                            pc.beta_va       = agx_tensor_gpu_va(beta_raw);
+                            pc.state_va      = agx_tensor_gpu_va(state_act);
+                            pc.dst_va        = ng_gmul ? (ng_mm ? ng_redir.beg : agx_tensor_gpu_va(ng_gmul)) : node_va;
+                            pc.dst_state_va  = cpy_state ? agx_tensor_gpu_va(cpy_state) : 0ull;
+                            pc.dt_va         = dt_t ? agx_tensor_gpu_va(dt_t) : 0ull;
+                            pc.a_va          = a_t ? agx_tensor_gpu_va(a_t) : 0ull;
+                            pc.scopy_va      = scopy_t ? agx_tensor_gpu_va(scopy_t) : 0ull;
+                            pc.dst_pgb_va    = store_pgb ? agx_tensor_gpu_va(cpy_g) : 0ull;
+                            pc.norm_w_va     = ng_w ? agx_tensor_gpu_va(ng_w) : 0ull;
+                            pc.z_va          = ng_z ? agx_tensor_gpu_va(ng_z) : 0ull;
+                            pc.pk_va         = spk_act  ? agx_tensor_gpu_va(spk_act)  : 0ull;
+                            pc.pv_va         = spv_act  ? agx_tensor_gpu_va(spv_act)  : 0ull;
+                            pc.pgb_va        = spgb_act ? agx_tensor_gpu_va(spgb_act) : 0ull;
+                            pc.nrep_va       = snr      ? agx_tensor_gpu_va(snr)      : 0ull;
+                            pc.dst_pv_va     = store_pv ? agx_tensor_gpu_va(cpy_v)    : 0ull;
+                            pc.H_nseqs       = (H & 0xFFFFu) | ((n_seqs & 0xFFFFu) << 16u);
+                            pc.n_tokens      = n_tokens;
+                            pc.s_off         = s_off;
+                            pc.sq1           = (uint32_t) (sq->nb[1] / 16u);
+                            pc.sq2           = (uint32_t) (sq->nb[2] / 16u);
+                            pc.sq3           = (uint32_t) (sq->nb[3] / 16u);
+                            pc.sk1           = (uint32_t) (sk->nb[1] / 16u);
+                            pc.sk2           = (uint32_t) (sk->nb[2] / 16u);
+                            pc.sk3           = (uint32_t) (sk->nb[3] / 16u);
+                            pc.sv1           = (uint32_t) (sv->nb[1] / 16u);
+                            pc.sv2           = (uint32_t) (sv->nb[2] / 16u);
+                            pc.sv3           = (uint32_t) (sv->nb[3] / 16u);
+                            pc.sb1           = gb_sb1;
+                            pc.sb2           = gb_sb2;
+                            pc.sb3           = gb_sb3;
+                            if (ng_z) {
+                                pc.sz1       = (uint32_t) (ng_z->nb[1] / 16u);
+                                pc.sz2       = (uint32_t) (ng_z->nb[2] / 16u);
+                                pc.sz3       = (uint32_t) (ng_z->nb[3] / 16u);
+                            }
+                            pc.neq1_rq3      = ((uint32_t) sq->ne[1] & 0xFFFFu) |
+                                               (((uint32_t) (sv->ne[3] / sq->ne[3]) & 0xFFFFu) << 16u);
+                            pc.scale         = 1.0f / std::sqrt(128.0f);
+                            pc.norm_eps      = ng_eps;
+                            pc.flags_pack    = ((n_pend & 0xFFu) << 8u) |
+                                               (keep_f ? (1u << 16u) : 0u) |
+                                               (replay_f ? (1u << 18u) : 0u) |
+                                               (fuse_gb ? (1u << 19u) : 0u) |
+                                               (scopy_t ? (1u << 20u) : 0u) |
+                                               (cpy_state ? (1u << 21u) : 0u) |
+                                               (store_pgb ? (1u << 22u) : 0u) |
+                                               (ng_gmul ? (1u << 23u) : 0u) |
+                                               (read_p_scopy ? (1u << 24u) : 0u) |
+                                               (store_pv ? (1u << 25u) : 0u);
+                            pc.state_nb1     = state_nb1 >> 2u;
+                            pc.dst_state_nb1 = dst_state_nb1 >> 2u;
+
+                            agx_exec_item it{};
+                            it.kind          = ITEM_GDN_S128;
+                            it.gx            = H;
+                            it.gy            = n_seqs;
+                            it.gz            = 1u;
+                            it.nodes_covered = (uint32_t) fn + (e_gr_st >= 0 ? 1u : 0u) + (read_p_scopy ? 3u : 0u) + (fuse_gb ? 4u : 0u);
+                            for (int k = 0; k < n_ins; ++k) it.add_read(all_ins[k]);
+                            for (int k = 0; k < n_outs; ++k) it.add_write(outs[k]);
+                            it.set_push(pc);
+                            commit_single_item(anc, fset, fn, it);
+                            if (ng_gmul && ng_mm) {
+                                agx_exec_item mit{};
+                                mit.kind          = ITEM_GEMM_REDIRECT;
+                                mit.node          = ng_mm;
+                                mit.va0           = 0ull;
+                                mit.va1           = ng_redir.beg;
+                                mit.nodes_covered = 1u;
+                                mit.add_read(tensor_va_range(ng_mm->src[0]));
+                                mit.add_read(ng_redir);
+                                mit.add_write(tensor_va_range(ng_mm));
+                                const int32_t mfset[1] = { e_ng_mm };
+                                commit_single_item(e_ng_mm, mfset, 1, mit);
+                                g_redir++;
+                            }
+                            if (cpy_state || e_gr_st >= 0) g_gdn_ip++;
+                            if (fuse_gb) g_gdn_gb++;
+                            if (ng_gmul) g_gdn_ng++;
+                            continue;
+                        }
+
+                        gated_delta_net_push pc{};
+                        pc.q_va          = agx_tensor_gpu_va(sq);
+                        pc.k_va          = agx_tensor_gpu_va(sk);
+                        pc.v_va          = agx_tensor_gpu_va(sv);
+                        pc.g_va          = agx_tensor_gpu_va(alpha_raw);
+                        pc.beta_va       = agx_tensor_gpu_va(beta_raw);
+                        pc.state_va      = agx_tensor_gpu_va(state_act);
+                        pc.dst_va        = node_va;
+                        pc.dst_state_va  = cpy_state ? agx_tensor_gpu_va(cpy_state) : 0ull;
+                        pc.dt_va         = dt_t ? agx_tensor_gpu_va(dt_t) : 0ull;
+                        pc.a_va          = a_t ? agx_tensor_gpu_va(a_t) : 0ull;
+                        pc.scopy_va      = scopy_t ? agx_tensor_gpu_va(scopy_t) : 0ull;
+                        pc.dst_pgb_va    = store_pgb ? agx_tensor_gpu_va(cpy_g) : 0ull;
+                        pc.pk_va         = spk  ? agx_tensor_gpu_va(spk)  : 0ull;
+                        pc.pv_va         = spv  ? agx_tensor_gpu_va(spv)  : 0ull;
+                        pc.pgb_va        = spgb ? agx_tensor_gpu_va(spgb) : 0ull;
+                        pc.nrep_va       = snr  ? agx_tensor_gpu_va(snr)  : 0ull;
+                        pc.S_v           = S_v;
+                        pc.H             = H;
+                        pc.n_tokens      = n_tokens;
+                        pc.n_seqs        = n_seqs;
+                        pc.s_off         = s_off;
+                        pc.sq1           = (uint32_t) (sq->nb[1] / 4u);
+                        pc.sq2           = (uint32_t) (sq->nb[2] / 4u);
+                        pc.sq3           = (uint32_t) (sq->nb[3] / 4u);
+                        pc.sk1           = (uint32_t) (sk->nb[1] / 4u);
+                        pc.sk2           = (uint32_t) (sk->nb[2] / 4u);
+                        pc.sk3           = (uint32_t) (sk->nb[3] / 4u);
+                        pc.sv1           = (uint32_t) (sv->nb[1] / 4u);
+                        pc.sv2           = (uint32_t) (sv->nb[2] / 4u);
+                        pc.sv3           = (uint32_t) (sv->nb[3] / 4u);
+                        pc.sb1           = gb_sb1;
+                        pc.sb2           = gb_sb2;
+                        pc.sb3           = gb_sb3;
+                        pc.neq1          = (uint32_t) sq->ne[1];
+                        pc.rq3           = (uint32_t) (sv->ne[3] / sq->ne[3]);
+                        pc.scale         = 1.0f / std::sqrt((float) S_v);
+                        pc.flags_pack    = (K_val & 0xFFu) | ((n_pend & 0xFFu) << 8u) |
+                                           (keep_f ? (1u << 16u) : 0u) |
+                                           (replay_f ? (1u << 18u) : 0u) |
+                                           (fuse_gb ? (1u << 19u) : 0u) |
+                                           (scopy_t ? (1u << 20u) : 0u) |
+                                           (cpy_state ? (1u << 21u) : 0u) |
+                                           (store_pgb ? (1u << 22u) : 0u);
+                        if (replay_f) {
+                            pc.spk1 = (uint32_t) (spk->nb[1]  / 4u);
+                            pc.spk2 = (uint32_t) (spk->nb[2]  / 4u);
+                            pc.spk3 = (uint32_t) (spk->nb[3]  / 4u);
+                            pc.spv1 = (uint32_t) (spv->nb[1]  / 4u);
+                            pc.spv2 = (uint32_t) (spv->nb[2]  / 4u);
+                            pc.spv3 = (uint32_t) (spv->nb[3]  / 4u);
+                            pc.spg1 = (uint32_t) (spgb->nb[1] / 4u);
+                            pc.spg2 = (uint32_t) (spgb->nb[2] / 4u);
+                            pc.spg3 = (uint32_t) (spgb->nb[3] / 4u);
+                        }
+                        pc.state_nb1     = state_nb1;
+                        pc.dst_state_nb1 = dst_state_nb1;
+
+                        agx_exec_item it{};
+                        it.kind          = ITEM_GATED_DELTA_NET;
+                        it.gx            = H;
+                        it.gy            = n_seqs;
+                        it.gz            = S_v / 4u;
+                        it.nodes_covered = (uint32_t) fn + (e_gr_st >= 0 ? 1u : 0u) + (fuse_gb ? 4u : 0u);
+                        for (int k = 0; k < n_ins; ++k) it.add_read(all_ins[k]);
+                        for (int k = 0; k < n_outs; ++k) it.add_write(outs[k]);
+                        it.set_push(pc);
+                        commit_single_item(anc, fset, fn, it);
+                        if (cpy_state || e_gr_st >= 0) g_gdn_ip++;
+                        if (fuse_gb) g_gdn_gb++;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 18 (Qwen4 QSA): Absorb constant `FILL` weights into `LIGHTNING_INDEXER` (-10 dispatches)
+        // --------------------------------------------------------------------
+        if (!no_fusion && node->op == GGML_OP_LIGHTNING_INDEXER && node->src[2] &&
+            node->src[2]->op == GGML_OP_FILL && node->src[2]->type == GGML_TYPE_F32 &&
+            st->use_map.get(node->src[2]) == 1u && (node->src[2]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            const int32_t e_fill = st->exec_idx_map.get(node->src[2]);
+            if (e_fill >= 0 && can_absorb_prev_set(&e_fill, 1, e, nullptr, 0)) {
+                anchors[(size_t) e_fill].cnt = 0u;
+                consumed[(size_t) e_fill]    = 1u;
+
+                const auto * q = node->src[0];
+                const auto * k = node->src[1];
+                const auto * m = node->src[3];
+                float w_const = 0.0f;
+                std::memcpy(&w_const, node->src[2]->op_params, sizeof(float));
+
+                lightning_indexer_push pc{};
+                pc.q_va     = agx_tensor_gpu_va(q);
+                pc.k_va     = agx_tensor_gpu_va(k);
+                pc.w_va     = 0ull;
+                pc.m_va     = agx_tensor_gpu_va(m);
+                pc.d_va     = agx_tensor_gpu_va(node);
+                pc.n_kv     = (uint32_t) k->ne[2];
+                pc.n_heads  = (uint32_t) q->ne[1];
+                pc.n_tokens = (uint32_t) q->ne[2];
+                pc.n_masks  = (uint32_t) m->ne[3];
+                pc.q_nb1    = (uint32_t) (q->nb[1] / 4u);
+                pc.q_nb2    = (uint32_t) (q->nb[2] / 4u);
+                pc.q_nb3    = (uint32_t) (q->nb[3] / 4u);
+                pc.k_nb2    = (uint32_t) k->nb[2];
+                pc.k_nb3    = (uint32_t) k->nb[3];
+                pc.m_nb1    = (uint32_t) (m->nb[1] / 2u);
+                pc.m_nb3    = (uint32_t) (m->nb[3] / 2u);
+                pc.d_nb1    = (uint32_t) (node->nb[1] / 4u);
+                pc.d_nb3    = (uint32_t) (node->nb[3] / 4u);
+                pc.k_type   = (k->type == GGML_TYPE_F32)  ? 0u :
+                              (k->type == GGML_TYPE_F16)  ? 1u :
+                              (k->type == GGML_TYPE_BF16) ? 2u : 3u;
+                pc.w_const  = w_const;
+
+                const bool use_li_mma = (w5_mask & 2u) != 0u && pc.n_tokens >= 16u;
+                int32_t fset[1] = { (int32_t) e };
+                agx_exec_item it{};
+                it.kind          = ITEM_LIGHTNING_INDEXER;
+                it.gx            = use_li_mma ? ((pc.n_kv + 31u) / 32u)     : ((pc.n_kv + 63u) / 64u);
+                it.gy            = use_li_mma ? ((pc.n_tokens + 15u) / 16u) : ((pc.n_tokens + 7u) / 8u);
+                it.gz            = (uint32_t) q->ne[3];
+                it.u0            = use_li_mma ? 1u : 0u;
+                it.nodes_covered = 2u;
+                it.add_read(tensor_va_range(q));
+                it.add_read(tensor_va_range(k));
+                it.add_read(tensor_va_range(m));
+                it.add_write(tensor_va_range(node));
+                it.set_push(pc);
+                commit_single_item((int32_t) e, fset, 1, it);
+                g_qsa_f++;
+                if (use_li_mma) g_li_mma++;
+                continue;
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 19 (Qwen4 QSA): Absorb `FILL(0.0)` keep mask into `TOP_K_MASK` (-10 dispatches)
+        // --------------------------------------------------------------------
+        if (!no_fusion && node->op == GGML_OP_TOP_K_MASK && node->src[0] &&
+            node->src[0]->op == GGML_OP_FILL &&
+            st->use_map.get(node->src[0]) == 1u && (node->src[0]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            float fval = 1.0f;
+            std::memcpy(&fval, node->src[0]->op_params, sizeof(float));
+            const int32_t e_fill = st->exec_idx_map.get(node->src[0]);
+            if (fval == 0.0f && e_fill >= 0 && can_absorb_prev_set(&e_fill, 1, e, nullptr, 0)) {
+                anchors[(size_t) e_fill].cnt = 0u;
+                consumed[(size_t) e_fill]    = 1u;
+
+                const auto * m = node->src[0];
+                const auto * k = node->src[1];
+                const auto * s = node->src[2];
+                const auto * b = node->src[3];
+                const auto * ex = node->src[4];
+
+                // Wave 5 (W5-3): Zero-Mask Index-Direct QSA (`k_qsa_index_select` -> `fa_d256_sparse_mma.comp`)
+                // Replaces O(M * N_kv) dense F16 mask (up to 2.68 GB/chunk!) with compact [k_sel, M] U16/I32 indices!
+                if ((w5_mask & 4u) != 0u && node->ne[2] == 1 && node->ne[3] == 1 &&
+                    st->use_map.get(node) == 1u && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    const uint32_t n_kv_u   = (uint32_t) m->ne[0];
+                    const uint32_t n_top_u  = (uint32_t) k->ne[0];
+                    const uint32_t n_pick_u = (uint32_t) (b ? b->ne[1] : (s ? s->ne[0] : m->ne[0]));
+                    const uint32_t n_blk_u  = b  ? (uint32_t) b->ne[0]  : 0u;
+                    const uint32_t n_ext_u  = ex ? (uint32_t) ex->ne[0] : 0u;
+                    const uint32_t k_sel_u  = n_top_u * std::max<uint32_t>(n_blk_u, 1u) + n_ext_u;
+                    const uint32_t n_rows_u = (uint32_t) node->ne[1];
+                    bool fa_sp_consumer = false;
+                    const size_t fa_lim = std::min(n_exec, e + 64u);
+                    for (size_t j = e + 1u; j < fa_lim; ++j) {
+                        if (consumed[j]) continue;
+                        const struct ggml_tensor * cand = cgraph->nodes[st->exec_nodes[j]];
+                        if (cand->op == GGML_OP_FLASH_ATTN_EXT && cand->src[0] && cand->src[1] && cand->src[2] &&
+                            cand->src[3] && strip_reshape(cand->src[3]) == node &&
+                            !cand->src[5] && !ggml_flash_attn_ext_has_banded_rel_bias(cand) &&
+                            cand->src[0]->ne[0] == 256 &&
+                            cand->src[1]->ne[2] > 0 && (cand->src[0]->ne[2] % cand->src[1]->ne[2]) == 0 &&
+                            ((cand->src[0]->ne[2] / cand->src[1]->ne[2]) % 8) == 0 &&
+                            agx_kv_hybrid_supports_ggml_flash_attn(cand)) {
+                            fa_sp_consumer = true;
+                            break;
+                        }
+                    }
+                    if (fa_sp_consumer && k_sel_u > 0u && n_rows_u > 0u) {
+                        const uint32_t out_u16  = (n_kv_u <= 65534u) ? 1u : 0u;
+                        const uint32_t d_nb1    = (k_sel_u + 7u) & ~7u;
+                        const size_t   need_B   = (size_t) n_rows_u * (size_t) d_nb1 * (out_u16 ? 2u : 4u);
+                        const size_t   cap_need = agx_align_up(need_B, AGX_PAGE_SIZE);
+                        if (!st->qsa_idx_bo || st->qsa_idx_cap_B < cap_need) {
+                            if (qsa_idx_map.empty()) {
+                                agx_wait_and_free_bo(ctx, st->qsa_idx_bo);
+                                const uint32_t qflags = (cap_need <= 32u * 1024u * 1024u)
+                                    ? (AGX_BO_SLC_PIN | AGX_BO_WRITEBACK) : AGX_BO_WRITEBACK;
+                                st->qsa_idx_bo = agx_bo_alloc(ctx->drm, cap_need, qflags, "ge-qsa-idx");
+                                st->qsa_idx_cap_B = st->qsa_idx_bo ? cap_need : 0u;
+                            }
+                        }
+                        if (st->qsa_idx_bo && st->qsa_idx_cap_B >= cap_need) {
+                            qsa_index_select_push spc{};
+                            spc.k_va      = agx_tensor_gpu_va(k);
+                            spc.s_va      = s  ? agx_tensor_gpu_va(s)  : 0ull;
+                            spc.b_va      = b  ? agx_tensor_gpu_va(b)  : 0ull;
+                            spc.e_va      = ex ? agx_tensor_gpu_va(ex) : 0ull;
+                            spc.d_va      = st->qsa_idx_bo->gpu_va;
+                            spc.n_kv      = n_kv_u;
+                            spc.n_top     = n_top_u;
+                            spc.n_pick    = n_pick_u;
+                            spc.n_blk     = n_blk_u;
+                            spc.n_extra   = n_ext_u;
+                            spc.k_sel     = k_sel_u;
+                            spc.n_rows    = n_rows_u;
+                            spc.has_score = s ? 1u : 0u;
+                            spc.out_u16   = out_u16;
+                            spc.d_nb1     = d_nb1;
+
+                            int32_t fset[1] = { (int32_t) e };
+                            agx_exec_item it{};
+                            it.kind              = ITEM_QSA_INDEX_SELECT;
+                            it.gx                = (k_sel_u + 255u) / 256u;
+                            it.gy                = n_rows_u;
+                            it.gz                = 1u;
+                            it.nodes_covered     = 2u;
+                            it.uses_attn_scratch = true;
+                            it.add_read(tensor_va_range(k));
+                            if (s)  it.add_read(tensor_va_range(s));
+                            if (b)  it.add_read(tensor_va_range(b));
+                            if (ex) it.add_read(tensor_va_range(ex));
+                            it.add_write(agx_va_range{ spc.d_va, spc.d_va + (uint64_t) need_B });
+                            it.set_push(spc);
+                            commit_single_item((int32_t) e, fset, 1, it);
+                            qsa_idx_map.push_back({ node, spc.d_va, need_B, k_sel_u, d_nb1, out_u16 });
+                            g_qsa_f++;
+                            g_qsa_sel++;
+                            continue;
+                        }
+                    }
+                }
+
+                const size_t esz = ggml_type_size(node->type);
+
+                top_k_mask_push pc{};
+                pc.m_va      = 0ull;
+                pc.k_va      = agx_tensor_gpu_va(k);
+                pc.s_va      = s  ? agx_tensor_gpu_va(s)  : 0ull;
+                pc.b_va      = b  ? agx_tensor_gpu_va(b)  : 0ull;
+                pc.e_va      = ex ? agx_tensor_gpu_va(ex) : 0ull;
+                pc.d_va      = agx_tensor_gpu_va(node);
+                pc.n_kv      = (uint32_t) m->ne[0];
+                pc.n_top     = (uint32_t) k->ne[0];
+                pc.n_pick    = (uint32_t) (b ? b->ne[1] : (s ? s->ne[0] : m->ne[0]));
+                pc.n_blk     = b  ? (uint32_t) b->ne[0]  : 0u;
+                pc.n_extra   = ex ? (uint32_t) ex->ne[0] : 0u;
+                pc.has_score = s  ? 1u : 0u;
+                pc.dst_f16   = (node->type == GGML_TYPE_F16) ? 1u : 0u;
+                pc.ne1       = (uint32_t) node->ne[1];
+                pc.ne2       = (uint32_t) node->ne[2];
+                pc.m1        = (uint32_t) m->ne[1];
+                pc.m2        = (uint32_t) m->ne[2];
+                pc.m3        = (uint32_t) m->ne[3];
+                pc.nbd1      = (uint32_t) (node->nb[1] / esz);
+                pc.nbd2      = (uint32_t) (node->nb[2] / esz);
+                pc.nbd3      = (uint32_t) (node->nb[3] / esz);
+
+                int32_t fset[1] = { (int32_t) e };
+                agx_exec_item it{};
+                it.kind          = ITEM_TOP_K_MASK;
+                it.gx            = (uint32_t) node->ne[1];
+                it.gy            = (uint32_t) node->ne[2];
+                it.gz            = (uint32_t) node->ne[3];
+                it.nodes_covered = 2u;
+                it.add_read(tensor_va_range(k));
+                if (s)  it.add_read(tensor_va_range(s));
+                if (b)  it.add_read(tensor_va_range(b));
+                if (ex) it.add_read(tensor_va_range(ex));
+                it.add_write(tensor_va_range(node));
+                it.set_push(pc);
+                commit_single_item((int32_t) e, fset, 1, it);
+                g_qsa_f++;
+                continue;
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Fusion 20 (Qwen4 QSA K-Pool): `CONT(slice0) + (kpool-1)*ADD + SCALE(1/kpool) + RMS_NORM + MUL(w)` -> 1 dispatch!
+        // --------------------------------------------------------------------
+        if (!no_fusion && node->op == GGML_OP_CONT && node->type == GGML_TYPE_F32 &&
+            node->ne[2] == 1 && node->ne[3] == 1 && ggml_is_contiguous(node) &&
+            node->src[0] && node->src[0]->op == GGML_OP_VIEW && node->src[0]->view_offs == 0 &&
+            node->src[0]->view_src && node->src[0]->view_src->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(node->src[0]->view_src) &&
+            node->src[0]->ne[0] == node->ne[0] && node->src[0]->ne[1] == node->ne[1] &&
+            node->src[0]->nb[0] == sizeof(float)) {
+            const struct ggml_tensor * base_rows = node->src[0]->view_src;
+            const int64_t D     = node->ne[0];
+            const int64_t n_new = node->ne[1];
+            const size_t  slice_B = (size_t) D * sizeof(float);
+            const size_t  row_B   = node->src[0]->nb[1];
+            if (D > 0 && n_new > 0 && row_B >= 2u * slice_B && (row_B % slice_B) == 0u) {
+                const int64_t kpool = (int64_t) (row_B / slice_B);
+                if (kpool >= 2 && kpool <= 16 && ggml_nelements(base_rows) == D * kpool * n_new) {
+                    int32_t fset[20];
+                    int fn = 0;
+                    fset[fn++] = (int32_t) e;
+                    struct ggml_tensor * cur_acc = node;
+                    bool adds_ok = true;
+                    for (int64_t k = 1; k < kpool && adds_ok; ++k) {
+                        struct ggml_tensor * add_k = next_single_use_compute(cur_acc, false);
+                        if (!add_k || add_k->op != GGML_OP_ADD || add_k->type != GGML_TYPE_F32) {
+                            adds_ok = false; break;
+                        }
+                        const struct ggml_tensor * sl_k =
+                            (add_k->src[0] == cur_acc) ? add_k->src[1] :
+                            ((add_k->src[1] == cur_acc) ? add_k->src[0] : nullptr);
+                        if (!sl_k || sl_k->op != GGML_OP_VIEW || sl_k->view_src != base_rows ||
+                            sl_k->view_offs != (size_t) k * slice_B ||
+                            sl_k->ne[0] != D || sl_k->ne[1] != n_new || sl_k->nb[1] != row_B) {
+                            adds_ok = false; break;
+                        }
+                        fset[fn++] = st->exec_idx_map.get(add_k);
+                        cur_acc = add_k;
+                    }
+                    struct ggml_tensor * sc_n  = adds_ok ? next_single_use_compute(cur_acc, false) : nullptr;
+                    struct ggml_tensor * rms_n = (sc_n && sc_n->op == GGML_OP_SCALE) ? next_single_use_compute(sc_n, false) : nullptr;
+                    struct ggml_tensor * mul_n = (rms_n && rms_n->op == GGML_OP_RMS_NORM) ? next_single_use_compute(rms_n, false) : nullptr;
+                    if (mul_n && mul_n->op == GGML_OP_MUL && mul_n->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(mul_n) && mul_n->ne[0] == D && mul_n->ne[1] == n_new &&
+                        mul_n->ne[2] == 1 && mul_n->ne[3] == 1) {
+                        const struct ggml_tensor * w =
+                            chain_uses_exact(mul_n->src[0], rms_n) ? mul_n->src[1] :
+                            (chain_uses_exact(mul_n->src[1], rms_n) ? mul_n->src[0] : nullptr);
+                        float sc_v = 0.0f, bi_v = 0.0f;
+                        read_scale_params(sc_n, &sc_v, &bi_v);
+                        if (w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+                            w->ne[0] == D && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                            bi_v == 0.0f && va_disjoint(base_rows, mul_n) && va_disjoint(w, mul_n)) {
+                            fset[fn++] = st->exec_idx_map.get(sc_n);
+                            fset[fn++] = st->exec_idx_map.get(rms_n);
+                            const int32_t e_mul = st->exec_idx_map.get(mul_n);
+                            fset[fn++] = e_mul;
+                            agx_va_range all_ins[2] = { tensor_va_range(base_rows), tensor_va_range(w) };
+                            int32_t all_prods[2]    = { tensor_prod_idx(base_rows), tensor_prod_idx(w) };
+                            agx_va_range outs[1]    = { tensor_va_range(mul_n) };
+                            int32_t outs_ex[1]      = { e_mul };
+                            const int32_t anc = find_safe_anchor(fset, fn, all_ins, all_prods, 2,
+                                                                 all_ins, 2, outs, outs_ex, 1);
+                            if (anc >= 0) {
+                                row_reduce_push pc{};
+                                pc.a_va    = agx_tensor_gpu_va(base_rows);
+                                pc.d_va    = agx_tensor_gpu_va(mul_n);
+                                pc.w_va    = agx_tensor_gpu_va(w);
+                                pc.ne0     = (uint32_t) D;
+                                pc.ne1     = (uint32_t) n_new;
+                                pc.ne2     = (uint32_t) kpool;
+                                pc.ne3     = 1u;
+                                pc.op_kind = 8u;
+                                std::memcpy(&pc.eps, rms_n->op_params, sizeof(float));
+                                pc.scale   = sc_v;
+
+                                agx_exec_item it{};
+                                it.kind          = ITEM_ROW_REDUCE;
+                                it.gx            = (uint32_t) n_new;
+                                it.gy            = 1u;
+                                it.gz            = 1u;
+                                it.nodes_covered = (uint32_t) fn;
+                                it.add_read(all_ins[0]);
+                                it.add_read(all_ins[1]);
+                                it.add_write(outs[0]);
+                                it.set_push(pc);
+                                commit_single_item(anc, fset, fn, it);
+                                g_qsa_f++;
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -5269,8 +9293,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                                 (prod_it.u0 & 2u) == 0u &&
                                                 ma.n_tokens == (uint32_t) n_t && ma.n_embd == (uint32_t) n_ch &&
                                                 !ma.accumulate_out && ma.res_va == 0ull &&
-                                                (ma.down_layout == AGX_WEIGHT_NVFP4_REPACKED ||
-                                                 ma.down_layout == AGX_WEIGHT_Q8_0_REPACKED) &&
+                                                agx_weight_layout_is_repacked(ma.down_layout) &&
                                                 ((size_t) ma.n_tokens * (size_t) ma.top_k * (size_t) ma.n_embd * sizeof(uint16_t)
                                                  <= 256u * 1024u * 1024u);
                                             if (dn_bf16_ok) {
@@ -5952,7 +9975,8 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         //   + Shared Wave-0 [kv_beg, kv_end) SWA/Causal Tile Bounds Pre-Scan!
         //   Eliminates 48-96 dispatches, 48-96 strong_usc barriers, & 3.6-6.0 GB F32 DRAM RW!
         // --------------------------------------------------------------------
-        if (node->op == GGML_OP_FLASH_ATTN_EXT && agx_kv_hybrid_supports_ggml_flash_attn(node)) {
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && agx_kv_hybrid_supports_ggml_flash_attn(node) &&
+            (node->src[0]->ne[0] == 64 || node->src[0]->ne[0] == 128 || node->src[0]->ne[0] == 256)) {
             const struct ggml_tensor * q         = node->src[0];
             const struct ggml_tensor * k         = node->src[1];
             const struct ggml_tensor * v         = node->src[2];
@@ -5964,6 +9988,18 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
             const int64_t N  = q->ne[1];
             const int64_t Hq = q->ne[2];
             const int64_t B  = q->ne[3];
+
+            // Wave 5 (W5-3): Check if mask was replaced by compact ITEM_QSA_INDEX_SELECT
+            const agx_qsa_idx_entry * qsa_idx = nullptr;
+            if (mask && D == 256 && !qsa_idx_map.empty()) {
+                const struct ggml_tensor * mbase = strip_reshape(mask);
+                for (const auto & qe : qsa_idx_map) {
+                    if (qe.mask_t == mbase) {
+                        qsa_idx = &qe;
+                        break;
+                    }
+                }
+            }
 
             // Check if PASS_MODE=3 prefill fastpath can use 1-head base mask [kv_beg, kv_end) bounds!
             agx_va_range bounds_r  = { 0, 0 };
@@ -5988,11 +10024,14 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 }
             }
 
-            int32_t epi_fset[4] = { (int32_t) e, -1, -1, -1 };
+            int32_t epi_fset[5] = { (int32_t) e, -1, -1, -1, -1 };
             int     epi_fn      = 1;
             struct ggml_tensor *       epi_tail  = node;
             const struct ggml_tensor * q_gate_t  = nullptr;
             int32_t                    e_abs_sig = -1;
+            int32_t                    e_abs_qgc = -1;
+            uint32_t                   qg_custom_nb1 = 0u; // token stride in bytes (for D=256 CONT_2D absorb)
+            uint32_t                   qg_custom_nb2 = 0u; // head stride in bytes
             uint32_t                   only_epi  = 0u;
             bool                       did_fwht  = false;
             bool                       did_qgate = false;
@@ -6048,6 +10087,35 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                 did_qgate  = true;
                                 only_epi  |= (q_gate_t->type == GGML_TYPE_F16)
                                     ? AGX_ATTN_FLAG_QGATE_F16 : AGX_ATTN_FLAG_QGATE_F32;
+                            }
+                            // Wave 4 (W4-5b): Absorb CONT_2D(VIEW_3D(Qcur_full, D, Hq, N, 2*D*4, 2*D*Hq*4, D*4))
+                            // directly into D=256 FA q_gate epilogue! Eliminates CONT_2D dispatch & unblocks faepi=10/10!
+                            if (did_qgate && D == 256 && (w4_mask & 32u) != 0u &&
+                                q_gate_t && q_gate_t->op == GGML_OP_CONT && q_gate_t->src[0] &&
+                                q_gate_t->src[0]->op == GGML_OP_VIEW &&
+                                st->use_map.get(q_gate_t) == 1u && (q_gate_t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                const struct ggml_tensor * gv = q_gate_t->src[0];
+                                if (gv->type == q_gate_t->type && gv->ne[0] == D && gv->ne[1] == Hq &&
+                                    gv->ne[2] == N * B && gv->ne[3] == 1 &&
+                                    gv->nb[0] == ggml_type_size(gv->type) &&
+                                    (gv->nb[1] & 3u) == 0u && (gv->nb[2] & 3u) == 0u &&
+                                    agx_tensor_gpu_va(gv) != 0ull) {
+                                    const int32_t egc = st->exec_idx_map.get(q_gate_t);
+                                    if (egc > (int32_t) e && !consumed[(size_t) egc] && epi_fn < 5) {
+                                        epi_fset[epi_fn++] = egc;
+                                        q_gate_t           = gv;
+                                        qg_custom_nb1      = (uint32_t) gv->nb[2];
+                                        qg_custom_nb2      = (uint32_t) gv->nb[1];
+                                    } else if (egc >= 0 && egc < (int32_t) e) {
+                                        const agx_va_range gvr = tensor_va_range(gv);
+                                        if (can_absorb_prev(egc, e, &gvr, 1, e_abs_sig)) {
+                                            e_abs_qgc     = egc;
+                                            q_gate_t      = gv;
+                                            qg_custom_nb1 = (uint32_t) gv->nb[2];
+                                            qg_custom_nb2 = (uint32_t) gv->nb[1];
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -6114,7 +10182,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 const uint32_t cur_flags = (with_epi ? only_epi : 0u)
                                          | (bounds_va != 0ull ? AGX_ATTN_FLAG_KV_BOUNDS : 0u)
                                          | (with_inl ? AGX_ATTN_FLAG_INLINE_REL_BIAS : 0u);
-                if (cur_flags == 0u) continue;
+                if (cur_flags == 0u && !qsa_idx) continue;
 
                 struct ggml_tensor * tail_n = with_epi ? epi_tail : node;
                 const struct ggml_tensor * cur_qg = with_epi ? q_gate_t : nullptr;
@@ -6123,11 +10191,14 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 const bool fa_base_va_ok =
                     agx_tensor_gpu_va(tail_n) != 0ull &&
                     va_disjoint(tail_n, q) && va_disjoint(tail_n, k) && va_disjoint(tail_n, v) &&
-                    va_disjoint(tail_n, mask) && va_disjoint(tail_n, sinks) &&
+                    (qsa_idx != nullptr || va_disjoint(tail_n, mask)) && va_disjoint(tail_n, sinks) &&
                     (with_inl ? (va_disjoint(tail_n, inl_rb_w) && va_disjoint(tail_n, inl_rc_x))
                               : va_disjoint(tail_n, rel_table)) &&
                     va_disjoint(tail_n, rel_pos);
-                const bool fa_va_ok = fa_base_va_ok && va_same_or_disjoint(tail_n, cur_qg);
+                const bool fa_va_ok = fa_base_va_ok &&
+                    ((qg_custom_nb1 == 0u && cur_qg && cur_qg->type == tail_n->type)
+                         ? va_same_or_disjoint(tail_n, cur_qg)
+                         : va_disjoint(tail_n, cur_qg));
 
                 if (fa_va_ok) {
                     agx_va_range fa_ins[10];
@@ -6136,7 +10207,12 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     fa_ins[n_fa_ins] = tensor_va_range(q); fa_prods[n_fa_ins++] = tensor_prod_idx(q);
                     fa_ins[n_fa_ins] = tensor_va_range(k); fa_prods[n_fa_ins++] = tensor_prod_idx(k);
                     fa_ins[n_fa_ins] = tensor_va_range(v); fa_prods[n_fa_ins++] = tensor_prod_idx(v);
-                    if (mask)      { fa_ins[n_fa_ins] = tensor_va_range(mask);      fa_prods[n_fa_ins++] = tensor_prod_idx(mask); }
+                    if (qsa_idx) {
+                        fa_ins[n_fa_ins]   = agx_va_range{ qsa_idx->idx_va, qsa_idx->idx_va + (uint64_t) qsa_idx->idx_bytes };
+                        fa_prods[n_fa_ins++] = -1;
+                    } else if (mask) {
+                        fa_ins[n_fa_ins] = tensor_va_range(mask); fa_prods[n_fa_ins++] = tensor_prod_idx(mask);
+                    }
                     if (sinks)     { fa_ins[n_fa_ins] = tensor_va_range(sinks);     fa_prods[n_fa_ins++] = tensor_prod_idx(sinks); }
                     if (with_inl) {
                         fa_ins[n_fa_ins] = tensor_va_range(inl_rb_w); fa_prods[n_fa_ins++] = tensor_prod_idx(inl_rb_w);
@@ -6149,7 +10225,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
                     agx_va_range fa_extra[1];
                     int n_fa_extra = 0;
-                    if (cur_qg) fa_extra[n_fa_extra++] = tensor_va_range(cur_qg);
+                    if (cur_qg && tensor_prod_idx(cur_qg) >= (int32_t) e) {
+                        fa_extra[n_fa_extra++] = tensor_va_range(cur_qg);
+                    }
 
                     agx_va_range fa_out_r  = tensor_va_range(tail_n);
                     int32_t      fa_out_ex = st->exec_idx_map.get(tail_n);
@@ -6160,6 +10238,10 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             anchors[(size_t) e_abs_sig].cnt = 0u;
                             consumed[(size_t) e_abs_sig]    = 1u;
                         }
+                        if (with_epi && e_abs_qgc >= 0) {
+                            anchors[(size_t) e_abs_qgc].cnt = 0u;
+                            consumed[(size_t) e_abs_qgc]    = 1u;
+                        }
                         if (with_inl && e_abs_tb2 >= 0) {
                             anchors[(size_t) e_abs_tb2].cnt = 0u;
                             consumed[(size_t) e_abs_tb2]    = 1u;
@@ -6167,13 +10249,21 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         const size_t elem_B    = sizeof(float);
                         const size_t slice_B   = (size_t) (D * Hq * N) * elem_B;
                         const size_t qg_elem_B = cur_qg ? ggml_type_size(cur_qg->type) : 4u;
-                        const size_t qg_slice  = (size_t) (D * Hq * N) * qg_elem_B;
+                        const size_t qg_slice  = (qg_custom_nb1 != 0u)
+                            ? ((size_t) qg_custom_nb1 * (size_t) N)
+                            : ((size_t) (D * Hq * N) * qg_elem_B);
 
                         agx_exec_item it{};
-                        it.kind              = ITEM_FLASH_ATTN;
+                        it.kind              = qsa_idx ? ITEM_FA_D256_SPARSE : ITEM_FLASH_ATTN;
                         it.node              = node;
-                        it.nodes_covered     = (uint32_t) fn + ((with_epi && e_abs_sig >= 0) ? 1u : 0u) + (with_inl ? 1u : 0u);
-                        it.uses_attn_scratch = agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
+                        it.nodes_covered     = (uint32_t) fn + ((with_epi && e_abs_sig >= 0) ? 1u : 0u)
+                                             + ((with_epi && e_abs_qgc >= 0) ? 1u : 0u) + (with_inl ? 1u : 0u);
+                        it.uses_attn_scratch = qsa_idx != nullptr || agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
+                        if (qsa_idx) {
+                            it.va0 = qsa_idx->idx_va;
+                            it.u0  = qsa_idx->k_sel;
+                            it.u1  = (qsa_idx->idx_nb1 << 1u) | (qsa_idx->idx_is_u16 & 1u);
+                        }
                         it.fa_epi.extra_flags  = cur_flags;
                         it.fa_epi.out_va       = agx_tensor_gpu_va(tail_n);
                         it.fa_epi.out_nb3      = (uint64_t) slice_B;
@@ -6186,6 +10276,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             it.fa_epi.inline_n_rel       = (uint32_t) inl_rb_w->ne[0];
                             it.fa_epi.inline_bias_wtype  = inl_wtype;
                             it.fa_epi.inline_bias_nb1    = (uint32_t) inl_rb_w->nb[1];
+                        } else if (with_epi && qg_custom_nb1 != 0u) {
+                            it.fa_epi.inline_n_rel       = qg_custom_nb1;
+                            it.fa_epi.inline_bias_nb1    = qg_custom_nb2;
                         }
                         for (int r = 0; r < n_fa_ins; ++r) it.add_read(fa_ins[r]);
                         if (bounds_va != 0ull) it.add_read(bounds_r);
@@ -6196,6 +10289,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             if (did_fwht)  st->stats.fused_fwht_hits++;
                             if (did_qgate) { st->stats.fused_sig_mul_hits++; g_sig_mul++; }
                         }
+                        if (qsa_idx) g_fa_sp++;
                         if (with_inl) g_inl_rel++;
                         fa_committed = true;
                     }
@@ -6232,7 +10326,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         if (use_out_redir && !can_out_redir) break;
                         if (!use_out_redir && !need_qg_redir) continue;
 
-                        int32_t r_fset[5];
+                        int32_t r_fset[6];
                         int r_fn = 0;
                         for (int k = 0; k < fn; ++k) r_fset[r_fn++] = epi_fset[k];
                         if (need_qg_redir) r_fset[r_fn++] = eqg_cand;
@@ -6243,7 +10337,12 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         r_ins[n_r_ins] = tensor_va_range(q);               r_prods[n_r_ins++] = tensor_prod_idx(q);
                         r_ins[n_r_ins] = tensor_va_range(k);               r_prods[n_r_ins++] = tensor_prod_idx(k);
                         r_ins[n_r_ins] = tensor_va_range(v);               r_prods[n_r_ins++] = tensor_prod_idx(v);
-                        if (mask)      { r_ins[n_r_ins] = tensor_va_range(mask);      r_prods[n_r_ins++] = tensor_prod_idx(mask); }
+                        if (qsa_idx) {
+                            r_ins[n_r_ins]   = agx_va_range{ qsa_idx->idx_va, qsa_idx->idx_va + (uint64_t) qsa_idx->idx_bytes };
+                            r_prods[n_r_ins++] = -1;
+                        } else if (mask) {
+                            r_ins[n_r_ins] = tensor_va_range(mask); r_prods[n_r_ins++] = tensor_prod_idx(mask);
+                        }
                         if (sinks)     { r_ins[n_r_ins] = tensor_va_range(sinks);     r_prods[n_r_ins++] = tensor_prod_idx(sinks); }
                         if (with_inl) {
                             r_ins[n_r_ins] = tensor_va_range(inl_rb_w); r_prods[n_r_ins++] = tensor_prod_idx(inl_rb_w);
@@ -6262,7 +10361,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             r_extra[n_r_extra++] = tensor_va_range(cur_qg->src[1]);
                         } else if (cur_qg) {
                             r_ins[n_r_ins] = tensor_va_range(cur_qg); r_prods[n_r_ins++] = tensor_prod_idx(cur_qg);
-                            r_extra[n_r_extra++] = tensor_va_range(cur_qg);
+                            if (tensor_prod_idx(cur_qg) >= (int32_t) e) {
+                                r_extra[n_r_extra++] = tensor_va_range(cur_qg);
+                            }
                         }
 
                         agx_va_range fa_out_r  = tensor_va_range(tail_n);
@@ -6297,13 +10398,19 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             anchors[(size_t) e_abs_sig].cnt = 0u;
                             consumed[(size_t) e_abs_sig]    = 1u;
                         }
+                        if (!need_qg_redir && e_abs_qgc >= 0) {
+                            anchors[(size_t) e_abs_qgc].cnt = 0u;
+                            consumed[(size_t) e_abs_qgc]    = 1u;
+                        }
                         if (with_inl && e_abs_tb2 >= 0) {
                             anchors[(size_t) e_abs_tb2].cnt = 0u;
                             consumed[(size_t) e_abs_tb2]    = 1u;
                         }
                         const size_t slice_B   = (size_t) (D * Hq * N) * sizeof(float);
                         const size_t qg_elem_B = cur_qg ? ggml_type_size(cur_qg->type) : 4u;
-                        const size_t qg_slice  = (size_t) (D * Hq * N) * qg_elem_B;
+                        const size_t qg_slice  = (qg_custom_nb1 != 0u && !need_qg_redir)
+                            ? ((size_t) qg_custom_nb1 * (size_t) N)
+                            : ((size_t) (D * Hq * N) * qg_elem_B);
                         const uint32_t sbeg    = (uint32_t) st->items.size();
                         uint32_t scnt = 0u;
 
@@ -6321,10 +10428,16 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         }
 
                         agx_exec_item it{};
-                        it.kind              = ITEM_FLASH_ATTN;
+                        it.kind              = qsa_idx ? ITEM_FA_D256_SPARSE : ITEM_FLASH_ATTN;
                         it.node              = node;
-                        it.nodes_covered     = (uint32_t) fn + ((!need_qg_redir && e_abs_sig >= 0) ? 1u : 0u) + (with_inl ? 1u : 0u);
-                        it.uses_attn_scratch = agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
+                        it.nodes_covered     = (uint32_t) fn + ((!need_qg_redir && e_abs_sig >= 0) ? 1u : 0u)
+                                             + ((!need_qg_redir && e_abs_qgc >= 0) ? 1u : 0u) + (with_inl ? 1u : 0u);
+                        it.uses_attn_scratch = qsa_idx != nullptr || agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
+                        if (qsa_idx) {
+                            it.va0 = qsa_idx->idx_va;
+                            it.u0  = qsa_idx->k_sel;
+                            it.u1  = (qsa_idx->idx_nb1 << 1u) | (qsa_idx->idx_is_u16 & 1u);
+                        }
                         it.fa_epi.extra_flags  = cur_flags;
                         it.fa_epi.out_va       = use_out_redir ? out_redir_r.beg : agx_tensor_gpu_va(tail_n);
                         it.fa_epi.out_nb3      = (uint64_t) slice_B;
@@ -6337,11 +10450,15 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                             it.fa_epi.inline_n_rel       = (uint32_t) inl_rb_w->ne[0];
                             it.fa_epi.inline_bias_wtype  = inl_wtype;
                             it.fa_epi.inline_bias_nb1    = (uint32_t) inl_rb_w->nb[1];
+                        } else if (!need_qg_redir && qg_custom_nb1 != 0u) {
+                            it.fa_epi.inline_n_rel       = qg_custom_nb1;
+                            it.fa_epi.inline_bias_nb1    = qg_custom_nb2;
                         }
                         it.add_read(tensor_va_range(q));
                         it.add_read(tensor_va_range(k));
                         it.add_read(tensor_va_range(v));
-                        if (mask)      it.add_read(tensor_va_range(mask));
+                        if (qsa_idx)   it.add_read(agx_va_range{ qsa_idx->idx_va, qsa_idx->idx_va + (uint64_t) qsa_idx->idx_bytes });
+                        else if (mask) it.add_read(tensor_va_range(mask));
                         if (sinks)     it.add_read(tensor_va_range(sinks));
                         if (with_inl) {
                             it.add_read(tensor_va_range(inl_rb_w));
@@ -6378,6 +10495,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         }
                         if (need_qg_redir) g_redir++;
                         g_fa_epi++;
+                        if (qsa_idx) g_fa_sp++;
                         if (with_inl) g_inl_rel++;
                         if (did_fwht)  st->stats.fused_fwht_hits++;
                         if (did_qgate) { st->stats.fused_sig_mul_hits++; g_sig_mul++; }
@@ -6492,6 +10610,11 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     pc.s1_nb1       = s_nb1s[1];
                     pc.s2_nb1       = s_nb1s[2];
                     pc.s3_nb1       = s_nb1s[3];
+                    uint32_t min_d_ne1 = (uint32_t) batch[0]->ne[1];
+                    for (int j = 1; j < nb; ++j) {
+                        min_d_ne1 = std::min<uint32_t>(min_d_ne1, (uint32_t) batch[j]->ne[1]);
+                    }
+                    pc.d_ne1        = min_d_ne1;
 
                     int32_t fset[4];
                     agx_exec_item it{};
@@ -6516,13 +10639,22 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
 
         // Default: emit plain single-node generic item at anchor `e`
         {
+            const bool is_topk_par =
+                (node->op == GGML_OP_ARGMAX && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
+                 ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
+                 node->src[0]->ne[0] >= 4096 && ggml_nrows(node->src[0]) >= 1 && ggml_nrows(node->src[0]) <= 16) ||
+                (node->op == GGML_OP_TOP_K && node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
+                 ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
+                 node->src[0]->ne[0] >= 4096 && node->ne[0] >= 1 && node->ne[0] <= 32 &&
+                 ggml_nrows(node->src[0]) >= 1 && ggml_nrows(node->src[0]) <= 16);
             agx_exec_item it{};
-            it.kind              = ITEM_GENERIC_NODE;
-            it.node              = node;
-            it.nodes_covered     = 1u;
-            it.uses_moe_scratch  = (node->op == GGML_OP_MUL_MAT_ID);
-            it.uses_attn_scratch = (node->op == GGML_OP_FLASH_ATTN_EXT) &&
-                                   agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
+            it.kind               = ITEM_GENERIC_NODE;
+            it.node               = node;
+            it.nodes_covered      = 1u;
+            it.uses_moe_scratch   = (node->op == GGML_OP_MUL_MAT_ID);
+            it.uses_attn_scratch  = (node->op == GGML_OP_FLASH_ATTN_EXT) &&
+                                    agx_kv_hybrid_ggml_flash_attn_uses_scratch(node);
+            it.uses_alias_scratch = is_topk_par;
             for (uint8_t r = 0; r < raw_vas[e].nr; ++r) it.add_read(raw_vas[e].r[r]);
             it.add_write(raw_vas[e].w);
             const uint32_t idx = (uint32_t) st->items.size();
@@ -6797,9 +10929,9 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         if (it.uses_alias_scratch) used_alias_scratch = true;
         if (__builtin_expect(agx_cdm_hazard_check_enabled(), 0)) {
             agx_cdm_buf_access r_acc[12] = {};
-            agx_cdm_buf_access w_acc[4]  = {};
+            agx_cdm_buf_access w_acc[6]  = {};
             const uint32_t nr = std::min<uint32_t>(it.n_reads, 12u);
-            const uint32_t nw = std::min<uint32_t>(it.n_writes, 4u);
+            const uint32_t nw = std::min<uint32_t>(it.n_writes, 6u);
             for (uint32_t r = 0u; r < nr; ++r) {
                 r_acc[r] = { it.reads[r].beg, (it.reads[r].end > it.reads[r].beg) ? (it.reads[r].end - it.reads[r].beg) : 0ull };
             }
@@ -6902,20 +11034,28 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         };
         switch (it.kind) {
             case ITEM_GEMM_REDIRECT:
+            case ITEM_GEMM_EPILOGUE:
                 return classify_gemm(it.node);
             case ITEM_MOE_CVT_X:
                 return SP_MOE_CVT_X;
             case ITEM_FUSED_MOE:
+            case ITEM_SHEXP_GU_SILU:
+            case ITEM_SHEXP_DOWN_GATED:
                 return SP_MOE_FUSED;
             case ITEM_MOE_REDUCE_SCONV:
             case ITEM_MOE_WSUM:
                 return SP_MOE_REDUCE_SCONV;
             case ITEM_FLASH_ATTN:
+            case ITEM_FA_D256_SPARSE:
                 return classify_fa(it.node);
             case ITEM_PREP_STORE:
             case ITEM_SSM_CONV:
             case ITEM_FULL_SHORTCONV:
             case ITEM_SCONV_PREP_STORE:
+            case ITEM_GDN_CONV_PREP:
+            case ITEM_GDN_WY:
+            case ITEM_QSA_PREP:
+            case ITEM_QSA_INDEX_SELECT:
             case ITEM_SET_ROWS_BATCH:
             case ITEM_FA_MASK_BOUNDS:
             case ITEM_REL_BIAS:
@@ -6928,8 +11068,10 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 return SP_CTRL_DOWN_UP;
             case ITEM_MIX_ATTN:
             case ITEM_ROW_REDUCE:
+            case ITEM_HC_POST_NORM:
                 return SP_DEPTH_MIX_RMS;
             case ITEM_ROUTER_TOPK:
+            case ITEM_ROUTER_GEMM_TOP8:
                 return SP_ROUTER_TOPK;
             case ITEM_GENERIC_NODE: {
                 const struct ggml_tensor * nd = it.node;
@@ -7066,6 +11208,260 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                       it.push, it.push_bytes, AGX_BARRIER_NONE);
                 break;
 
+            case ITEM_UNARY_OP:
+                ok = agx_cdm_dispatch(stream, st->k_unary_op, it.gx, it.gy, it.gz,
+                                      it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
+            case ITEM_DSV4_HC_POST:
+                if (!st->k_dsv4_hc_post && ctx->compiler) {
+                    agx_compile_opts o;
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_dsv4_hc_post = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_dsv4_hc_post", k_glsl_dsv4_hc_post, o);
+                }
+                ok = st->k_dsv4_hc_post && agx_cdm_dispatch(stream, st->k_dsv4_hc_post, it.gx, it.gy, it.gz,
+                                                            it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
+            case ITEM_HC_POST_NORM: {
+                hc_post_norm_push hpc{};
+                std::memcpy(&hpc, it.push, sizeof(hpc));
+                const uint32_t hc_mode = (hpc.flags & 8u) ? 2u : ((hpc.flags & 4u) ? 1u : 0u);
+                if (!st->k_hc_post_norm[hc_mode] && ctx->compiler) {
+                    static const char * k_hc_names[3] = {
+                        "agx_ge_hc_post_norm_4wg_v4",
+                        "agx_ge_hc_post_norm_1wg_v4",
+                        "agx_ge_hc_post_norm_2p_v4",
+                    };
+                    agx_compile_opts o;
+                    o.defines.push_back(std::string("HC_MODE=") + std::to_string(hc_mode));
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_hc_post_norm[hc_mode] = agx_compiler_compile_glsl(ctx->compiler, k_hc_names[hc_mode], k_glsl_hc_post_norm, o);
+                }
+                ok = st->k_hc_post_norm[hc_mode] && agx_cdm_dispatch(stream, st->k_hc_post_norm[hc_mode], it.gx, it.gy, it.gz,
+                                                                     it.push, it.push_bytes, AGX_BARRIER_NONE);
+            } break;
+
+            case ITEM_GEMM_EPILOGUE: {
+                if (!agx_gemm_init(ctx)) return GGML_STATUS_FAILED;
+                agx_gemm_desc desc{};
+                std::memcpy(&desc, it.push, sizeof(desc));
+                desc.post_barrier = AGX_BARRIER_NONE;
+                ok = agx_gemm_dispatch(ctx, stream, desc);
+            } break;
+
+            case ITEM_ROUTER_GEMM_TOP8: {
+                router_gemm_top8_push rpc{};
+                std::memcpy(&rpc, it.push, sizeof(rpc));
+                const uint32_t rtr_idx = (rpc.n_tokens <= 1u) ? 0u : ((rpc.n_tokens <= 4u) ? 1u : 2u);
+                if (!st->k_router_gemm_top8_grp[rtr_idx] && ctx->compiler) {
+                    static const uint32_t k_rtr_max_m[3] = { 1u, 4u, 8u };
+                    static const char *   k_rtr_names[3] = {
+                        "agx_ge_router_gemm_top8_m1_v5",
+                        "agx_ge_router_gemm_top8_m4_v5",
+                        "agx_ge_router_gemm_top8_m8_v5",
+                    };
+                    agx_compile_opts o;
+                    o.defines.push_back(std::string("RTR_MAX_M=") + std::to_string(k_rtr_max_m[rtr_idx]));
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_router_gemm_top8_grp[rtr_idx] = agx_compiler_compile_glsl(ctx->compiler, k_rtr_names[rtr_idx],
+                                                                                    k_glsl_router_gemm_top8_grp, o);
+                }
+                ok = st->k_router_gemm_top8_grp[rtr_idx] && agx_cdm_dispatch(stream, st->k_router_gemm_top8_grp[rtr_idx],
+                                                                             it.gx, it.gy, it.gz,
+                                                                             it.push, it.push_bytes, AGX_BARRIER_NONE);
+            } break;
+
+            case ITEM_SHEXP_GU_SILU: {
+                shexp_gu_silu_push spc{};
+                std::memcpy(&spc, it.push, sizeof(spc));
+                const uint32_t sm_idx = (spc.M >= 1u && spc.M <= 4u) ? (spc.M - 1u) : 4u;
+                if (!st->k_shexp_gu_silu[sm_idx] && ctx->compiler) {
+                    static const uint32_t k_sm_vals[5]  = { 1u, 2u, 3u, 4u, 8u };
+                    static const char *   k_sgu_names[5] = {
+                        "agx_ge_shexp_gu_silu_m1_v2",
+                        "agx_ge_shexp_gu_silu_m2_v2",
+                        "agx_ge_shexp_gu_silu_m3_v2",
+                        "agx_ge_shexp_gu_silu_m4_v2",
+                        "agx_ge_shexp_gu_silu_m8_v2",
+                    };
+                    agx_compile_opts o;
+                    o.defines.push_back(std::string("SHEXP_M=") + std::to_string(k_sm_vals[sm_idx]));
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_shexp_gu_silu[sm_idx] = agx_compiler_compile_glsl(ctx->compiler, k_sgu_names[sm_idx], k_glsl_shexp_gu_silu, o);
+                }
+                ok = st->k_shexp_gu_silu[sm_idx] && agx_cdm_dispatch(stream, st->k_shexp_gu_silu[sm_idx], it.gx, it.gy, it.gz,
+                                                                     it.push, it.push_bytes, AGX_BARRIER_NONE);
+            } break;
+
+            case ITEM_SHEXP_DOWN_GATED: {
+                shexp_down_gated_push dpc{};
+                std::memcpy(&dpc, it.push, sizeof(dpc));
+                const uint32_t sm_idx = (dpc.M >= 1u && dpc.M <= 4u) ? (dpc.M - 1u) : 4u;
+                if (!st->k_shexp_down_gated[sm_idx] && ctx->compiler) {
+                    static const uint32_t k_sm_vals[5]   = { 1u, 2u, 3u, 4u, 8u };
+                    static const char *   k_sdn_names[5] = {
+                        "agx_ge_shexp_down_gated_m1_v2",
+                        "agx_ge_shexp_down_gated_m2_v2",
+                        "agx_ge_shexp_down_gated_m3_v2",
+                        "agx_ge_shexp_down_gated_m4_v2",
+                        "agx_ge_shexp_down_gated_m8_v2",
+                    };
+                    agx_compile_opts o;
+                    o.defines.push_back(std::string("SHEXP_M=") + std::to_string(k_sm_vals[sm_idx]));
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_shexp_down_gated[sm_idx] = agx_compiler_compile_glsl(ctx->compiler, k_sdn_names[sm_idx], k_glsl_shexp_down_gated, o);
+                }
+                ok = st->k_shexp_down_gated[sm_idx] && agx_cdm_dispatch(stream, st->k_shexp_down_gated[sm_idx], it.gx, it.gy, it.gz,
+                                                                        it.push, it.push_bytes, AGX_BARRIER_NONE);
+            } break;
+
+            case ITEM_QSA_PREP:
+                if (!st->k_qsa_prep && ctx->compiler) {
+                    agx_compile_opts o;
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_qsa_prep = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_qsa_prep", k_glsl_qsa_prep, o);
+                }
+                ok = st->k_qsa_prep && agx_cdm_dispatch(stream, st->k_qsa_prep, it.gx, it.gy, it.gz,
+                                                        it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
+            case ITEM_GATED_DELTA_NET:
+                if (!st->k_gated_delta_net && ctx->compiler) {
+                    agx_compile_opts o;
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_gated_delta_net = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_gated_delta_net", k_glsl_gated_delta_net, o);
+                }
+                ok = st->k_gated_delta_net && agx_cdm_dispatch(stream, st->k_gated_delta_net, it.gx, it.gy, it.gz,
+                                                               it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
+            case ITEM_GDN_S128: {
+                gdn_s128_push gpc{};
+                std::memcpy(&gpc, it.push, sizeof(gpc));
+                const bool use_m1 = (gpc.n_tokens == 1u) && ((gpc.flags_pack & (1u << 18u)) == 0u);
+                const uint32_t gdn_mode = use_m1 ? 0u : 1u;
+                if (!st->k_gdn_s128_norm_gated[gdn_mode] && ctx->compiler) {
+                    static const char * k_gdn_names[2] = {
+                        "agx_ge_gdn_s128_m1_v4",
+                        "agx_ge_gdn_s128_mn_v5",
+                    };
+                    agx_compile_opts o;
+                    o.defines.push_back(std::string("GDN_MODE=") + std::to_string(gdn_mode));
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_gdn_s128_norm_gated[gdn_mode] = agx_compiler_compile_glsl(ctx->compiler, k_gdn_names[gdn_mode], k_glsl_gdn_s128_norm_gated, o);
+                }
+                ok = st->k_gdn_s128_norm_gated[gdn_mode] && agx_cdm_dispatch(stream, st->k_gdn_s128_norm_gated[gdn_mode], it.gx, it.gy, it.gz,
+                                                                             it.push, it.push_bytes, AGX_BARRIER_NONE);
+            } break;
+
+            case ITEM_GDN_CONV_PREP:
+                if (!st->k_gdn_conv_prep && ctx->compiler) {
+                    agx_compile_opts o;
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_gdn_conv_prep = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_gdn_conv_prep", k_glsl_gdn_conv_prep, o);
+                }
+                ok = st->k_gdn_conv_prep && agx_cdm_dispatch(stream, st->k_gdn_conv_prep, it.gx, it.gy, it.gz,
+                                                             it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
+            case ITEM_GDN_WY: {
+                if (!st->k_gdn_wy[0] && ctx->compiler) {
+                    agx_compile_opts o0;
+                    o0.defines.push_back("PASS_STAGE=0");
+                    o0.push_constant_bytes = sizeof(gdn_wy_push);
+                    o0.is_hot_kernel       = true;
+                    o0.strict_zero_spill   = false;
+                    st->k_gdn_wy[0] = agx_compiler_compile_file(ctx->compiler, "agx_ge_gdn_wy_s0", "gdn_wy_chunk.comp", o0);
+                }
+                if (!st->k_gdn_wy[1] && ctx->compiler) {
+                    agx_compile_opts o1;
+                    o1.defines.push_back("PASS_STAGE=1");
+                    o1.push_constant_bytes = sizeof(gdn_wy_push);
+                    o1.is_hot_kernel       = true;
+                    o1.strict_zero_spill   = false;
+                    st->k_gdn_wy[1] = agx_compiler_compile_file(ctx->compiler, "agx_ge_gdn_wy_s1", "gdn_wy_chunk.comp", o1);
+                }
+                ok = st->k_gdn_wy[0] && st->k_gdn_wy[1] &&
+                     agx_cdm_dispatch(stream, st->k_gdn_wy[0], it.gx, it.gy, it.gz,
+                                      it.push, it.push_bytes, AGX_BARRIER_STRONG_USC) &&
+                     agx_cdm_dispatch(stream, st->k_gdn_wy[1], it.gy, it.gz, 1u,
+                                      it.push, it.push_bytes, AGX_BARRIER_NONE);
+            } break;
+
+            case ITEM_QSA_INDEX_SELECT:
+                if (!st->k_qsa_index_select && ctx->compiler) {
+                    agx_compile_opts o;
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_qsa_index_select = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_qsa_index_select", k_glsl_qsa_index_select, o);
+                }
+                ok = st->k_qsa_index_select && agx_cdm_dispatch(stream, st->k_qsa_index_select, it.gx, it.gy, it.gz,
+                                                                it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
+            case ITEM_FA_D256_SPARSE: {
+                if (!ctx->kv_hybrid_state) {
+                    agx_kv_hybrid_config kcfg;
+                    kcfg.n_slots = 48;
+                    kcfg.max_full_tokens = 4096;
+                    ctx->kv_hybrid_state = agx_kv_hybrid_create(ctx->drm, ctx->compiler, kcfg);
+                    if (!ctx->kv_hybrid_state) return GGML_STATUS_FAILED;
+                }
+                extern bool agx_kv_hybrid_dispatch_fa_d256_sparse_mma(
+                    agx_kv_hybrid_pool *, agx_cdm_stream *, const struct ggml_tensor *,
+                    const agx_ggml_flash_attn_epi *, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, agx_barrier_mode);
+                const uint32_t idx_nb1    = it.u1 >> 1u;
+                const uint32_t idx_is_u16 = it.u1 & 1u;
+                const uint32_t n_tok_b    = (uint32_t) it.node->src[0]->ne[1];
+                ok = agx_kv_hybrid_dispatch_fa_d256_sparse_mma(
+                    static_cast<agx_kv_hybrid_pool *>(ctx->kv_hybrid_state),
+                    stream, it.node, &it.fa_epi,
+                    it.va0, it.u0, idx_nb1, 0u, idx_nb1 * n_tok_b, idx_is_u16, AGX_BARRIER_NONE);
+            } break;
+
+            case ITEM_LIGHTNING_INDEXER:
+                if (it.u0 != 0u) {
+                    if (!st->k_lightning_indexer_mma && ctx->compiler) {
+                        agx_compile_opts o;
+                        o.is_hot_kernel = true;
+                        o.strict_zero_spill = false;
+                        st->k_lightning_indexer_mma = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_lightning_indexer_mma", k_glsl_lightning_indexer_mma, o);
+                    }
+                    ok = st->k_lightning_indexer_mma && agx_cdm_dispatch(stream, st->k_lightning_indexer_mma, it.gx, it.gy, it.gz,
+                                                                         it.push, it.push_bytes, AGX_BARRIER_NONE);
+                } else {
+                    if (!st->k_lightning_indexer && ctx->compiler) {
+                        agx_compile_opts o;
+                        o.is_hot_kernel = true;
+                        o.strict_zero_spill = false;
+                        st->k_lightning_indexer = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_lightning_indexer", k_glsl_lightning_indexer, o);
+                    }
+                    ok = st->k_lightning_indexer && agx_cdm_dispatch(stream, st->k_lightning_indexer, it.gx, it.gy, it.gz,
+                                                                     it.push, it.push_bytes, AGX_BARRIER_NONE);
+                }
+                break;
+
+            case ITEM_TOP_K_MASK:
+                if (!st->k_top_k_mask && ctx->compiler) {
+                    agx_compile_opts o;
+                    o.is_hot_kernel = true;
+                    o.strict_zero_spill = false;
+                    st->k_top_k_mask = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_top_k_mask", k_glsl_top_k_mask, o);
+                }
+                ok = st->k_top_k_mask && agx_cdm_dispatch(stream, st->k_top_k_mask, it.gx, it.gy, it.gz,
+                                                          it.push, it.push_bytes, AGX_BARRIER_NONE);
+                break;
+
             case ITEM_MIX_ATTN: {
                 mix_attn_push mpc{};
                 std::memcpy(&mpc, it.push, sizeof(mpc));
@@ -7178,8 +11574,20 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 break;
 
             case ITEM_ROUTER_TOPK:
-                ok = agx_cdm_dispatch(stream, st->k_router_topk_norm, it.gx, it.gy, it.gz,
-                                      it.push, it.push_bytes, AGX_BARRIER_NONE);
+                if (it.alias_flags & 1u) {
+                    router_topk_norm_push rpc{};
+                    std::memcpy(&rpc, it.push, sizeof(rpc));
+                    const uint64_t orig_w_va = rpc.w_dst_va;
+                    rpc.w_dst_va = st->alias_tmp_bo->gpu_va;
+                    ok = agx_cdm_dispatch(stream, st->k_router_topk_norm, it.gx, it.gy, it.gz,
+                                          &rpc, sizeof(rpc), AGX_BARRIER_STRONG_USC);
+                    if (ok) {
+                        ok = emit_f32_copy(st->alias_tmp_bo->gpu_va, orig_w_va, it.alias_floats0, AGX_BARRIER_NONE);
+                    }
+                } else {
+                    ok = agx_cdm_dispatch(stream, st->k_router_topk_norm, it.gx, it.gy, it.gz,
+                                          it.push, it.push_bytes, AGX_BARRIER_NONE);
+                }
                 break;
 
             case ITEM_REL_SAVE_TMP:
@@ -7252,7 +11660,34 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                 agx_moe_stage_args ma = it.moe_args;
                 const bool pre_x_f16   = (it.u0 & 1u) != 0u;
                 const bool skip_reduce = (it.u0 & 2u) != 0u;
-                if (it.alias_flags != 0u) {
+                const bool conc_shexp  = (it.u0 & 4u) != 0u;
+                ok = true;
+                if (conc_shexp) {
+                    shexp_down_gated_push dpc{};
+                    std::memcpy(&dpc, it.push, sizeof(dpc));
+                    const uint32_t sm_idx = (dpc.M >= 1u && dpc.M <= 4u) ? (dpc.M - 1u) : 4u;
+                    if (!st->k_shexp_down_gated[sm_idx] && ctx->compiler) {
+                        static const uint32_t k_sm_vals[5]   = { 1u, 2u, 3u, 4u, 8u };
+                        static const char *   k_sdn_names[5] = {
+                            "agx_ge_shexp_down_gated_m1_v2",
+                            "agx_ge_shexp_down_gated_m2_v2",
+                            "agx_ge_shexp_down_gated_m3_v2",
+                            "agx_ge_shexp_down_gated_m4_v2",
+                            "agx_ge_shexp_down_gated_m8_v2",
+                        };
+                        agx_compile_opts o;
+                        o.defines.push_back(std::string("SHEXP_M=") + std::to_string(k_sm_vals[sm_idx]));
+                        o.is_hot_kernel = true;
+                        o.strict_zero_spill = false;
+                        st->k_shexp_down_gated[sm_idx] = agx_compiler_compile_glsl(ctx->compiler, k_sdn_names[sm_idx], k_glsl_shexp_down_gated, o);
+                    }
+                    // Launched AGX_BARRIER_NONE right before MoE Stage 5 -> overlaps 100% with Stage 5;
+                    // MoE's internal Stage 5->6 STRONG_USC guarantees res_va is visible before Stage 6/k_red!
+                    ok = st->k_shexp_down_gated[sm_idx] &&
+                         agx_cdm_dispatch(stream, st->k_shexp_down_gated[sm_idx], (dpc.N_out + 7u) / 8u, 1u, 1u,
+                                          &dpc, sizeof(dpc), AGX_BARRIER_NONE);
+                }
+                if (ok && it.alias_flags != 0u) {
                     const uint64_t final_out_va = ma.moe_out_va;
                     ma.moe_out_va = st->alias_tmp_bo->gpu_va;
                     ok = (pre_x_f16 || skip_reduce)
@@ -7261,7 +11696,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     if (ok) {
                         ok = emit_f32_copy(st->alias_tmp_bo->gpu_va, final_out_va, it.alias_floats0, AGX_BARRIER_NONE);
                     }
-                } else {
+                } else if (ok) {
                     ok = (pre_x_f16 || skip_reduce)
                         ? agx_moe_dispatch_fused_prefill_opt(mr, stream, ma, pre_x_f16, skip_reduce, AGX_BARRIER_NONE)
                         : agx_moe_dispatch_fused_situ_down(mr, stream, ma, AGX_BARRIER_NONE);
@@ -7376,7 +11811,13 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         else if   (node->op == GGML_OP_SIN)  { pc.op_kind = 5u; }
                         else if   (node->op == GGML_OP_COS)  { pc.op_kind = 6u; }
                         else if   (node->op == GGML_OP_FILL) {
-                            pc.op_kind = 7u;
+                            if (node->type == GGML_TYPE_F16) {
+                                pc.op_kind = 9u;
+                                pc.nb0 = (uint32_t) (node->nb[0] / 2); pc.nb1 = (uint32_t) (node->nb[1] / 2);
+                                pc.nb2 = (uint32_t) (node->nb[2] / 2); pc.nb3 = (uint32_t) (node->nb[3] / 2);
+                            } else {
+                                pc.op_kind = 7u;
+                            }
                             std::memcpy(&pc.p0, node->op_params, sizeof(float));
                         } else if (node->op == GGML_OP_ARANGE) {
                             pc.op_kind = 8u;
@@ -7430,6 +11871,35 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                     case GGML_OP_CUMSUM:
                     case GGML_OP_ARGMAX: {
                         const auto * a = node->src[0];
+                        const uint32_t n_rows = (uint32_t) (a->ne[1] * a->ne[2] * a->ne[3]);
+                        if (node->op == GGML_OP_ARGMAX && a->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(a) && ggml_is_contiguous(node) &&
+                            a->ne[0] >= 4096 && n_rows >= 1u && n_rows <= 16u) {
+                            if (!st->k_topk_argmax_par && ctx->compiler) {
+                                agx_compile_opts o;
+                                o.is_hot_kernel = true;
+                                o.strict_zero_spill = false;
+                                st->k_topk_argmax_par = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_topk_argmax_par_v1", k_glsl_topk_argmax_par, o);
+                            }
+                            if (!st->topk_par_bo) {
+                                st->topk_par_bo = agx_bo_alloc(ctx->drm, 128u * 1024u, AGX_BO_SLC_PIN | AGX_BO_ZERO, "ge-topk-par");
+                            }
+                            if (st->k_topk_argmax_par && st->topk_par_bo) {
+                                topk_argmax_par_push tpc{};
+                                tpc.src_va     = agx_tensor_gpu_va(a);
+                                tpc.dst_va     = agx_tensor_gpu_va(node);
+                                tpc.cnt_va     = st->topk_par_bo->gpu_va;
+                                tpc.tmp_val_va = st->topk_par_bo->gpu_va + 4096ull;
+                                tpc.tmp_idx_va = st->topk_par_bo->gpu_va + 4096ull + 32768ull;
+                                tpc.ne0        = (uint32_t) a->ne[0];
+                                tpc.k_out      = 1u;
+                                tpc.n_rows     = n_rows;
+                                tpc.n_chunks   = 32u;
+                                ok = agx_cdm_dispatch(stream, st->k_topk_argmax_par, tpc.n_chunks, n_rows, 1u,
+                                                      &tpc, sizeof(tpc), AGX_BARRIER_NONE);
+                                break;
+                            }
+                        }
                         row_reduce_push pc{};
                         pc.a_va = agx_tensor_gpu_va(a);
                         pc.d_va = agx_tensor_gpu_va(node);
@@ -7455,7 +11925,6 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                                      (node->op == GGML_OP_MEAN)     ? 4u :
                                      (node->op == GGML_OP_CUMSUM)   ? 5u : 6u;
                         pc.nb00 = 1u;
-                        const uint32_t n_rows = pc.ne1 * pc.ne2 * pc.ne3;
                         ok = agx_cdm_dispatch(stream, st->k_row_reduce, n_rows, 1, 1,
                                               &pc, sizeof(pc), AGX_BARRIER_NONE);
                     } break;
@@ -7496,10 +11965,18 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         pc.dst_va = agx_tensor_gpu_va(node);
                         pc.ne0    = (uint32_t) node->ne[0]; pc.ne1 = (uint32_t) node->ne[1];
                         pc.ne2    = (uint32_t) node->ne[2]; pc.ne3 = (uint32_t) node->ne[3];
-                        pc.wtype  = (s->type == GGML_TYPE_I32) ? 5u : agx_inkling2_tensor_wtype(s, &rb);
+                        pc.wtype  = (s->type == GGML_TYPE_I32)  ? 5u :
+                                    (s->type == GGML_TYPE_Q4_0) ? 6u :
+                                    (s->type == GGML_TYPE_Q4_K) ? 7u :
+                                    agx_inkling2_tensor_wtype(s, &rb);
                         pc.s_nb1  = (pc.wtype == AGX_WTYPE_Q8_0_8BLK) ? rb : (uint32_t) s->nb[1];
-                        pc.s_nb2  = (uint32_t) s->nb[2];
-                        pc.s_nb3  = (uint32_t) s->nb[3];
+                        const uint32_t rep_s2 = (pc.wtype == AGX_WTYPE_Q8_0_8BLK)
+                            ? (uint32_t) agx_repack_slice_stride(s->type, s->ne[0], s->ne[1])
+                            : (uint32_t) s->nb[2];
+                        pc.s_nb2  = rep_s2;
+                        pc.s_nb3  = (pc.wtype == AGX_WTYPE_Q8_0_8BLK)
+                            ? (uint32_t) ((uint64_t) rep_s2 * (uint64_t) s->ne[2])
+                            : (uint32_t) s->nb[3];
                         pc.i_nb0  = (uint32_t) ids->nb[0]; pc.i_nb1 = (uint32_t) ids->nb[1]; pc.i_nb2 = (uint32_t) ids->nb[2];
                         pc.d_nb1  = (uint32_t) node->nb[1]; pc.d_nb2 = (uint32_t) node->nb[2]; pc.d_nb3 = (uint32_t) node->nb[3];
                         ok = agx_cdm_dispatch(stream, st->k_get_rows, (pc.ne0 + 255u) / 256u, pc.ne1, pc.ne2 * pc.ne3,
@@ -7519,6 +11996,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         pc.i_nb0      = (uint32_t) ids->nb[0]; pc.i_nb1 = (uint32_t) ids->nb[1]; pc.i_nb2 = (uint32_t) ids->nb[2];
                         pc.i_ne1      = (uint32_t) ids->ne[1]; pc.i_ne2 = (uint32_t) ids->ne[2];
                         pc.d_nb1      = (uint32_t) node->nb[1]; pc.d_nb2 = (uint32_t) node->nb[2]; pc.d_nb3 = (uint32_t) node->nb[3];
+                        pc.d_ne1      = (uint32_t) node->ne[1];
                         pc.ids_is_i64 = (ids->type == GGML_TYPE_I64) ? 1u : 0u;
                         const bool sr_vec4_ok = (node->type == GGML_TYPE_F32 &&
                                                  (pc.ne0 & 3u) == 0u &&
@@ -7645,23 +12123,432 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                         pc.theta_scale = std::pow(freq_base, -2.0f / (float) pc.n_dims);
                         pc.freq_scale  = freq_scale;
                         pc.attn_factor = attn_factor;
+                        pc.n_offs      = (uint32_t) ggml_get_op_params_i32(node, 15);
+                        pc.sec0        = (uint32_t) ggml_get_op_params_i32(node, 11);
+                        pc.sec1        = (uint32_t) ggml_get_op_params_i32(node, 12);
+                        pc.sec2        = (uint32_t) ggml_get_op_params_i32(node, 13);
+                        pc.sec3        = (uint32_t) ggml_get_op_params_i32(node, 14);
                         ok = agx_cdm_dispatch(stream, st->k_rope,
                                               ((pc.ne0 >> 1u) + 63u) / 64u, pc.ne1, pc.ne2 * pc.ne3,
                                               &pc, sizeof(pc), AGX_BARRIER_NONE);
                     } break;
 
+                    case GGML_OP_IM2COL: {
+                        if (!st->k_im2col && ctx->compiler) {
+                            agx_compile_opts o;
+                            o.is_hot_kernel     = true;
+                            o.strict_zero_spill = false;
+                            st->k_im2col = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_im2col", k_glsl_im2col, o);
+                        }
+                        if (!st->k_im2col) { ok = false; break; }
+                        const auto * s0 = node->src[0];
+                        const auto * s1 = node->src[1];
+                        const int32_t s_0  = ggml_get_op_params_i32(node, 0);
+                        const int32_t s_1  = ggml_get_op_params_i32(node, 1);
+                        const int32_t p_0  = ggml_get_op_params_i32(node, 2);
+                        const int32_t p_1  = ggml_get_op_params_i32(node, 3);
+                        const int32_t d_0  = ggml_get_op_params_i32(node, 4);
+                        const int32_t d_1  = ggml_get_op_params_i32(node, 5);
+                        const bool   is_2d = ggml_get_op_params_i32(node, 6) == 1;
+                        const size_t elem_B = ggml_type_size(s1->type);
+
+                        im2col_push pc{};
+                        pc.src_va     = agx_tensor_gpu_va(s1);
+                        pc.dst_va     = agx_tensor_gpu_va(node);
+                        pc.IW         = (uint32_t) s1->ne[0];
+                        pc.IH         = (uint32_t) (is_2d ? s1->ne[1] : 1);
+                        pc.IC         = (uint32_t) (is_2d ? s1->ne[2] : s1->ne[1]);
+                        pc.N          = (uint32_t) (is_2d ? s1->ne[3] : s1->ne[2]);
+                        pc.KW         = (uint32_t) s0->ne[0];
+                        pc.KH         = (uint32_t) (is_2d ? s0->ne[1] : 1);
+                        pc.OW         = (uint32_t) node->ne[1];
+                        pc.OH         = (uint32_t) (is_2d ? node->ne[2] : 1);
+                        pc.s0         = s_0; pc.s1 = s_1;
+                        pc.p0         = p_0; pc.p1 = p_1;
+                        pc.d0         = d_0; pc.d1 = d_1;
+                        pc.s_nb_h     = (uint32_t) (is_2d ? (s1->nb[1] / elem_B) : (size_t) pc.IW);
+                        pc.s_nb_ic    = (uint32_t) ((is_2d ? s1->nb[2] : s1->nb[1]) / elem_B);
+                        pc.s_nb_n     = (uint32_t) ((is_2d ? s1->nb[3] : s1->nb[2]) / elem_B);
+                        pc.col_len    = pc.IC * pc.KH * pc.KW;
+                        pc.src_is_f16 = (s1->type == GGML_TYPE_F16) ? 1u : 0u;
+                        pc.dst_is_f16 = (node->type == GGML_TYPE_F16) ? 1u : 0u;
+                        const uint32_t n_pos = pc.OH * pc.OW;
+                        if (pc.col_len == 0u || n_pos == 0u || pc.N == 0u) {
+                            ok = true;
+                        } else {
+                            const uint32_t gx = (pc.col_len + 255u) / 256u;
+                            const uint32_t gy = std::min<uint32_t>(n_pos, 65535u);
+                            pc.gy_stride = gy;
+                            ok = agx_cdm_dispatch(stream, st->k_im2col, gx, gy, pc.N,
+                                                  &pc, sizeof(pc), AGX_BARRIER_NONE);
+                        }
+                    } break;
+
+                    case GGML_OP_UPSCALE: {
+                        if (!st->k_upscale && ctx->compiler) {
+                            agx_compile_opts o;
+                            o.is_hot_kernel     = true;
+                            o.strict_zero_spill = false;
+                            st->k_upscale = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_upscale", k_glsl_upscale, o);
+                        }
+                        if (!st->k_upscale) { ok = false; break; }
+                        const auto * s0 = node->src[0];
+                        const int32_t mf = ggml_get_op_params_i32(node, 0);
+                        float sf0 = (float) node->ne[0] / (float) s0->ne[0];
+                        float sf1 = (float) node->ne[1] / (float) s0->ne[1];
+                        float sf2 = (float) node->ne[2] / (float) s0->ne[2];
+                        float sf3 = (float) node->ne[3] / (float) s0->ne[3];
+                        float pixel_offset = 0.5f;
+                        if (mf & GGML_SCALE_FLAG_ALIGN_CORNERS) {
+                            pixel_offset = 0.0f;
+                            if (node->ne[0] > 1 && s0->ne[0] > 1) sf0 = (float) (node->ne[0] - 1) / (float) (s0->ne[0] - 1);
+                            if (node->ne[1] > 1 && s0->ne[1] > 1) sf1 = (float) (node->ne[1] - 1) / (float) (s0->ne[1] - 1);
+                        }
+                        upscale_push pc{};
+                        pc.src_va       = agx_tensor_gpu_va(s0);
+                        pc.dst_va       = agx_tensor_gpu_va(node);
+                        pc.s_ne0        = (uint32_t) s0->ne[0];   pc.s_ne1 = (uint32_t) s0->ne[1];
+                        pc.s_ne2        = (uint32_t) s0->ne[2];   pc.s_ne3 = (uint32_t) s0->ne[3];
+                        pc.d_ne0        = (uint32_t) node->ne[0]; pc.d_ne1 = (uint32_t) node->ne[1];
+                        pc.d_ne2        = (uint32_t) node->ne[2]; pc.d_ne3 = (uint32_t) node->ne[3];
+                        pc.s_nb0        = (uint32_t) (s0->nb[0] / 4);   pc.s_nb1 = (uint32_t) (s0->nb[1] / 4);
+                        pc.s_nb2        = (uint32_t) (s0->nb[2] / 4);   pc.s_nb3 = (uint32_t) (s0->nb[3] / 4);
+                        pc.d_nb0        = (uint32_t) (node->nb[0] / 4); pc.d_nb1 = (uint32_t) (node->nb[1] / 4);
+                        pc.d_nb2        = (uint32_t) (node->nb[2] / 4); pc.d_nb3 = (uint32_t) (node->nb[3] / 4);
+                        pc.sf0          = sf0; pc.sf1 = sf1; pc.sf2 = sf2; pc.sf3 = sf3;
+                        pc.pixel_offset = pixel_offset;
+                        pc.mode_flags   = (uint32_t) mf;
+                        const uint32_t plane = pc.d_ne0 * pc.d_ne1;
+                        if (plane == 0u || pc.d_ne2 == 0u || pc.d_ne3 == 0u) {
+                            ok = true;
+                        } else {
+                            const uint32_t gx = std::min<uint32_t>((plane + 255u) / 256u, 65535u);
+                            const uint32_t gy = std::min<uint32_t>(pc.d_ne2, 65535u);
+                            pc.gx_stride = gx * 256u;
+                            pc.gy_stride = gy;
+                            ok = agx_cdm_dispatch(stream, st->k_upscale, gx, gy, pc.d_ne3,
+                                                  &pc, sizeof(pc), AGX_BARRIER_NONE);
+                        }
+                    } break;
+
                     case GGML_OP_ARGSORT:
                     case GGML_OP_TOP_K: {
                         const auto * s = node->src[0];
-                        topk_argsort_push pc{};
-                        pc.src_va = agx_tensor_gpu_va(s);
-                        pc.dst_va = agx_tensor_gpu_va(node);
-                        pc.ne0    = (uint32_t) s->ne[0];
-                        pc.k_out  = (uint32_t) node->ne[0];
-                        pc.n_rows = (uint32_t) ggml_nrows(s);
-                        pc.desc   = (node->op == GGML_OP_TOP_K) ? 1u :
-                                    (ggml_get_op_params_i32(node, 0) == GGML_SORT_ORDER_DESC ? 1u : 0u);
-                        ok = agx_cdm_dispatch(stream, st->k_topk_argsort, pc.n_rows, 1, 1,
+                        const uint32_t n_rows = (uint32_t) ggml_nrows(s);
+                        if (node->op == GGML_OP_TOP_K && s->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(s) && ggml_is_contiguous(node) &&
+                            s->ne[0] >= 4096 && node->ne[0] >= 1 && node->ne[0] <= 32 &&
+                            n_rows >= 1u && n_rows <= 16u) {
+                            if (!st->k_topk_argmax_par && ctx->compiler) {
+                                agx_compile_opts o;
+                                o.is_hot_kernel = true;
+                                o.strict_zero_spill = false;
+                                st->k_topk_argmax_par = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_topk_argmax_par_v1", k_glsl_topk_argmax_par, o);
+                            }
+                            if (!st->topk_par_bo) {
+                                st->topk_par_bo = agx_bo_alloc(ctx->drm, 128u * 1024u, AGX_BO_SLC_PIN | AGX_BO_ZERO, "ge-topk-par");
+                            }
+                            if (st->k_topk_argmax_par && st->topk_par_bo) {
+                                topk_argmax_par_push tpc{};
+                                tpc.src_va     = agx_tensor_gpu_va(s);
+                                tpc.dst_va     = agx_tensor_gpu_va(node);
+                                tpc.cnt_va     = st->topk_par_bo->gpu_va;
+                                tpc.tmp_val_va = st->topk_par_bo->gpu_va + 4096ull;
+                                tpc.tmp_idx_va = st->topk_par_bo->gpu_va + 4096ull + 32768ull;
+                                tpc.ne0        = (uint32_t) s->ne[0];
+                                tpc.k_out      = (uint32_t) node->ne[0];
+                                tpc.n_rows     = n_rows;
+                                tpc.n_chunks   = (tpc.k_out == 1u) ? 32u : 16u;
+                                ok = agx_cdm_dispatch(stream, st->k_topk_argmax_par, tpc.n_chunks, n_rows, 1u,
+                                                      &tpc, sizeof(tpc), AGX_BARRIER_NONE);
+                                break;
+                            }
+                        }
+                        if (node->op == GGML_OP_TOP_K && node->ne[0] > 256) {
+                            if (!st->k_topk_radix && ctx->compiler) {
+                                agx_compile_opts o;
+                                o.is_hot_kernel = true;
+                                o.strict_zero_spill = false;
+                                st->k_topk_radix = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_topk_radix", k_glsl_topk_radix, o);
+                            }
+                            if (!st->k_topk_radix) { ok = false; break; }
+                            topk_radix_push pc{};
+                            pc.src_va = agx_tensor_gpu_va(s);
+                            pc.dst_va = agx_tensor_gpu_va(node);
+                            pc.ncols  = (uint32_t) s->ne[0];
+                            pc.k      = (uint32_t) node->ne[0];
+                            pc.nrows  = n_rows;
+                            ok = agx_cdm_dispatch(stream, st->k_topk_radix, pc.nrows, 1, 1,
+                                                  &pc, sizeof(pc), AGX_BARRIER_NONE);
+                        } else {
+                            topk_argsort_push pc{};
+                            pc.src_va = agx_tensor_gpu_va(s);
+                            pc.dst_va = agx_tensor_gpu_va(node);
+                            pc.ne0    = (uint32_t) s->ne[0];
+                            pc.k_out  = (uint32_t) node->ne[0];
+                            pc.n_rows = n_rows;
+                            pc.desc   = (node->op == GGML_OP_TOP_K) ? 1u :
+                                        (ggml_get_op_params_i32(node, 0) == GGML_SORT_ORDER_DESC ? 1u : 0u);
+                            ok = agx_cdm_dispatch(stream, st->k_topk_argsort, pc.n_rows, 1, 1,
+                                                  &pc, sizeof(pc), AGX_BARRIER_NONE);
+                        }
+                    } break;
+
+                    case GGML_OP_DSV4_HC_PRE: {
+                        if (!st->k_dsv4_hc_pre && ctx->compiler) {
+                            agx_compile_opts o;
+                            o.is_hot_kernel = true;
+                            o.strict_zero_spill = false;
+                            st->k_dsv4_hc_pre = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_dsv4_hc_pre", k_glsl_dsv4_hc_pre, o);
+                        }
+                        if (!st->k_dsv4_hc_pre) { ok = false; break; }
+                        const auto * x = node->src[0];
+                        const auto * w = node->src[1];
+                        dsv4_hc_pre_push pc{};
+                        pc.x_va     = agx_tensor_gpu_va(x);
+                        pc.w_va     = agx_tensor_gpu_va(w);
+                        pc.d_va     = agx_tensor_gpu_va(node);
+                        pc.n_embd   = (uint32_t) x->ne[0];
+                        pc.n_tokens = (uint32_t) x->ne[2];
+                        pc.nbx0     = (uint32_t) (x->nb[0] / 4);
+                        pc.nbx1     = (uint32_t) (x->nb[1] / 4);
+                        pc.nbx2     = (uint32_t) (x->nb[2] / 4);
+                        pc.nbw0     = (uint32_t) (w->nb[0] / 4);
+                        pc.nbw1     = (uint32_t) (w->nb[1] / 4);
+                        pc.nbw2     = (uint32_t) (w->nb[2] / 4);
+                        pc.nbd0     = (uint32_t) (node->nb[0] / 4);
+                        pc.nbd1     = (uint32_t) (node->nb[1] / 4);
+                        pc.scale    = ggml_get_op_params_f32(node, 0);
+                        pc.gated    = ggml_get_op_params_i32(node, 1) != 0 ? 1u : 0u;
+                        const bool v4_ok = (pc.nbx0 == 1u && pc.nbd0 == 1u) &&
+                                           ((pc.n_embd & 3u) == 0u) &&
+                                           ((pc.nbx1 & 3u) == 0u) && ((pc.nbx2 & 3u) == 0u) && ((pc.nbd1 & 3u) == 0u) &&
+                                           (((pc.x_va | pc.d_va) & 15ull) == 0ull) &&
+                                           (pc.gated == 0u || (pc.nbw0 == 1u && ((pc.nbw1 & 3u) == 0u) && ((pc.nbw2 & 3u) == 0u) && ((pc.w_va & 15ull) == 0ull)));
+                        if (v4_ok) pc.gated |= 2u;
+                        ok = agx_cdm_dispatch(stream, st->k_dsv4_hc_pre,
+                                              v4_ok ? (((pc.n_embd >> 2u) + 255u) / 256u) : ((pc.n_embd + 255u) / 256u),
+                                              pc.n_tokens, 1,
+                                              &pc, sizeof(pc), AGX_BARRIER_NONE);
+                    } break;
+
+                    case GGML_OP_DSV4_HC_POST: {
+                        if (!st->k_dsv4_hc_post && ctx->compiler) {
+                            agx_compile_opts o;
+                            o.is_hot_kernel = true;
+                            o.strict_zero_spill = false;
+                            st->k_dsv4_hc_post = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_dsv4_hc_post", k_glsl_dsv4_hc_post, o);
+                        }
+                        if (!st->k_dsv4_hc_post) { ok = false; break; }
+                        const auto * x = node->src[0];
+                        const auto * r = node->src[1];
+                        const auto * p = node->src[2];
+                        const auto * c = node->src[3];
+                        dsv4_hc_post_push pc{};
+                        pc.x_va     = agx_tensor_gpu_va(x);
+                        pc.r_va     = agx_tensor_gpu_va(r);
+                        pc.p_va     = agx_tensor_gpu_va(p);
+                        pc.c_va     = c ? agx_tensor_gpu_va(c) : 0ull;
+                        pc.d_va     = agx_tensor_gpu_va(node);
+                        pc.n_embd   = (uint32_t) x->ne[0];
+                        pc.n_tokens = (uint32_t) x->ne[1];
+                        pc.nbx0     = (uint32_t) (x->nb[0] / 4);
+                        pc.nbx1     = (uint32_t) (x->nb[1] / 4);
+                        pc.nbr0     = (uint32_t) (r->nb[0] / 4);
+                        pc.nbr1     = (uint32_t) (r->nb[1] / 4);
+                        pc.nbr2     = (uint32_t) (r->nb[2] / 4);
+                        pc.nbp0     = (uint32_t) (p->nb[0] / 4);
+                        pc.nbp1     = (uint32_t) (p->nb[1] / 4);
+                        if (c) {
+                            pc.nbc0 = (uint32_t) (c->nb[0] / 4);
+                            pc.nbc1 = (uint32_t) (c->nb[1] / 4);
+                            pc.nbc2 = (uint32_t) (c->nb[2] / 4);
+                        }
+                        pc.nbd0     = (uint32_t) (node->nb[0] / 4);
+                        pc.nbd1     = (uint32_t) (node->nb[1] / 4);
+                        pc.nbd2     = (uint32_t) (node->nb[2] / 4);
+                        const bool v4_ok = (pc.nbx0 == 1u && pc.nbr0 == 1u && pc.nbd0 == 1u) &&
+                                           ((pc.n_embd & 3u) == 0u) &&
+                                           ((pc.nbx1 & 3u) == 0u) && ((pc.nbr1 & 3u) == 0u) && ((pc.nbr2 & 3u) == 0u) &&
+                                           ((pc.nbd1 & 3u) == 0u) && ((pc.nbd2 & 3u) == 0u) &&
+                                           (((pc.x_va | pc.r_va | pc.d_va) & 15ull) == 0ull);
+                        if (v4_ok) pc.flags = 2u;
+                        ok = agx_cdm_dispatch(stream, st->k_dsv4_hc_post,
+                                              v4_ok ? (((pc.n_embd >> 2u) + 255u) / 256u) : ((pc.n_embd + 255u) / 256u),
+                                              pc.n_tokens, 1,
+                                              &pc, sizeof(pc), AGX_BARRIER_NONE);
+                    } break;
+
+                    case GGML_OP_GATED_DELTA_NET: {
+                        if (!st->k_gated_delta_net && ctx->compiler) {
+                            agx_compile_opts o;
+                            o.is_hot_kernel = true;
+                            o.strict_zero_spill = false;
+                            st->k_gated_delta_net = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_gated_delta_net", k_glsl_gated_delta_net, o);
+                        }
+                        if (!st->k_gated_delta_net) { ok = false; break; }
+                        const auto * sq   = node->src[0];
+                        const auto * sk   = node->src[1];
+                        const auto * sv   = node->src[2];
+                        const auto * sg   = node->src[3];
+                        const auto * sb   = node->src[4];
+                        const auto * ss   = node->src[5];
+                        const auto * spk  = node->src[6];
+                        const auto * spv  = node->src[7];
+                        const auto * spgb = node->src[8];
+                        const auto * snr  = node->src[9];
+                        gated_delta_net_push pc{};
+                        pc.q_va     = agx_tensor_gpu_va(sq);
+                        pc.k_va     = agx_tensor_gpu_va(sk);
+                        pc.v_va     = agx_tensor_gpu_va(sv);
+                        pc.g_va     = agx_tensor_gpu_va(sg);
+                        pc.beta_va  = agx_tensor_gpu_va(sb);
+                        pc.state_va = agx_tensor_gpu_va(ss);
+                        pc.dst_va   = agx_tensor_gpu_va(node);
+                        pc.pk_va    = spk  ? agx_tensor_gpu_va(spk)  : 0ull;
+                        pc.pv_va    = spv  ? agx_tensor_gpu_va(spv)  : 0ull;
+                        pc.pgb_va   = spgb ? agx_tensor_gpu_va(spgb) : 0ull;
+                        pc.nrep_va  = snr  ? agx_tensor_gpu_va(snr)  : 0ull;
+                        pc.S_v      = (uint32_t) sv->ne[0];
+                        pc.H        = (uint32_t) sv->ne[1];
+                        pc.n_tokens = (uint32_t) sv->ne[2];
+                        pc.n_seqs   = (uint32_t) sv->ne[3];
+                        pc.s_off    = pc.S_v * pc.H * pc.n_tokens * pc.n_seqs;
+                        pc.sq1      = (uint32_t) (sq->nb[1] / 4);
+                        pc.sq2      = (uint32_t) (sq->nb[2] / 4);
+                        pc.sq3      = (uint32_t) (sq->nb[3] / 4);
+                        pc.sk1      = (uint32_t) (sk->nb[1] / 4);
+                        pc.sk2      = (uint32_t) (sk->nb[2] / 4);
+                        pc.sk3      = (uint32_t) (sk->nb[3] / 4);
+                        pc.sv1      = (uint32_t) (sv->nb[1] / 4);
+                        pc.sv2      = (uint32_t) (sv->nb[2] / 4);
+                        pc.sv3      = (uint32_t) (sv->nb[3] / 4);
+                        pc.sb1      = (uint32_t) (sb->nb[1] / 4);
+                        pc.sb2      = (uint32_t) (sb->nb[2] / 4);
+                        pc.sb3      = (uint32_t) (sb->nb[3] / 4);
+                        pc.neq1     = (uint32_t) sq->ne[1];
+                        pc.rq3      = (uint32_t) (sv->ne[3] / sq->ne[3]);
+                        pc.scale    = 1.0f / std::sqrt((float) pc.S_v);
+                        const uint32_t k_v   = (uint32_t) ggml_get_op_params_i32(node, 0);
+                        const uint32_t kda_v = (sg->ne[0] == (int64_t) pc.S_v) ? 1u : 0u;
+                        const uint32_t rep_v = spk ? 1u : 0u;
+                        const uint32_t np_v  = spk ? (uint32_t) ggml_get_op_params_i32(node, 1) : 0u;
+                        const uint32_t kp_v  = (spk && ggml_get_op_params_i32(node, 2) != 0) ? 1u : 0u;
+                        pc.flags_pack = (k_v & 0xFFu) | ((np_v & 0xFFu) << 8u) |
+                                        (kp_v  ? (1u << 16u) : 0u) |
+                                        (kda_v ? (1u << 17u) : 0u) |
+                                        (rep_v ? (1u << 18u) : 0u);
+                        if (spk) {
+                            pc.spk1 = (uint32_t) (spk->nb[1]  / 4);
+                            pc.spk2 = (uint32_t) (spk->nb[2]  / 4);
+                            pc.spk3 = (uint32_t) (spk->nb[3]  / 4);
+                            pc.spv1 = (uint32_t) (spv->nb[1]  / 4);
+                            pc.spv2 = (uint32_t) (spv->nb[2]  / 4);
+                            pc.spv3 = (uint32_t) (spv->nb[3]  / 4);
+                            pc.spg1 = (uint32_t) (spgb->nb[1] / 4);
+                            pc.spg2 = (uint32_t) (spgb->nb[2] / 4);
+                            pc.spg3 = (uint32_t) (spgb->nb[3] / 4);
+                        }
+                        ok = agx_cdm_dispatch(stream, st->k_gated_delta_net,
+                                              pc.H, pc.n_seqs, pc.S_v / 4u,
+                                              &pc, sizeof(pc), AGX_BARRIER_NONE);
+                    } break;
+
+                    case GGML_OP_LIGHTNING_INDEXER: {
+                        if (!st->k_lightning_indexer && ctx->compiler) {
+                            agx_compile_opts o;
+                            o.is_hot_kernel = true;
+                            o.strict_zero_spill = false;
+                            st->k_lightning_indexer = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_lightning_indexer", k_glsl_lightning_indexer, o);
+                        }
+                        if (!st->k_lightning_indexer) { ok = false; break; }
+                        const auto * q = node->src[0];
+                        const auto * k = node->src[1];
+                        const auto * w = node->src[2];
+                        const auto * m = node->src[3];
+                        lightning_indexer_push pc{};
+                        pc.q_va     = agx_tensor_gpu_va(q);
+                        pc.k_va     = agx_tensor_gpu_va(k);
+                        pc.w_va     = agx_tensor_gpu_va(w);
+                        pc.m_va     = agx_tensor_gpu_va(m);
+                        pc.d_va     = agx_tensor_gpu_va(node);
+                        pc.n_kv     = (uint32_t) k->ne[2];
+                        pc.n_heads  = (uint32_t) q->ne[1];
+                        pc.n_tokens = (uint32_t) q->ne[2];
+                        pc.n_masks  = (uint32_t) m->ne[3];
+                        pc.q_nb1    = (uint32_t) (q->nb[1] / 4);
+                        pc.q_nb2    = (uint32_t) (q->nb[2] / 4);
+                        pc.q_nb3    = (uint32_t) (q->nb[3] / 4);
+                        pc.k_nb2    = (uint32_t) k->nb[2];
+                        pc.k_nb3    = (uint32_t) k->nb[3];
+                        pc.w_nb1    = (uint32_t) (w->nb[1] / 4);
+                        pc.w_nb3    = (uint32_t) (w->nb[3] / 4);
+                        pc.m_nb1    = (uint32_t) (m->nb[1] / 2);
+                        pc.m_nb3    = (uint32_t) (m->nb[3] / 2);
+                        pc.d_nb1    = (uint32_t) (node->nb[1] / 4);
+                        pc.d_nb3    = (uint32_t) (node->nb[3] / 4);
+                        pc.k_type   = (k->type == GGML_TYPE_F32)  ? 0u :
+                                      (k->type == GGML_TYPE_F16)  ? 1u :
+                                      (k->type == GGML_TYPE_BF16) ? 2u : 3u;
+                        if ((w5_mask & 2u) != 0u && pc.n_tokens >= 16u) {
+                            if (!st->k_lightning_indexer_mma && ctx->compiler) {
+                                agx_compile_opts o;
+                                o.is_hot_kernel = true;
+                                o.strict_zero_spill = false;
+                                st->k_lightning_indexer_mma = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_lightning_indexer_mma", k_glsl_lightning_indexer_mma, o);
+                            }
+                            ok = st->k_lightning_indexer_mma &&
+                                 agx_cdm_dispatch(stream, st->k_lightning_indexer_mma,
+                                                  (pc.n_kv + 31u) / 32u, (pc.n_tokens + 15u) / 16u, (uint32_t) q->ne[3],
+                                                  &pc, sizeof(pc), AGX_BARRIER_NONE);
+                        } else {
+                            ok = agx_cdm_dispatch(stream, st->k_lightning_indexer,
+                                                  (pc.n_kv + 63u) / 64u, (pc.n_tokens + 7u) / 8u, (uint32_t) q->ne[3],
+                                                  &pc, sizeof(pc), AGX_BARRIER_NONE);
+                        }
+                    } break;
+
+                    case GGML_OP_TOP_K_MASK: {
+                        if (!st->k_top_k_mask && ctx->compiler) {
+                            agx_compile_opts o;
+                            o.is_hot_kernel = true;
+                            o.strict_zero_spill = false;
+                            st->k_top_k_mask = agx_compiler_compile_glsl(ctx->compiler, "agx_ge_top_k_mask", k_glsl_top_k_mask, o);
+                        }
+                        if (!st->k_top_k_mask) { ok = false; break; }
+                        const auto * m = node->src[0];
+                        const auto * k = node->src[1];
+                        const auto * s = node->src[2];
+                        const auto * b = node->src[3];
+                        const auto * e = node->src[4];
+                        const size_t esz = ggml_type_size(node->type);
+                        top_k_mask_push pc{};
+                        pc.m_va      = agx_tensor_gpu_va(m);
+                        pc.k_va      = agx_tensor_gpu_va(k);
+                        pc.s_va      = s ? agx_tensor_gpu_va(s) : 0ull;
+                        pc.b_va      = b ? agx_tensor_gpu_va(b) : 0ull;
+                        pc.e_va      = e ? agx_tensor_gpu_va(e) : 0ull;
+                        pc.d_va      = agx_tensor_gpu_va(node);
+                        pc.n_kv      = (uint32_t) m->ne[0];
+                        pc.n_top     = (uint32_t) k->ne[0];
+                        pc.n_pick    = (uint32_t) (b ? b->ne[1] : (s ? s->ne[0] : m->ne[0]));
+                        pc.n_blk     = b ? (uint32_t) b->ne[0] : 0u;
+                        pc.n_extra   = e ? (uint32_t) e->ne[0] : 0u;
+                        pc.has_score = s ? 1u : 0u;
+                        pc.dst_f16   = (node->type == GGML_TYPE_F16) ? 1u : 0u;
+                        pc.ne1       = (uint32_t) node->ne[1];
+                        pc.ne2       = (uint32_t) node->ne[2];
+                        pc.m1        = (uint32_t) m->ne[1];
+                        pc.m2        = (uint32_t) m->ne[2];
+                        pc.m3        = (uint32_t) m->ne[3];
+                        pc.nbm1      = (uint32_t) (m->nb[1] / esz);
+                        pc.nbm2      = (uint32_t) (m->nb[2] / esz);
+                        pc.nbm3      = (uint32_t) (m->nb[3] / esz);
+                        pc.nbd1      = (uint32_t) (node->nb[1] / esz);
+                        pc.nbd2      = (uint32_t) (node->nb[2] / esz);
+                        pc.nbd3      = (uint32_t) (node->nb[3] / esz);
+                        ok = agx_cdm_dispatch(stream, st->k_top_k_mask,
+                                              (uint32_t) node->ne[1], (uint32_t) node->ne[2], (uint32_t) node->ne[3],
                                               &pc, sizeof(pc), AGX_BARRIER_NONE);
                     } break;
 
@@ -7876,7 +12763,7 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
         const uint64_t d_sub   = cdm_after.submits             - cdm_before.submits;
         std::fprintf(stderr,
                      "[ggml-agx STATS] nodes=%d exec=%zu items=%zu waves=%u wave_sched=%d dispatches=%llu submits=%llu usc_bar=%llu wfi_bar=%llu elided=%llu "
-                     "cpu_enc=%.2fms gpu=%.2fms fusions(prep=%llu sconv=%llu rel=%llu rtr=%llu cont=%llu rms=%llu situ=%llu ctrl=%llu mix=%llu moe=%llu wsum=%llu ssm=%llu mnorm=%llu clip=%llu sc=%llu addsc=%llu sigm=%llu sprep=%llu faepi=%llu mrms=%llu relb=%llu covlp=%llu redir=%llu cpipe=%llu cf2=%llu mrs=%llu mcx=%llu srb=%llu inlrel=%llu rsrb=%llu)\n",
+                     "cpu_enc=%.2fms gpu=%.2fms fusions(prep=%llu sconv=%llu rel=%llu rtr=%llu cont=%llu rms=%llu rmsg=%llu situ=%llu ctrl=%llu mix=%llu moe=%llu wsum=%llu ssm=%llu mnorm=%llu clip=%llu sc=%llu addsc=%llu sigm=%llu sigadd=%llu scsilu=%llu hcp=%llu gdnip=%llu gdngb=%llu gdncp=%llu gdnng=%llu qsaf=%llu sprep=%llu faepi=%llu mrms=%llu relb=%llu covlp=%llu redir=%llu cpipe=%llu cf2=%llu mrs=%llu mcx=%llu srb=%llu inlrel=%llu rsrb=%llu hcpn=%llu epss=%llu ephc=%llu rtrg=%llu rgrp=%llu shgu=%llu shdn=%llu mres=%llu qsap=%llu gdnwy=%llu limma=%llu qsas=%llu fasp=%llu)\n",
                      cgraph->n_nodes, n_exec, n_items, num_waves, (force_barrier || n_items <= 2u) ? 0 : 1,
                      (unsigned long long) d_disp, (unsigned long long) d_sub,
                      (unsigned long long) d_usc, (unsigned long long) g_wfi_bar, (unsigned long long) d_elide,
@@ -7884,20 +12771,29 @@ enum ggml_status agx_graph_compute(agx_backend_context * ctx, struct ggml_cgraph
                      (unsigned long long) g_prep_store, (unsigned long long) g_full_sconv,
                      (unsigned long long) g_rel_bias, (unsigned long long) g_router,
                      (unsigned long long) g_cont_abs,
-                     (unsigned long long) g_rms_mul, (unsigned long long) g_situ,
+                     (unsigned long long) g_rms_mul, (unsigned long long) g_rms_gated, (unsigned long long) g_situ,
                      (unsigned long long) g_ctrl, (unsigned long long) g_mix,
                      (unsigned long long) g_fused_moe,
                      (unsigned long long) g_moe_wsum, (unsigned long long) g_ssm_res,
                      (unsigned long long) g_moe_norm, (unsigned long long) g_l2_clip,
                      (unsigned long long) g_softcap, (unsigned long long) g_add_sc,
-                     (unsigned long long) g_sig_mul,
+                     (unsigned long long) g_sig_mul, (unsigned long long) g_sig_add,
+                     (unsigned long long) g_sc_silu, (unsigned long long) g_hc_post,
+                     (unsigned long long) g_gdn_ip, (unsigned long long) g_gdn_gb, (unsigned long long) g_gdn_cp,
+                     (unsigned long long) g_gdn_ng, (unsigned long long) g_qsa_f,
                      (unsigned long long) g_sprep, (unsigned long long) g_fa_epi,
                      (unsigned long long) g_mix_rms, (unsigned long long) g_rel_bskip,
                      (unsigned long long) g_ctrl_ovlp, (unsigned long long) g_redir,
                      (unsigned long long) g_ctrl_pipe, (unsigned long long) g_ctrl_f2,
                      (unsigned long long) g_moe_rsconv, (unsigned long long) g_moe_cvtx,
                      (unsigned long long) g_sr_batch,
-                     (unsigned long long) g_inl_rel, (unsigned long long) g_rs_rb);
+                     (unsigned long long) g_inl_rel, (unsigned long long) g_rs_rb,
+                     (unsigned long long) g_hcpn, (unsigned long long) g_ep_ss, (unsigned long long) g_ep_hc,
+                     (unsigned long long) g_rtr_g, (unsigned long long) g_rtr_grp,
+                     (unsigned long long) g_sh_gu, (unsigned long long) g_sh_dn,
+                     (unsigned long long) g_moe_res, (unsigned long long) g_qsa_p,
+                     (unsigned long long) g_gdn_wy, (unsigned long long) g_li_mma,
+                     (unsigned long long) g_qsa_sel, (unsigned long long) g_fa_sp);
     }
 
     st->stats.graphs_executed++;

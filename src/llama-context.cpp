@@ -19,9 +19,78 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+// Per-context AGX fast-path side-table (avoids modifying llama-context.h / llama.h).
+namespace {
+
+typedef bool (*agx_copy_tensor_bytes_async_pfn)(
+    ggml_backend_t             backend,
+    const struct ggml_tensor * src,
+    size_t                     src_offset,
+    struct ggml_tensor *       dst,
+    size_t                     dst_offset,
+    size_t                     n_bytes);
+
+struct agx_ctx_extra {
+    // h_nextn_dev async D2D copy metadata
+    ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
+    ggml_backend_t          h_nextn_backend = nullptr;
+    ggml_backend_event_t    ev_h_nextn_written = nullptr;
+    bool *                  ev_h_nextn_written_recorded_ptr = nullptr;
+    agx_copy_tensor_bytes_async_pfn copy_fn = nullptr;
+    bool                    copy_fn_resolved = false;
+
+    // batched GPU sampler logits metadata
+    bool                    skip_raw_logits_d2h = false;
+    bool                    skipped_d2h = false;
+    bool                    logits_already_reordered = false;
+    bool                    single_ubatch_outputs = false;
+    ggml_tensor *           t_logits = nullptr;
+    ggml_backend_t          logits_backend = nullptr;
+    float *                 logits_host_data = nullptr;
+    size_t                  logits_host_size = 0;
+    int64_t                 n_vocab = 0;
+    int32_t                 n_outputs = 0;
+    std::vector<int32_t>    batch_to_gpu_row;
+    std::vector<std::pair<uint32_t, uint32_t>> saved_output_swaps;
+
+    // small_graph_cache per-slot sequence/output key (build_sampling bakes active output seq_ids into graph topology)
+    struct small_slot_key {
+        std::vector<llama_seq_id> output_seq_ids;
+        std::vector<llama_seq_id> seq_id_unq;
+        bool operator==(const small_slot_key & o) const {
+            return output_seq_ids == o.output_seq_ids && seq_id_unq == o.seq_id_unq;
+        }
+    };
+    std::unordered_map<const llm_graph_result *, small_slot_key> small_slot_keys;
+};
+
+static std::mutex g_agx_ctx_extra_mu;
+static std::unordered_map<const llama_context *, agx_ctx_extra> g_agx_ctx_extra;
+
+static agx_ctx_extra & agx_ctx_extra_get(const llama_context * ctx) {
+    std::lock_guard<std::mutex> lk(g_agx_ctx_extra_mu);
+    return g_agx_ctx_extra[ctx];
+}
+
+static void agx_ctx_extra_erase(const llama_context * ctx) {
+    std::lock_guard<std::mutex> lk(g_agx_ctx_extra_mu);
+    g_agx_ctx_extra.erase(ctx);
+}
+
+static bool agx_backend_is_agx_name(ggml_backend_t backend) {
+    if (!backend) {
+        return false;
+    }
+    const char * nm = ggml_backend_name(backend);
+    return nm && std::strncmp(nm, "AGX", 3) == 0;
+}
+
+} // namespace
 
 //
 // llama_context
@@ -642,6 +711,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    agx_ctx_extra_erase(this);
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -809,6 +879,7 @@ void llama_context::small_graph_cache_clear() {
         slot.allocated = false;
         slot.last_used = 0;
     }
+    agx_ctx_extra_get(this).small_slot_keys.clear();
     active_sched = nullptr;
 }
 
@@ -1587,6 +1658,13 @@ bool llama_context::h_nextn_dev_alloc() {
         ctx_h_nextn_dev.reset();
         ev_h_nextn_written_recorded = false;
         ev_h_nextn_read_recorded    = false;
+        auto & ex = agx_ctx_extra_get(this);
+        ex.h_nextn_dev_dev                 = nullptr;
+        ex.h_nextn_backend                 = nullptr;
+        ex.ev_h_nextn_written              = nullptr;
+        ex.ev_h_nextn_written_recorded_ptr = nullptr;
+        ex.copy_fn                         = nullptr;
+        ex.copy_fn_resolved                = false;
     };
 
     // __func__ inside the lambda would be "operator()"
@@ -1624,6 +1702,7 @@ bool llama_context::h_nextn_dev_alloc() {
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }
+    ggml_backend_buffer_clear(buf_h_nextn_dev.get(), 0);
 
     if (!ev_h_nextn_written) {
         ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
@@ -1635,6 +1714,16 @@ bool llama_context::h_nextn_dev_alloc() {
 
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
             ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
+
+    {
+        auto & ex = agx_ctx_extra_get(this);
+        ex.h_nextn_dev_dev                 = h_nextn_dev_dev;
+        ex.h_nextn_backend                 = h_nextn_backend;
+        ex.ev_h_nextn_written              = ev_h_nextn_written.get();
+        ex.ev_h_nextn_written_recorded_ptr = &ev_h_nextn_written_recorded;
+        ex.copy_fn                         = nullptr;
+        ex.copy_fn_resolved                = false;
+    }
 
     return true;
 }
@@ -1673,9 +1762,12 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
-    // a reader may still read these rows
+    // a reader or async GPU D2D writer may still access these rows
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    }
+    if (ev_h_nextn_written_recorded) {
+        ggml_backend_event_synchronize(ev_h_nextn_written.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
@@ -1868,23 +1960,41 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     int64_t t_build_us = 0, t_alloc_us = 0, t_inp_us = 0, t_comp_us = 0;
     bool was_reused = false;
 
-    // Bit 0 (0x01): small_graph_cache for ctx_dft dft (n_layer <= 8, n_outputs > 0, n_tokens <= 16)
-    // Eliminates per-round draft graph rebuild/realloc caused by sproc/dft alternation while keeping
-    // sproc and large target models on their pre-reserved main scheduler.
+    // Bit 0 (0x01): small_graph_cache for MTP drafter contexts (single-layer head even when target model has
+    // 40 layers!) and small draft models (n_layer <= 8), eliminating per-round graph build + sched_alloc overhead.
+    const bool is_mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
     const bool use_small_cache =
         ((w50_host_mask & 0x01u) != 0u) &&
         !graph_reuse_disable &&
         !cparams.training &&
         gtype != LLM_GRAPH_TYPE_ENCODER &&
-        n_outputs > 0 &&
+        (n_outputs > 0 || is_mtp_ctx) &&
         ubatch.n_tokens <= 16 &&
-        model.hparams.n_layer() <= 8;
+        (is_mtp_ctx || model.hparams.n_layer() <= 8);
 
     if (use_small_cache) {
         constexpr size_t k_max_small_slots = 8;
+
+        // Build sequence/output key so build_sampling() / multi-seq topologies never alias across different active output seq_ids.
+        agx_ctx_extra::small_slot_key cur_key;
+        cur_key.seq_id_unq.assign(ubatch.seq_id_unq, ubatch.seq_id_unq + ubatch.n_seqs_unq);
+        if (ubatch.output) {
+            cur_key.output_seq_ids.reserve((size_t) n_outputs);
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (ubatch.output[i]) {
+                    cur_key.output_seq_ids.push_back(ubatch.seq_id[i][0]);
+                }
+            }
+        }
+
+        auto & slot_keys = agx_ctx_extra_get(this).small_slot_keys;
         small_graph_slot * hit = nullptr;
         for (auto & slot : small_graph_cache) {
             if (!slot.allocated || !slot.res || !slot.sched) {
+                continue;
+            }
+            auto kit = slot_keys.find(slot.res.get());
+            if (kit == slot_keys.end() || !(kit->second == cur_key)) {
                 continue;
             }
             const auto slot_gparams = graph_params(slot.res.get(), ubatch, mctx, gtype, slot.sched.get());
@@ -1936,6 +2046,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
 
             dst->allocated = false;
+            slot_keys.erase(dst->res.get());
             dst->res->reset();
             ggml_backend_sched_reset(dst->sched.get());
             ggml_backend_sched_set_eval_callback(dst->sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
@@ -1963,6 +2074,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             t_alloc_us = host_prof ? (ggml_time_us() - t_b1) : 0;
 
+            slot_keys[dst->res.get()] = std::move(cur_key);
             dst->allocated = true;
             dst->last_used = ++small_graph_tick;
             res            = dst->res.get();
@@ -2493,7 +2605,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            // Same-device AGX submits share one hardware FIFO queue with automatic CDM barriers,
+            // so device-side event_wait preserves exact ordering without blocking the CPU.
+            if (state_backend && state_src->h_nextn_backend &&
+                ggml_backend_get_device(state_backend) == state_src->h_nextn_dev_dev &&
+                agx_backend_is_agx_name(state_backend)) {
+                ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+            } else {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            }
         } else {
             state_src->synchronize();
         }
@@ -2501,6 +2621,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+
+    bool agx_skip_logits_d2h = false;
+    {
+        auto & ex = agx_ctx_extra_get(this);
+        agx_skip_logits_d2h       = ex.skip_raw_logits_d2h;
+        ex.skipped_d2h            = false;
+        ex.logits_already_reordered = false;
+        ex.single_ubatch_outputs  = false;
+        ex.t_logits               = nullptr;
+        ex.logits_backend         = nullptr;
+        ex.logits_host_data       = logits.data;
+        ex.logits_host_size       = logits.size;
+        ex.n_vocab                = n_vocab;
+        ex.n_outputs              = 0;
+        ex.batch_to_gpu_row.clear();
+        ex.saved_output_swaps.clear();
     }
 
     do {
@@ -2576,9 +2713,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
 
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+            const bool single_ubatch_out = (n_outputs_prev == 0 && n_outputs == (int64_t) n_outputs_all);
+            const bool can_skip_d2h = agx_skip_logits_d2h && single_ubatch_out && agx_backend_is_agx_name(backend_res);
 
-            if (n_outputs) {
+            {
+                auto & ex = agx_ctx_extra_get(this);
+                if (single_ubatch_out && agx_backend_is_agx_name(backend_res)) {
+                    ex.single_ubatch_outputs = true;
+                    ex.t_logits              = t_logits;
+                    ex.logits_backend        = backend_res;
+                    ex.n_outputs             = (int32_t) n_outputs_all;
+                    ex.skipped_d2h           = can_skip_d2h;
+                } else {
+                    ex.single_ubatch_outputs = false;
+                    ex.t_logits              = nullptr;
+                    ex.logits_backend        = nullptr;
+                    ex.skipped_d2h           = false;
+                }
+            }
+
+            if (!can_skip_d2h && n_outputs) {
+                float * logits_out = logits.data + n_outputs_prev*n_vocab;
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
@@ -2734,6 +2889,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
+        // Capture pre-swap GPU row index per logical batch index for direct GPU batched sampling.
+        {
+            auto & ex = agx_ctx_extra_get(this);
+            if (ex.single_ubatch_outputs) {
+                ex.batch_to_gpu_row.assign(output_ids.size(), -1);
+                for (int64_t r = 0; r < n_outputs; ++r) {
+                    const int64_t out_id = out_ids[r];
+                    if (out_id >= 0 && (size_t) out_id < ex.batch_to_gpu_row.size()) {
+                        ex.batch_to_gpu_row[out_id] = (int32_t) r;
+                    }
+                }
+            }
+        }
+
         // make the outputs have the same order they had in the user-provided batch
         // note: this is mostly relevant for recurrent models atm
         if (!sorted_output && n_outputs > 1) {
@@ -2761,6 +2930,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             for (uint32_t i = 0; i < n_outputs; ++i) {
                 output_ids[out_ids[i]] = i;
+            }
+
+            if (!output_swaps.empty()) {
+                auto & ex = agx_ctx_extra_get(this);
+                if (ex.single_ubatch_outputs) {
+                    ex.saved_output_swaps.reserve(output_swaps.size());
+                    for (const auto & sw : output_swaps) {
+                        ex.saved_output_swaps.emplace_back((uint32_t) sw.i0, (uint32_t) sw.i1);
+                    }
+                }
             }
         }
     }
@@ -2978,11 +3157,23 @@ void llama_context::output_reorder() {
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
 
+    bool skip_logits_swap = false;
+    if (!output_swaps.empty() && logits.size > 0) {
+        std::lock_guard<std::mutex> lk(g_agx_ctx_extra_mu);
+        auto it = g_agx_ctx_extra.find(this);
+        if (it != g_agx_ctx_extra.end()) {
+            skip_logits_swap = it->second.skipped_d2h || it->second.logits_already_reordered;
+            if (!skip_logits_swap) {
+                it->second.logits_already_reordered = true;
+            }
+        }
+    }
+
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        if (logits.size > 0 && !skip_logits_swap) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
@@ -4887,6 +5078,158 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+extern "C" {
+LLAMA_API bool    llama_copy_embeddings_nextn_rows_async(llama_context * ctx, int64_t src_row0, int64_t dst_row0, int64_t n_rows);
+LLAMA_API void    llama_agx_set_skip_raw_logits_d2h(llama_context * ctx, bool skip);
+LLAMA_API bool    llama_agx_get_logits_info(llama_context * ctx, const ggml_tensor ** out_tensor, ggml_backend_t * out_backend, int32_t * out_n_outputs);
+LLAMA_API int32_t llama_agx_get_logits_gpu_row(llama_context * ctx, int32_t i_batch);
+LLAMA_API bool    llama_agx_fetch_raw_logits_now(llama_context * ctx);
+}
+
+extern "C" LLAMA_API bool llama_copy_embeddings_nextn_rows_async(llama_context * ctx, int64_t src_row0, int64_t dst_row0, int64_t n_rows) {
+    if (!ctx || src_row0 < 0 || dst_row0 < 0 || n_rows <= 0) {
+        return false;
+    }
+    ggml_tensor * h_dev = ctx->get_h_nextn_dev();
+    if (!h_dev || src_row0 + n_rows > h_dev->ne[1] || dst_row0 + n_rows > h_dev->ne[1]) {
+        return false;
+    }
+    if (src_row0 == dst_row0) {
+        return true;
+    }
+    // require non-overlapping ranges
+    if (!(src_row0 + n_rows <= dst_row0 || dst_row0 + n_rows <= src_row0)) {
+        return false;
+    }
+    ggml_backend_t backend = nullptr;
+    ggml_backend_event_t ev_written = nullptr;
+    bool * ev_written_flag = nullptr;
+    agx_copy_tensor_bytes_async_pfn copy_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_agx_ctx_extra_mu);
+        auto it = g_agx_ctx_extra.find(ctx);
+        if (it == g_agx_ctx_extra.end() || !it->second.h_nextn_dev_dev || !it->second.h_nextn_backend) {
+            return false;
+        }
+        auto & ex = it->second;
+        if (!ex.copy_fn_resolved) {
+            ex.copy_fn_resolved = true;
+            if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ex.h_nextn_dev_dev)) {
+                ex.copy_fn = (agx_copy_tensor_bytes_async_pfn) ggml_backend_reg_get_proc_address(reg, "agx_copy_tensor_bytes_async");
+            }
+        }
+        copy_fn         = ex.copy_fn;
+        backend         = ex.h_nextn_backend;
+        ev_written      = ex.ev_h_nextn_written;
+        ev_written_flag = ex.ev_h_nextn_written_recorded_ptr;
+    }
+    if (!copy_fn) {
+        return false;
+    }
+    const size_t row_bytes = h_dev->nb[1];
+    const bool ok = copy_fn(backend, h_dev, (size_t) src_row0 * row_bytes, h_dev, (size_t) dst_row0 * row_bytes, (size_t) n_rows * row_bytes);
+    if (ok && ev_written && backend) {
+        ggml_backend_event_record(ev_written, backend);
+        if (ev_written_flag) {
+            *ev_written_flag = true;
+        }
+    }
+    return ok;
+}
+
+extern "C" LLAMA_API void llama_agx_set_skip_raw_logits_d2h(llama_context * ctx, bool skip) {
+    if (!ctx) {
+        return;
+    }
+    agx_ctx_extra_get(ctx).skip_raw_logits_d2h = skip;
+}
+
+extern "C" LLAMA_API bool llama_agx_get_logits_info(
+        llama_context * ctx,
+        const struct ggml_tensor ** out_tensor,
+        ggml_backend_t * out_backend,
+        int32_t * out_n_outputs) {
+    if (!ctx) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_agx_ctx_extra_mu);
+    auto it = g_agx_ctx_extra.find(ctx);
+    if (it == g_agx_ctx_extra.end() || !it->second.single_ubatch_outputs || !it->second.t_logits || !it->second.logits_backend) {
+        return false;
+    }
+    if (out_tensor)  { *out_tensor  = it->second.t_logits; }
+    if (out_backend) { *out_backend = it->second.logits_backend; }
+    if (out_n_outputs) { *out_n_outputs = it->second.n_outputs; }
+    return true;
+}
+
+extern "C" LLAMA_API int32_t llama_agx_get_logits_gpu_row(llama_context * ctx, int32_t i_batch) {
+    if (!ctx) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(g_agx_ctx_extra_mu);
+    auto it = g_agx_ctx_extra.find(ctx);
+    if (it == g_agx_ctx_extra.end() || !it->second.single_ubatch_outputs) {
+        return -1;
+    }
+    const auto & map = it->second.batch_to_gpu_row;
+    if (i_batch < 0) {
+        return it->second.n_outputs > 0 ? (it->second.n_outputs - 1) : -1;
+    }
+    if ((size_t) i_batch >= map.size()) {
+        return -1;
+    }
+    return map[i_batch];
+}
+
+extern "C" LLAMA_API bool llama_agx_fetch_raw_logits_now(llama_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * t_logits = nullptr;
+    ggml_backend_t backend = nullptr;
+    float * dst = nullptr;
+    size_t n_bytes = 0;
+    int64_t n_vocab = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> swaps;
+    {
+        std::lock_guard<std::mutex> lk(g_agx_ctx_extra_mu);
+        auto it = g_agx_ctx_extra.find(ctx);
+        if (it == g_agx_ctx_extra.end()) {
+            return true;
+        }
+        auto & ex = it->second;
+        if (!ex.skipped_d2h) {
+            return true;
+        }
+        if (!ex.t_logits || !ex.logits_backend || !ex.logits_host_data || ex.n_outputs <= 0) {
+            return false;
+        }
+        t_logits = ex.t_logits;
+        backend  = ex.logits_backend;
+        dst      = ex.logits_host_data;
+        n_vocab  = ex.n_vocab;
+        n_bytes  = (size_t) ex.n_outputs * (size_t) ex.n_vocab * sizeof(float);
+        if ((size_t) ex.n_outputs * (size_t) ex.n_vocab > ex.logits_host_size) {
+            return false;
+        }
+        swaps = std::move(ex.saved_output_swaps);
+        ex.saved_output_swaps.clear();
+        ex.skipped_d2h = false;
+        ex.logits_already_reordered = true;
+    }
+    ggml_backend_tensor_get_async(backend, t_logits, dst, 0, n_bytes);
+    ctx->synchronize();
+    for (const auto & sw : swaps) {
+        const uint64_t i0 = sw.first;
+        const uint64_t i1 = sw.second;
+        for (int64_t k = 0; k < n_vocab; ++k) {
+            std::swap(dst[i0 * (uint64_t) n_vocab + (uint64_t) k], dst[i1 * (uint64_t) n_vocab + (uint64_t) k]);
+        }
+    }
+    return true;
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

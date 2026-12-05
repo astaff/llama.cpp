@@ -1545,8 +1545,9 @@ bool agx_cdm_assert_disjoint(agx_cdm_stream *           s,
         const agx_barrier_mode req = s->hazard.classify(reads, n_reads, writes, n_writes, /*strong_war=*/false);
         if (AGX_UNLIKELY(req != AGX_BARRIER_NONE)) {
             const char * tag = label ? label : "unnamed";
-            AGX_LOG_ERROR("GGML_AGX_HAZARD_CHECK FATAL: concurrent dispatch '%s' aliases pending wave range (required barrier=%u, pending_w=%u, pending_r=%u)!",
-                          tag, (unsigned) req, s->hazard.n_writes, s->hazard.n_reads);
+            AGX_LOG_ERROR("GGML_AGX_HAZARD_CHECK FATAL: concurrent dispatch '%s' aliases pending wave range (required barrier=%u, pending_w=%u, pending_r=%u, w_ovf=%d, r_ovf=%d)!",
+                          tag, (unsigned) req, s->hazard.n_writes, s->hazard.n_reads,
+                          s->hazard.writes_overflow ? 1 : 0, s->hazard.reads_overflow ? 1 : 0);
             for (uint32_t i = 0u; i < n_reads; ++i) {
                 for (uint32_t j = 0u; j < s->hazard.n_writes; ++j) {
                     if (reads[i].overlaps(s->hazard.pending_writes[j])) {

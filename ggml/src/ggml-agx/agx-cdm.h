@@ -130,8 +130,8 @@ struct agx_cdm_buf_access {
 };
 
 struct agx_cdm_hazard_tracker {
-    static constexpr uint32_t kMaxPendingWrites = 128u;
-    static constexpr uint32_t kMaxPendingReads  = 256u;
+    static constexpr uint32_t kMaxPendingWrites = 1024u;
+    static constexpr uint32_t kMaxPendingReads  = 2048u;
 
     agx_cdm_buf_access pending_writes[kMaxPendingWrites] = {};
     uint32_t           n_writes                          = 0u;

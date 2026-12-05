@@ -45,7 +45,8 @@
 #define AGX_MOE_VECMAT_DSPARK_M  8u  // 8-way sh_x BATCH_CAP=8 for M=5..8 non-repacked / raw MUL_MAT_ID fallback
 #define AGX_MOE_GEMM_MIN_M       5u  // M >= 9 prefill: M_bucket >= 5 -> 64N x 32M (128T) 8x8 MMA GEMM
 #define AGX_MOE_GEMM_TILE_M_SML  8u  // M=5..8 direct-register 128T (4 SG) 8M MMA (32 ActSGs/core)
-#define AGX_MOE_GEMM_TILE_M      32u // Prefill pair-swizzled 128T (4 SG) 32M MMA (exact 8,192 B SRAM -> 4 WGs/core)
+#define AGX_MOE_GEMM_TILE_M_MID  16u // Adaptive prefill 128T (4 SG) 16M MMA (2,048 B SRAM -> 28-32 ActSGs/core, pp512 E=256!)
+#define AGX_MOE_GEMM_TILE_M      32u // Prefill pair-swizzled 128T (4 SG) 32M MMA (exact 4,096 B SRAM -> 20 ActSGs/core)
 #define AGX_MOE_VECMAT_WG_PAIRS  32u // 32 (gate,up) pairs/WG for gate_up vec-mat (Q8_0_8BLK uses 4 pairs/WG)
 #define AGX_MOE_VECMAT_WG_OUT    64u // 64 output rows/WG for down vec-mat (Q8_0_8BLK uses 8 rows/WG)
 #define AGX_MOE_GEMM_WG_PAIRS    32u // 32 (gate,up) pairs/WG (= 64N, 128T) for gate_up 8x8 MMA GEMM (32M & 8M)

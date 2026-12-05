@@ -277,7 +277,540 @@ struct agx_kv_hybrid_pool {
     const agx_kernel * k_full_prefill_m8_br24[5][5]  = {}; // Wave 40: D128 GQA-grouped 8-SG split-K verify BR=24 (1x KV read M=6..8!)
     const agx_kernel * k_full_prefill_m8_w51[2][3][3][5][5] = {}; // Wave 51: [gqa3 0=gen,1=gqa3][br 0=8,1=16,2=24][spec 0..2][k_dt][v_dt]
     const agx_kernel * k_kv_append[3]            = {}; // F8_E4M3, Q8_0_PLANAR, F16
+    const agx_kernel * k_d256_p1[3][3]           = {}; // D256 [k_type: 0=F16,1=Q8_0,2=F32][v_type]
+    const agx_kernel * k_d256_p2                 = nullptr;
+    const agx_kernel * k_d256_epi_p1[3][3]       = {}; // Wave 4: D256 with inline sigmoid(q_gate) + strided qg + OUT_F16
+    const agx_kernel * k_d256_epi_p2             = nullptr;
+    const agx_kernel * k_d256_sparse_p1[3][3][2] = {}; // Wave 5: Zero-Mask Index-Direct GQA-8 Coopmat MMA [kt][vt][out_f16]
+    const agx_kernel * k_d256_sparse_p2[2]       = {}; // Wave 5: Phase 2 LSE reduce [out_f16]
+    const agx_kernel * k_gen_mma[16][2][2]       = {}; // General head_dim (1..128, e.g. D=72 ViT) Coopmat MMA [d_tiles-1][k_f32][v_f32]
 };
+
+struct agx_push_fa_gen_mma {
+    uint64_t q_va, k_va, v_va, mask_va, sinks_va, out_va;
+    uint32_t head_dim, n_tokens, n_kv, n_head_q, n_head_kv, n_batches, rk3, rv3;
+    uint32_t mask_ne2, mask_ne3, mask_is_f32, sinks_per_tok;
+    uint32_t q_nb1, q_nb2, q_nb3;
+    uint32_t k_nb1, k_nb2, k_nb3;
+    uint32_t v_nb1, v_nb2, v_nb3;
+    uint32_t m_nb1, m_nb2, m_nb3;
+    uint32_t out_nb3;
+    float    scale, logit_softcap, max_bias, m0, m1;
+    uint32_t n_head_log2, pad0;
+};
+static_assert(sizeof(agx_push_fa_gen_mma) == 176, "agx_push_fa_gen_mma must be 176B");
+
+struct agx_push_fa_d256_sparse {
+    uint64_t q_va, k_va, v_va, idx_va, mask_va, sinks_va, qgate_va, partial_va, out_va;
+    uint32_t n_tokens, n_kv, k_sel, n_head_q, n_head_kv, n_batches, n_splits, rk3, rv3;
+    uint32_t idx_nb1, idx_nb2, idx_nb3, idx_is_u16;
+    uint32_t mask_ne2, mask_ne3, mask_is_f32, sinks_per_tok;
+    uint32_t q_nb1, q_nb2, q_nb3;
+    uint32_t k_nb1, k_nb2, k_nb3;
+    uint32_t v_nb1, v_nb2, v_nb3;
+    uint32_t m_nb1, m_nb2, m_nb3;
+    uint32_t qg_nb1, qg_nb2, qg_nb3;
+    uint32_t out_nb3;
+    float    scale, logit_softcap, max_bias, m0, m1;
+    uint32_t n_head_log2, pad0;
+};
+static_assert(sizeof(agx_push_fa_d256_sparse) == 232, "agx_push_fa_d256_sparse must be 232B");
+
+struct agx_push_fa_d256_epi {
+    uint64_t q_va;
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t mask_va;
+    uint64_t sinks_va;
+    uint64_t partial_va;
+    uint64_t out_va;
+    uint64_t q_gate_va;
+    uint32_t n_tokens;
+    uint32_t n_kv;
+    uint32_t n_head_q;
+    uint32_t n_head_kv;
+    uint32_t n_batches;
+    uint32_t n_splits;
+    uint32_t rk3;
+    uint32_t rv3;
+    uint32_t mask_ne2;
+    uint32_t mask_ne3;
+    uint32_t mask_is_f32;
+    uint32_t sinks_per_tok;
+    uint32_t q_nb1, q_nb2, q_nb3;
+    uint32_t k_nb1, k_nb2, k_nb3;
+    uint32_t v_nb1, v_nb2, v_nb3;
+    uint32_t m_nb1, m_nb2, m_nb3;
+    uint32_t out_nb3;
+    uint32_t qg_nb1, qg_nb2, qg_nb3;
+    uint32_t out_flags; // bit 0: OUT_F16; bit 1: QGATE_F16
+    float    scale;
+    float    max_bias;
+    float    logit_softcap;
+    float    m0;
+    float    m1;
+    uint32_t n_head_log2;
+    uint32_t pad0;
+};
+static_assert(sizeof(agx_push_fa_d256_epi) <= AGX_MAX_PUSH_BYTES, "agx_push_fa_d256_epi > 256B");
+
+static const char * k_glsl_fa_d256_epi = R"GLSL(
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#ifndef PASS_MODE
+#define PASS_MODE 0
+#endif
+#ifndef K_TYPE
+#define K_TYPE 0
+#endif
+#ifndef V_TYPE
+#define V_TYPE 0
+#endif
+
+#if PASS_MODE == 0
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+#else
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly  buffer BufF32R  { float    v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)           buffer BufF32RW { float    v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly  buffer BufV4R   { vec4     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)           buffer BufV4RW  { vec4     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly  buffer BufU32R  { uint     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)           buffer BufU32RW { uint     v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly  buffer BufU16R  { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly  buffer BufI8R   { int8_t   v[]; };
+
+layout(push_constant, scalar) uniform PushArgs {
+    uint64_t q_va;
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t mask_va;
+    uint64_t sinks_va;
+    uint64_t partial_va;
+    uint64_t out_va;
+    uint64_t q_gate_va;
+    uint     n_tokens;
+    uint     n_kv;
+    uint     n_head_q;
+    uint     n_head_kv;
+    uint     n_batches;
+    uint     n_splits;
+    uint     rk3;
+    uint     rv3;
+    uint     mask_ne2;
+    uint     mask_ne3;
+    uint     mask_is_f32;
+    uint     sinks_per_tok;
+    uint     q_nb1, q_nb2, q_nb3;
+    uint     k_nb1, k_nb2, k_nb3;
+    uint     v_nb1, v_nb2, v_nb3;
+    uint     m_nb1, m_nb2, m_nb3;
+    uint     out_nb3;
+    uint     qg_nb1, qg_nb2, qg_nb3;
+    uint     out_flags;
+    float    scale;
+    float    max_bias;
+    float    logit_softcap;
+    float    m0;
+    float    m1;
+    uint     n_head_log2;
+    uint     pad0;
+} pc;
+
+const uint PARTIAL_STRIDE = 260u;
+
+void load_kv_row_f16(uint64_t row_va, uint lane, out vec4 d0, out vec4 d1) {
+    BufU32R b = BufU32R(row_va);
+    const uint base = lane * 4u;
+    d0 = vec4(unpackHalf2x16(b.v[base + 0u]), unpackHalf2x16(b.v[base + 1u]));
+    d1 = vec4(unpackHalf2x16(b.v[base + 2u]), unpackHalf2x16(b.v[base + 3u]));
+}
+
+void load_kv_row_q8_0(uint64_t row_va, uint lane, out vec4 d0, out vec4 d1) {
+    const uint blk = lane >> 2;
+    const uint off = (lane & 3u) * 8u;
+    const uint64_t bva = row_va + uint64_t(blk) * 34ul;
+    const float sc = unpackHalf2x16(uint(BufU16R(bva).v[0])).x;
+    BufI8R qs = BufI8R(bva + 2ul);
+    d0 = vec4(float(qs.v[off + 0u]), float(qs.v[off + 1u]),
+              float(qs.v[off + 2u]), float(qs.v[off + 3u])) * sc;
+    d1 = vec4(float(qs.v[off + 4u]), float(qs.v[off + 5u]),
+              float(qs.v[off + 6u]), float(qs.v[off + 7u])) * sc;
+}
+
+void load_kv_row_f32(uint64_t row_va, uint lane, out vec4 d0, out vec4 d1) {
+    BufV4R b = BufV4R(row_va);
+    d0 = b.v[lane * 2u + 0u];
+    d1 = b.v[lane * 2u + 1u];
+}
+
+void load_k_row(uint64_t row_va, uint lane, out vec4 d0, out vec4 d1) {
+#if K_TYPE == 0
+    load_kv_row_f16(row_va, lane, d0, d1);
+#elif K_TYPE == 1
+    load_kv_row_q8_0(row_va, lane, d0, d1);
+#else
+    load_kv_row_f32(row_va, lane, d0, d1);
+#endif
+}
+
+void load_v_row(uint64_t row_va, uint lane, out vec4 d0, out vec4 d1) {
+#if V_TYPE == 0
+    load_kv_row_f16(row_va, lane, d0, d1);
+#elif V_TYPE == 1
+    load_kv_row_q8_0(row_va, lane, d0, d1);
+#else
+    load_kv_row_f32(row_va, lane, d0, d1);
+#endif
+}
+
+float read_mask_elem(uint64_t m_row_va, uint kv) {
+    if (pc.mask_is_f32 != 0u) return BufF32R(m_row_va).v[kv];
+    return unpackHalf2x16(uint(BufU16R(m_row_va).v[kv])).x;
+}
+
+void store_final_out(uint b, uint tok, uint h_q, uint lane, vec4 o0, vec4 o1) {
+    if (pc.q_gate_va != 0ul) {
+        const uint64_t g_row_va = pc.q_gate_va
+                                + uint64_t(tok) * uint64_t(pc.qg_nb1)
+                                + uint64_t(h_q) * uint64_t(pc.qg_nb2)
+                                + uint64_t(b)   * uint64_t(pc.qg_nb3);
+        vec4 g0, g1;
+        if ((pc.out_flags & 2u) != 0u) {
+            load_kv_row_f16(g_row_va, lane, g0, g1);
+        } else {
+            g0 = BufV4R(g_row_va).v[lane * 2u + 0u];
+            g1 = BufV4R(g_row_va).v[lane * 2u + 1u];
+        }
+        o0 /= (vec4(1.0) + exp(-g0));
+        o1 /= (vec4(1.0) + exp(-g1));
+    }
+    const uint elem_B = ((pc.out_flags & 1u) != 0u) ? 2u : 4u;
+    const uint64_t out_row_va = pc.out_va
+                              + uint64_t(b) * uint64_t(pc.out_nb3)
+                              + uint64_t(tok * pc.n_head_q + h_q) * 256ul * uint64_t(elem_B);
+    if ((pc.out_flags & 1u) != 0u) {
+        BufU32RW ob = BufU32RW(out_row_va);
+        const uint base = lane * 4u;
+        ob.v[base + 0u] = packHalf2x16(o0.xy);
+        ob.v[base + 1u] = packHalf2x16(o0.zw);
+        ob.v[base + 2u] = packHalf2x16(o1.xy);
+        ob.v[base + 3u] = packHalf2x16(o1.zw);
+    } else {
+        BufV4RW(out_row_va).v[lane * 2u + 0u] = o0;
+        BufV4RW(out_row_va).v[lane * 2u + 1u] = o1;
+    }
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+#if PASS_MODE == 0
+    const uint h_q   = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    const uint tb    = gl_WorkGroupID.y;
+    const uint split = gl_WorkGroupID.z;
+    if (h_q >= pc.n_head_q || tb >= pc.n_tokens * pc.n_batches || split >= pc.n_splits) return;
+    const uint tok = tb % pc.n_tokens;
+    const uint b   = tb / pc.n_tokens;
+    const uint gqa = pc.n_head_q / pc.n_head_kv;
+    const uint h_kv = h_q / gqa;
+    const uint bk = b / pc.rk3;
+    const uint bv = b / pc.rv3;
+
+    const uint64_t q_row_va = pc.q_va + uint64_t(tok) * uint64_t(pc.q_nb1) + uint64_t(h_q) * uint64_t(pc.q_nb2) + uint64_t(b) * uint64_t(pc.q_nb3);
+    vec4 q0 = BufV4R(q_row_va).v[lane * 2u + 0u] * pc.scale;
+    vec4 q1 = BufV4R(q_row_va).v[lane * 2u + 1u] * pc.scale;
+    const uint64_t k_head_va = pc.k_va + uint64_t(h_kv) * uint64_t(pc.k_nb2) + uint64_t(bk) * uint64_t(pc.k_nb3);
+    const uint64_t v_head_va = pc.v_va + uint64_t(h_kv) * uint64_t(pc.v_nb2) + uint64_t(bv) * uint64_t(pc.v_nb3);
+
+    uint64_t m_row_va = 0ul;
+    if (pc.mask_va != 0ul) {
+        m_row_va = pc.mask_va + uint64_t(tok) * uint64_t(pc.m_nb1)
+                 + uint64_t(h_q % pc.mask_ne2) * uint64_t(pc.m_nb2)
+                 + uint64_t(b   % pc.mask_ne3) * uint64_t(pc.m_nb3);
+    }
+    float slope = 1.0f;
+    if (pc.max_bias > 0.0f) {
+        slope = (h_q < pc.n_head_log2) ? pow(pc.m0, float(h_q + 1u)) : pow(pc.m1, float(2u * (h_q - pc.n_head_log2) + 1u));
+    }
+
+    const uint kv_per_split = ((pc.n_kv + pc.n_splits - 1u) / pc.n_splits + 31u) & ~31u;
+    const uint kv_beg = min(split * kv_per_split, pc.n_kv);
+    const uint kv_end = min(kv_beg + kv_per_split, pc.n_kv);
+
+    float m_i = uintBitsToFloat(0xFF800000u);
+    float l_i = 0.0f;
+    vec4 acc0 = vec4(0.0f);
+    vec4 acc1 = vec4(0.0f);
+    if (pc.n_splits == 1u && pc.sinks_va != 0ul) {
+        const uint sink_idx = (pc.sinks_per_tok != 0u) ? (tb * pc.n_head_q + h_q) : h_q;
+        m_i = BufF32R(pc.sinks_va).v[sink_idx];
+        l_i = 1.0f;
+    }
+
+    for (uint kv_base = kv_beg; kv_base < kv_end; kv_base += 32u) {
+        const uint kv_probe = kv_base + lane;
+        float m_probe = 0.0f;
+        bool is_active = (kv_probe < kv_end);
+        if (is_active && m_row_va != 0ul) {
+            m_probe = read_mask_elem(m_row_va, kv_probe);
+            if (isinf(m_probe) && m_probe < 0.0f) is_active = false;
+        }
+        uint mask_bits = subgroupBallot(is_active).x;
+        if (mask_bits == 0u) continue;
+        while (mask_bits != 0u) {
+            const uint off = uint(findLSB(mask_bits));
+            mask_bits &= mask_bits - 1u;
+            const uint kv = kv_base + off;
+            vec4 k0, k1;
+            load_k_row(k_head_va + uint64_t(kv) * uint64_t(pc.k_nb1), lane, k0, k1);
+            float score = subgroupAdd(dot(q0, k0) + dot(q1, k1));
+            if (pc.logit_softcap != 0.0f) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+            if (m_row_va != 0ul) {
+                float mv = subgroupShuffle(m_probe, off);
+                if (pc.max_bias > 0.0f) mv *= slope;
+                score += mv;
+            }
+            if (score > -1e30f) {
+                const float m_new = max(m_i, score);
+                const float alpha = (m_i > -1e30f) ? exp(m_i - m_new) : 0.0f;
+                const float p     = exp(score - m_new);
+                vec4 v0, v1;
+                load_v_row(v_head_va + uint64_t(kv) * uint64_t(pc.v_nb1), lane, v0, v1);
+                acc0 = acc0 * alpha + v0 * p;
+                acc1 = acc1 * alpha + v1 * p;
+                l_i  = l_i  * alpha + p;
+                m_i  = m_new;
+            }
+        }
+    }
+
+    if (pc.n_splits == 1u) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        store_final_out(b, tok, h_q, lane, acc0 * inv_l, acc1 * inv_l);
+    } else {
+        const uint slot = (tb * pc.n_head_q + h_q) * pc.n_splits + split;
+        const uint64_t p_va = pc.partial_va + uint64_t(slot) * uint64_t(PARTIAL_STRIDE) * 4ul;
+        BufV4RW(p_va).v[lane * 2u + 0u] = acc0;
+        BufV4RW(p_va).v[lane * 2u + 1u] = acc1;
+        if (lane == 0u) {
+            BufF32RW(p_va).v[256u] = m_i;
+            BufF32RW(p_va).v[257u] = l_i;
+        }
+    }
+#else
+    const uint h_q = gl_WorkGroupID.x;
+    const uint tb  = gl_WorkGroupID.y;
+    if (h_q >= pc.n_head_q || tb >= pc.n_tokens * pc.n_batches) return;
+    const uint tok = tb % pc.n_tokens;
+    const uint b   = tb / pc.n_tokens;
+
+    float m_max = uintBitsToFloat(0xFF800000u);
+    if (pc.sinks_va != 0ul) {
+        const uint sink_idx = (pc.sinks_per_tok != 0u) ? (tb * pc.n_head_q + h_q) : h_q;
+        m_max = BufF32R(pc.sinks_va).v[sink_idx];
+    }
+    const uint base_slot = (tb * pc.n_head_q + h_q) * pc.n_splits;
+    for (uint s = 0u; s < pc.n_splits; ++s) {
+        const uint64_t p_va = pc.partial_va + uint64_t(base_slot + s) * uint64_t(PARTIAL_STRIDE) * 4ul;
+        const float ms = BufF32R(p_va).v[256u];
+        const float ls = BufF32R(p_va).v[257u];
+        if (ls > 0.0f) m_max = max(m_max, ms);
+    }
+    float l_sum = 0.0f;
+    if (pc.sinks_va != 0ul) {
+        const uint sink_idx = (pc.sinks_per_tok != 0u) ? (tb * pc.n_head_q + h_q) : h_q;
+        l_sum = exp(BufF32R(pc.sinks_va).v[sink_idx] - m_max);
+    }
+    vec4 acc0 = vec4(0.0f);
+    vec4 acc1 = vec4(0.0f);
+    for (uint s = 0u; s < pc.n_splits; ++s) {
+        const uint64_t p_va = pc.partial_va + uint64_t(base_slot + s) * uint64_t(PARTIAL_STRIDE) * 4ul;
+        const float ms = BufF32R(p_va).v[256u];
+        const float ls = BufF32R(p_va).v[257u];
+        if (ls > 0.0f) {
+            const float w = exp(ms - m_max);
+            acc0 += BufV4R(p_va).v[lane * 2u + 0u] * w;
+            acc1 += BufV4R(p_va).v[lane * 2u + 1u] * w;
+            l_sum += ls * w;
+        }
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    store_final_out(b, tok, h_q, lane, acc0 * inv_l, acc1 * inv_l);
+#endif
+}
+)GLSL";
+
+struct agx_push_fa_d256 {
+    uint64_t q_va;
+    uint64_t k_va;
+    uint64_t v_va;
+    uint64_t mask_va;
+    uint64_t sinks_va;
+    uint64_t partial_va;
+    uint64_t out_va;
+    uint32_t n_tokens;
+    uint32_t n_kv;
+    uint32_t n_head_q;
+    uint32_t n_head_kv;
+    uint32_t n_batches;
+    uint32_t n_splits;
+    uint32_t rk3;
+    uint32_t rv3;
+    uint32_t mask_ne2;
+    uint32_t mask_ne3;
+    uint32_t mask_is_f32;
+    uint32_t sinks_per_tok;
+    uint32_t q_nb1, q_nb2, q_nb3;
+    uint32_t k_nb1, k_nb2, k_nb3;
+    uint32_t v_nb1, v_nb2, v_nb3;
+    uint32_t m_nb1, m_nb2, m_nb3;
+    uint32_t out_nb3;
+    float    scale;
+    float    max_bias;
+    float    logit_softcap;
+    float    m0;
+    float    m1;
+    uint32_t n_head_log2;
+    uint32_t pad0;
+};
+static_assert(sizeof(agx_push_fa_d256) <= AGX_MAX_PUSH_BYTES, "agx_push_fa_d256 > 256B");
+
+static bool d256_kv_type_code(enum ggml_type t, uint32_t * out) {
+    if (t == GGML_TYPE_F16)  { *out = 0u; return true; }
+    if (t == GGML_TYPE_Q8_0) { *out = 1u; return true; }
+    if (t == GGML_TYPE_F32)  { *out = 2u; return true; }
+    return false;
+}
+
+static const agx_kernel * get_d256_p1_kernel(agx_kv_hybrid_pool * pool, uint32_t kt, uint32_t vt) {
+    if (kt >= 3u || vt >= 3u || !pool->compiler) return nullptr;
+    if (!pool->k_d256_p1[kt][vt]) {
+        agx_compile_opts opts;
+        opts.defines.push_back("PASS_MODE=0");
+        opts.defines.push_back("K_TYPE=" + std::to_string(kt));
+        opts.defines.push_back("V_TYPE=" + std::to_string(vt));
+        opts.push_constant_bytes = sizeof(agx_push_fa_d256);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = false;
+        const std::string name = "agx_fa_d256_p1_k" + std::to_string(kt) + "_v" + std::to_string(vt);
+        pool->k_d256_p1[kt][vt] = agx_compiler_compile_file(
+            pool->compiler, name.c_str(), "agx_flash_attn_d256.comp", opts);
+    }
+    return pool->k_d256_p1[kt][vt];
+}
+
+static const agx_kernel * get_d256_p2_kernel(agx_kv_hybrid_pool * pool) {
+    if (!pool->compiler) return nullptr;
+    if (!pool->k_d256_p2) {
+        agx_compile_opts opts;
+        opts.defines.push_back("PASS_MODE=1");
+        opts.push_constant_bytes = sizeof(agx_push_fa_d256);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = false;
+        pool->k_d256_p2 = agx_compiler_compile_file(
+            pool->compiler, "agx_fa_d256_p2", "agx_flash_attn_d256.comp", opts);
+    }
+    return pool->k_d256_p2;
+}
+
+static const agx_kernel * get_d256_epi_p1_kernel(agx_kv_hybrid_pool * pool, uint32_t kt, uint32_t vt) {
+    if (kt >= 3u || vt >= 3u || !pool->compiler) return nullptr;
+    if (!pool->k_d256_epi_p1[kt][vt]) {
+        agx_compile_opts opts;
+        opts.defines.push_back("PASS_MODE=0");
+        opts.defines.push_back("K_TYPE=" + std::to_string(kt));
+        opts.defines.push_back("V_TYPE=" + std::to_string(vt));
+        opts.push_constant_bytes = sizeof(agx_push_fa_d256_epi);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = false;
+        const std::string name = "agx_fa_d256_epi_p1_k" + std::to_string(kt) + "_v" + std::to_string(vt);
+        pool->k_d256_epi_p1[kt][vt] = agx_compiler_compile_glsl(
+            pool->compiler, name.c_str(), k_glsl_fa_d256_epi, opts);
+    }
+    return pool->k_d256_epi_p1[kt][vt];
+}
+
+static const agx_kernel * get_d256_epi_p2_kernel(agx_kv_hybrid_pool * pool) {
+    if (!pool->compiler) return nullptr;
+    if (!pool->k_d256_epi_p2) {
+        agx_compile_opts opts;
+        opts.defines.push_back("PASS_MODE=1");
+        opts.push_constant_bytes = sizeof(agx_push_fa_d256_epi);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = false;
+        pool->k_d256_epi_p2 = agx_compiler_compile_glsl(
+            pool->compiler, "agx_fa_d256_epi_p2", k_glsl_fa_d256_epi, opts);
+    }
+    return pool->k_d256_epi_p2;
+}
+
+static const agx_kernel * get_d256_sparse_p1_kernel(agx_kv_hybrid_pool * pool, uint32_t kt, uint32_t vt, uint32_t out_f16) {
+    if (kt >= 3u || vt >= 3u || out_f16 >= 2u || !pool->compiler) return nullptr;
+    if (!pool->k_d256_sparse_p1[kt][vt][out_f16]) {
+        agx_compile_opts opts;
+        opts.defines.push_back("PASS_MODE=0");
+        opts.defines.push_back("K_TYPE=" + std::to_string(kt));
+        opts.defines.push_back("V_TYPE=" + std::to_string(vt));
+        opts.defines.push_back("OUT_F16=" + std::to_string(out_f16));
+        opts.push_constant_bytes = sizeof(agx_push_fa_d256_sparse);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = false;
+        const std::string name = "agx_fa_d256_sp_v2_p1_k" + std::to_string(kt)
+                               + "_v" + std::to_string(vt) + "_o" + std::to_string(out_f16);
+        pool->k_d256_sparse_p1[kt][vt][out_f16] = agx_compiler_compile_file(
+            pool->compiler, name.c_str(), "fa_d256_sparse_mma.comp", opts);
+    }
+    return pool->k_d256_sparse_p1[kt][vt][out_f16];
+}
+
+static const agx_kernel * get_d256_sparse_p2_kernel(agx_kv_hybrid_pool * pool, uint32_t out_f16) {
+    if (out_f16 >= 2u || !pool->compiler) return nullptr;
+    if (!pool->k_d256_sparse_p2[out_f16]) {
+        agx_compile_opts opts;
+        opts.defines.push_back("PASS_MODE=1");
+        opts.defines.push_back("OUT_F16=" + std::to_string(out_f16));
+        opts.push_constant_bytes = sizeof(agx_push_fa_d256_sparse);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = false;
+        const std::string name = "agx_fa_d256_sp_v2_p2_o" + std::to_string(out_f16);
+        pool->k_d256_sparse_p2[out_f16] = agx_compiler_compile_file(
+            pool->compiler, name.c_str(), "fa_d256_sparse_mma.comp", opts);
+    }
+    return pool->k_d256_sparse_p2[out_f16];
+}
+
+static const agx_kernel * get_gen_mma_kernel(agx_kv_hybrid_pool * pool, uint32_t d_tiles, uint32_t k_is_f32, uint32_t v_is_f32) {
+    if (d_tiles == 0u || d_tiles > 16u || k_is_f32 >= 2u || v_is_f32 >= 2u || !pool->compiler) {
+        return nullptr;
+    }
+    const agx_kernel *& slot = pool->k_gen_mma[d_tiles - 1u][k_is_f32][v_is_f32];
+    if (!slot) {
+        agx_compile_opts opts;
+        opts.defines.push_back("D_TILES=" + std::to_string(d_tiles));
+        opts.defines.push_back("K_TYPE=" + std::to_string(k_is_f32 ? 2u : 0u));
+        opts.defines.push_back("V_TYPE=" + std::to_string(v_is_f32 ? 2u : 0u));
+        opts.push_constant_bytes = sizeof(agx_push_fa_gen_mma);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = false;
+        const std::string name = "agx_fa_gen_mma_dt" + std::to_string(d_tiles)
+                               + "_k" + std::to_string(k_is_f32) + "_v" + std::to_string(v_is_f32);
+        slot = agx_compiler_compile_file(pool->compiler, name.c_str(), "agx_flash_attn_gen_mma.comp", opts);
+    }
+    return slot;
+}
 
 static const agx_kernel * get_swa_kernel(agx_kv_hybrid_pool * pool, agx_kv_dtype dt) {
     const uint32_t idx = static_cast<uint32_t>(dt);
@@ -738,6 +1271,7 @@ static bool ensure_split_partial_bo(agx_kv_hybrid_pool * pool, uint32_t n_tokens
         return true;
     }
     if (pool->split_partial_bo) {
+        agx_drm_sync_all(pool->dev);
         agx_bo_free(pool->dev, pool->split_partial_bo);
         pool->split_partial_bo = nullptr;
         pool->split_partial_cap_bytes = 0;
@@ -1676,8 +2210,22 @@ bool agx_kv_hybrid_supports_ggml_flash_attn(const struct ggml_tensor * dst) {
     if (q->ne[0] != k->ne[0] || k->ne[0] != v->ne[0] || dst->ne[0] != v->ne[0]) {
         return false;
     }
-    if (q->ne[0] != 64 && q->ne[0] != 128) {
-        return false;
+    const bool is_std_d = (q->ne[0] == 64 || q->ne[0] == 128 || q->ne[0] == 256);
+    if (!is_std_d) {
+        // General head_dim (1..128, e.g. D=72 Vision ViT) single-pass Coopmat MMA FlashAttention
+        if (has_banded || q->ne[0] <= 0 || q->ne[0] > 128) {
+            return false;
+        }
+        if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) ||
+            (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_F32)) {
+            return false;
+        }
+    }
+    if (q->ne[0] == 256) {
+        uint32_t kt = 0u, vt = 0u;
+        if (has_banded || !d256_kv_type_code(k->type, &kt) || !d256_kv_type_code(v->type, &vt)) {
+            return false;
+        }
     }
     if (k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || k->ne[2] <= 0 ||
         (q->ne[2] % k->ne[2]) != 0) {
@@ -1748,6 +2296,9 @@ bool agx_kv_hybrid_ggml_flash_attn_uses_scratch(const struct ggml_tensor * dst) 
     ggml_type_to_ext_kv(k->type, &k_dt);
     ggml_type_to_ext_kv(v->type, &v_dt);
     const uint32_t head_dim  = static_cast<uint32_t>(q->ne[0]);
+    if (head_dim != 64u && head_dim != 128u && head_dim != 256u) {
+        return false; // General head_dim Coopmat MMA is single-pass, never uses split_partial_bo
+    }
     const uint32_t n_tokens  = static_cast<uint32_t>(q->ne[1]);
     const uint32_t n_kv      = static_cast<uint32_t>(k->ne[1]);
     const uint32_t n_head_q  = static_cast<uint32_t>(q->ne[2]);
@@ -1775,8 +2326,19 @@ bool agx_kv_hybrid_ggml_flash_attn_uses_scratch(const struct ggml_tensor * dst) 
         return choose_gqa3_decode_splits(n_kv, n_head_kv, n_tokens) > 1u;
     }
     const uint32_t total_tok = (n_batch > 1u) ? (n_tokens * n_batch) : n_tokens;
+    if (head_dim == 256u) {
+        // Both dense/sparse MMA (hq_grps=n_head_q/8, threshold 64) and scalar epi (hq_grps=ceil(n_head_q/4), threshold 80)
+        // use split_partial_bo when n_kv >= 256 and base WGs are below their split-K thresholds.
+        const uint32_t hq_g8 = std::max<uint32_t>(1u, n_head_q / 8u);
+        const uint32_t hq_g4 = (n_head_q + 3u) / 4u;
+        return n_kv >= 256u && ((total_tok * hq_g8 < 64u) || (total_tok * hq_g4 < 80u));
+    }
     return choose_flash_decode_splits(n_kv, n_head_q, total_tok) > 1u;
 }
+
+extern "C" bool agx_kv_hybrid_dispatch_fa_d256_sparse_mma(
+    agx_kv_hybrid_pool *, agx_cdm_stream *, const struct ggml_tensor *,
+    const agx_ggml_flash_attn_epi *, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, agx_barrier_mode);
 
 bool agx_kv_hybrid_dispatch_ggml_flash_attn_ext(agx_kv_hybrid_pool *            pool,
                                                 agx_cdm_stream *                stream,
@@ -1823,6 +2385,243 @@ bool agx_kv_hybrid_dispatch_ggml_flash_attn_ext(agx_kv_hybrid_pool *            
     const int64_t  B          = q->ne[3];
     const int64_t  rk3        = q->ne[3] / k->ne[3];
     const int64_t  rv3        = q->ne[3] / v->ne[3];
+
+    // General head_dim (1..128, e.g. D=72 Vision ViT) single-pass Coopmat MMA FlashAttention
+    if (q->ne[0] != 64 && q->ne[0] != 128 && q->ne[0] != 256) {
+        const uint32_t hdim_u   = static_cast<uint32_t>(q->ne[0]);
+        const uint32_t d_tiles  = (hdim_u + 7u) / 8u;
+        const uint32_t k_is_f32 = (k->type == GGML_TYPE_F32) ? 1u : 0u;
+        const uint32_t v_is_f32 = (v->type == GGML_TYPE_F32) ? 1u : 0u;
+        const agx_kernel * k_gen = get_gen_mma_kernel(pool, d_tiles, k_is_f32, v_is_f32);
+        if (!k_gen) {
+            return false;
+        }
+        const uint32_t n_tok_u = static_cast<uint32_t>(q->ne[1]);
+        const uint32_t n_kv_u  = static_cast<uint32_t>(k->ne[1]);
+        const uint32_t n_hq_u  = static_cast<uint32_t>(q->ne[2]);
+        const uint32_t n_hkv_u = static_cast<uint32_t>(k->ne[2]);
+        const uint32_t n_bat_u = static_cast<uint32_t>(B);
+
+        uint32_t n_head_log2 = 1u;
+        while ((n_head_log2 << 1) <= n_hq_u) {
+            n_head_log2 <<= 1;
+        }
+        const float m0 = (max_bias > 0.0f) ? std::pow(2.0f, -(max_bias       ) / float(n_head_log2)) : 1.0f;
+        const float m1 = (max_bias > 0.0f) ? std::pow(2.0f, -(max_bias * 0.5f) / float(n_head_log2)) : 1.0f;
+
+        agx_push_fa_gen_mma pc = {};
+        pc.q_va          = base_q_va;
+        pc.k_va          = base_k_va;
+        pc.v_va          = base_v_va;
+        pc.mask_va       = base_mask_va;
+        pc.sinks_va      = sinks_va;
+        pc.out_va        = base_out_va;
+        pc.head_dim      = hdim_u;
+        pc.n_tokens      = n_tok_u;
+        pc.n_kv          = n_kv_u;
+        pc.n_head_q      = n_hq_u;
+        pc.n_head_kv     = n_hkv_u;
+        pc.n_batches     = n_bat_u;
+        pc.rk3           = static_cast<uint32_t>(rk3);
+        pc.rv3           = static_cast<uint32_t>(rv3);
+        pc.mask_ne2      = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
+        pc.mask_ne3      = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
+        pc.mask_is_f32   = (mask && mask->type == GGML_TYPE_F32) ? 1u : 0u;
+        pc.sinks_per_tok = (sinks && sinks->ne[1] > 1) ? 1u : 0u;
+        pc.q_nb1         = static_cast<uint32_t>(q->nb[1]);
+        pc.q_nb2         = static_cast<uint32_t>(q->nb[2]);
+        pc.q_nb3         = static_cast<uint32_t>(q->nb[3]);
+        pc.k_nb1         = static_cast<uint32_t>(k->nb[1]);
+        pc.k_nb2         = static_cast<uint32_t>(k->nb[2]);
+        pc.k_nb3         = static_cast<uint32_t>(k->nb[3]);
+        pc.v_nb1         = static_cast<uint32_t>(v->nb[1]);
+        pc.v_nb2         = static_cast<uint32_t>(v->nb[2]);
+        pc.v_nb3         = static_cast<uint32_t>(v->nb[3]);
+        pc.m_nb1         = mask ? static_cast<uint32_t>(mask->nb[1]) : 0u;
+        pc.m_nb2         = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
+        pc.m_nb3         = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
+        pc.out_nb3       = static_cast<uint32_t>(out_nb3);
+        pc.scale         = scale;
+        pc.logit_softcap = logit_softcap;
+        pc.max_bias      = max_bias;
+        pc.m0            = m0;
+        pc.m1            = m1;
+        pc.n_head_log2   = n_head_log2;
+
+        return agx_cdm_dispatch(stream, k_gen, n_hq_u, (n_tok_u + 31u) / 32u, n_bat_u, &pc, sizeof(pc), post_barrier);
+    }
+
+    // Dedicated HEAD_DIM=256 QSA/GQA Flash Attention (sparse -inf mask-skipping + Split-K + Wave 4 q_gate/OUT_F16 epilogue)
+    if (q->ne[0] == 256) {
+        uint32_t kt = 0u, vt = 0u;
+        if (!d256_kv_type_code(k->type, &kt) || !d256_kv_type_code(v->type, &vt)) {
+            return false;
+        }
+        const bool use_epi = (epi && epi->q_gate_va != 0ull) || (dst->type == GGML_TYPE_F16) ||
+                             (epi && (epi->extra_flags & AGX_ATTN_FLAG_OUT_F16) != 0u);
+        const uint32_t n_tok_u   = static_cast<uint32_t>(q->ne[1]);
+        const uint32_t n_kv_u    = static_cast<uint32_t>(k->ne[1]);
+        const uint32_t n_hq_u    = static_cast<uint32_t>(q->ne[2]);
+        const uint32_t n_hkv_u   = static_cast<uint32_t>(k->ne[2]);
+        const uint32_t n_bat_u   = static_cast<uint32_t>(B);
+        const uint32_t tot_tok   = n_tok_u * n_bat_u;
+        const uint32_t hq_grps   = (n_hq_u + 3u) / 4u;
+        const uint32_t base_wgs  = std::max<uint32_t>(1u, hq_grps * tot_tok);
+        uint32_t n_splits = 1u;
+        if (n_kv_u > 256u && base_wgs < 80u) {
+            const uint32_t max_by_kv = std::max<uint32_t>(1u, (n_kv_u + 127u) / 128u);
+            const uint32_t want      = (160u + base_wgs - 1u) / base_wgs;
+            n_splits = std::min<uint32_t>(std::min<uint32_t>(want, 32u), max_by_kv);
+        }
+
+        uint32_t n_head_log2 = 1u;
+        while ((n_head_log2 << 1) <= n_hq_u) {
+            n_head_log2 <<= 1;
+        }
+        const float m0 = (max_bias > 0.0f) ? std::pow(2.0f, -(max_bias       ) / float(n_head_log2)) : 1.0f;
+        const float m1 = (max_bias > 0.0f) ? std::pow(2.0f, -(max_bias * 0.5f) / float(n_head_log2)) : 1.0f;
+
+        // Wave 5: Dense D=256 GQA-8 Coopmat 8x8 MMA fastpath (2x less KV bandwidth + hardware MMA!)
+        static const uint32_t w5_fa_mask = []() -> uint32_t {
+            const char * env = std::getenv("GGML_AGX_W5_FUSE");
+            return (env && env[0]) ? (uint32_t) std::strtoul(env, nullptr, 0) : 0x7u;
+        }();
+        const bool qg_is_f16 = epi && (epi->extra_flags & AGX_ATTN_FLAG_QGATE_F16) != 0u;
+        if ((w5_fa_mask & 4u) != 0u && n_kv_u >= 64u && n_hkv_u > 0u &&
+            (n_hq_u % n_hkv_u) == 0u && ((n_hq_u / n_hkv_u) % 8u) == 0u && !qg_is_f16) {
+            if (agx_kv_hybrid_dispatch_fa_d256_sparse_mma(
+                    pool, stream, dst, epi, 0ull, 0u, 0u, 0u, 0u, 0u, post_barrier)) {
+                return true;
+            }
+        }
+
+        if (use_epi) {
+            const agx_kernel * k_p1 = get_d256_epi_p1_kernel(pool, kt, vt);
+            if (!k_p1) return false;
+            const bool qg_f16 = epi && (epi->extra_flags & AGX_ATTN_FLAG_QGATE_F16) != 0u;
+            const bool out_f16 = (dst->type == GGML_TYPE_F16) || (epi && (epi->extra_flags & AGX_ATTN_FLAG_OUT_F16) != 0u);
+            const uint32_t qg_elem_B = qg_f16 ? 2u : 4u;
+            const bool custom_qg_strides = epi && ((epi->extra_flags & AGX_ATTN_FLAG_INLINE_REL_BIAS) == 0u) &&
+                                           epi->inline_bias_nb1 != 0u && epi->inline_n_rel != 0u;
+
+            agx_push_fa_d256_epi pc = {};
+            pc.q_va          = base_q_va;
+            pc.k_va          = base_k_va;
+            pc.v_va          = base_v_va;
+            pc.mask_va       = base_mask_va;
+            pc.sinks_va      = sinks_va;
+            pc.out_va        = base_out_va;
+            pc.q_gate_va     = epi ? epi->q_gate_va : 0ull;
+            pc.n_tokens      = n_tok_u;
+            pc.n_kv          = n_kv_u;
+            pc.n_head_q      = n_hq_u;
+            pc.n_head_kv     = n_hkv_u;
+            pc.n_batches     = n_bat_u;
+            pc.n_splits      = n_splits;
+            pc.rk3           = static_cast<uint32_t>(rk3);
+            pc.rv3           = static_cast<uint32_t>(rv3);
+            pc.mask_ne2      = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
+            pc.mask_ne3      = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
+            pc.mask_is_f32   = (mask && mask->type == GGML_TYPE_F32) ? 1u : 0u;
+            pc.sinks_per_tok = (sinks && sinks->ne[1] > 1) ? 1u : 0u;
+            pc.q_nb1         = static_cast<uint32_t>(q->nb[1]);
+            pc.q_nb2         = static_cast<uint32_t>(q->nb[2]);
+            pc.q_nb3         = static_cast<uint32_t>(q->nb[3]);
+            pc.k_nb1         = static_cast<uint32_t>(k->nb[1]);
+            pc.k_nb2         = static_cast<uint32_t>(k->nb[2]);
+            pc.k_nb3         = static_cast<uint32_t>(k->nb[3]);
+            pc.v_nb1         = static_cast<uint32_t>(v->nb[1]);
+            pc.v_nb2         = static_cast<uint32_t>(v->nb[2]);
+            pc.v_nb3         = static_cast<uint32_t>(v->nb[3]);
+            pc.m_nb1         = mask ? static_cast<uint32_t>(mask->nb[1]) : 0u;
+            pc.m_nb2         = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
+            pc.m_nb3         = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
+            pc.out_nb3       = static_cast<uint32_t>(out_nb3);
+            pc.qg_nb1        = custom_qg_strides ? epi->inline_n_rel    : (n_hq_u * 256u * qg_elem_B);
+            pc.qg_nb2        = custom_qg_strides ? epi->inline_bias_nb1 : (256u * qg_elem_B);
+            pc.qg_nb3        = (epi && epi->q_gate_va) ? static_cast<uint32_t>(epi->q_gate_nb3) : 0u;
+            pc.out_flags     = (out_f16 ? 1u : 0u) | (qg_f16 ? 2u : 0u);
+            pc.scale         = scale;
+            pc.max_bias      = max_bias;
+            pc.logit_softcap = logit_softcap;
+            pc.m0            = m0;
+            pc.m1            = m1;
+            pc.n_head_log2   = n_head_log2;
+
+            if (n_splits == 1u) {
+                return agx_cdm_dispatch(stream, k_p1, hq_grps, tot_tok, 1u, &pc, sizeof(pc), post_barrier);
+            }
+            if (!ensure_split_partial_bo(pool, 2u * tot_tok, n_hq_u, n_splits)) return false;
+            const agx_kernel * k_p2 = get_d256_epi_p2_kernel(pool);
+            if (!k_p2) return false;
+            pc.partial_va = pool->split_partial_bo->gpu_va + AGX_SPLIT_CNT_RESERVE_B;
+            if (!agx_cdm_dispatch(stream, k_p1, hq_grps, tot_tok, n_splits, &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+                return false;
+            }
+            return agx_cdm_dispatch(stream, k_p2, n_hq_u, tot_tok, 1u, &pc, sizeof(pc), post_barrier);
+        }
+
+        const agx_kernel * k_p1 = get_d256_p1_kernel(pool, kt, vt);
+        if (!k_p1) {
+            return false;
+        }
+
+        agx_push_fa_d256 pc = {};
+        pc.q_va          = base_q_va;
+        pc.k_va          = base_k_va;
+        pc.v_va          = base_v_va;
+        pc.mask_va       = base_mask_va;
+        pc.sinks_va      = sinks_va;
+        pc.out_va        = base_out_va;
+        pc.n_tokens      = n_tok_u;
+        pc.n_kv          = n_kv_u;
+        pc.n_head_q      = n_hq_u;
+        pc.n_head_kv     = n_hkv_u;
+        pc.n_batches     = n_bat_u;
+        pc.n_splits      = n_splits;
+        pc.rk3           = static_cast<uint32_t>(rk3);
+        pc.rv3           = static_cast<uint32_t>(rv3);
+        pc.mask_ne2      = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
+        pc.mask_ne3      = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
+        pc.mask_is_f32   = (mask && mask->type == GGML_TYPE_F32) ? 1u : 0u;
+        pc.sinks_per_tok = (sinks && sinks->ne[1] > 1) ? 1u : 0u;
+        pc.q_nb1         = static_cast<uint32_t>(q->nb[1]);
+        pc.q_nb2         = static_cast<uint32_t>(q->nb[2]);
+        pc.q_nb3         = static_cast<uint32_t>(q->nb[3]);
+        pc.k_nb1         = static_cast<uint32_t>(k->nb[1]);
+        pc.k_nb2         = static_cast<uint32_t>(k->nb[2]);
+        pc.k_nb3         = static_cast<uint32_t>(k->nb[3]);
+        pc.v_nb1         = static_cast<uint32_t>(v->nb[1]);
+        pc.v_nb2         = static_cast<uint32_t>(v->nb[2]);
+        pc.v_nb3         = static_cast<uint32_t>(v->nb[3]);
+        pc.m_nb1         = mask ? static_cast<uint32_t>(mask->nb[1]) : 0u;
+        pc.m_nb2         = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
+        pc.m_nb3         = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
+        pc.out_nb3       = static_cast<uint32_t>(out_nb3);
+        pc.scale         = scale;
+        pc.max_bias      = max_bias;
+        pc.logit_softcap = logit_softcap;
+        pc.m0            = m0;
+        pc.m1            = m1;
+        pc.n_head_log2   = n_head_log2;
+
+        if (n_splits == 1u) {
+            return agx_cdm_dispatch(stream, k_p1, hq_grps, tot_tok, 1u, &pc, sizeof(pc), post_barrier);
+        }
+        // Each D256 split slot uses 260 floats <= 2 * 132 floats
+        if (!ensure_split_partial_bo(pool, 2u * tot_tok, n_hq_u, n_splits)) {
+            return false;
+        }
+        const agx_kernel * k_p2 = get_d256_p2_kernel(pool);
+        if (!k_p2) {
+            return false;
+        }
+        pc.partial_va = pool->split_partial_bo->gpu_va + AGX_SPLIT_CNT_RESERVE_B;
+        if (!agx_cdm_dispatch(stream, k_p1, hq_grps, tot_tok, n_splits, &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+            return false;
+        }
+        return agx_cdm_dispatch(stream, k_p2, n_hq_u, tot_tok, 1u, &pc, sizeof(pc), post_barrier);
+    }
     const uint32_t n_tiles64  = static_cast<uint32_t>((k->ne[1] + 63) / 64);
     const uint32_t rel_extent = has_banded ? static_cast<uint32_t>(dst->op_params[6]) : 0u;
     const uint32_t rel_t_len  = rtab ? static_cast<uint32_t>(rtab->ne[0]) : 0u;
@@ -2002,6 +2801,135 @@ bool agx_kv_hybrid_dispatch_ggml_flash_attn_ext(agx_kv_hybrid_pool *            
         }
     }
     return true;
+}
+
+extern "C" bool agx_kv_hybrid_dispatch_fa_d256_sparse_mma(agx_kv_hybrid_pool *            pool,
+                                               agx_cdm_stream *                stream,
+                                               const struct ggml_tensor *      dst,
+                                               const agx_ggml_flash_attn_epi * epi,
+                                               uint64_t                        idx_va,
+                                               uint32_t                        k_sel,
+                                               uint32_t                        idx_nb1,
+                                               uint32_t                        idx_nb2,
+                                               uint32_t                        idx_nb3,
+                                               uint32_t                        idx_is_u16,
+                                               agx_barrier_mode                post_barrier) {
+    if (!pool || !stream || !dst || dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    const ggml_tensor * q     = dst->src[0]; // [256, N, Hq, B]
+    const ggml_tensor * k     = dst->src[1]; // [256, KV, Hkv, B]
+    const ggml_tensor * v     = dst->src[2]; // [256, KV, Hkv, B]
+    const ggml_tensor * mask  = (idx_va != 0ull) ? nullptr : dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    if (!q || !k || !v || q->ne[0] != 256) return false;
+    const uint32_t n_hq_u  = static_cast<uint32_t>(q->ne[2]);
+    const uint32_t n_hkv_u = static_cast<uint32_t>(k->ne[2]);
+    if (n_hkv_u == 0u || (n_hq_u % n_hkv_u) != 0u || ((n_hq_u / n_hkv_u) % 8u) != 0u) {
+        return false;
+    }
+    const uint32_t kt = (k->type == GGML_TYPE_F16) ? 0u : (k->type == GGML_TYPE_Q8_0) ? 1u : (k->type == GGML_TYPE_F32) ? 2u : 99u;
+    const uint32_t vt = (v->type == GGML_TYPE_F16) ? 0u : (v->type == GGML_TYPE_Q8_0) ? 1u : (v->type == GGML_TYPE_F32) ? 2u : 99u;
+    if (kt >= 3u || vt >= 3u) return false;
+    const bool out_f16 = (dst->type == GGML_TYPE_F16) || (epi && (epi->extra_flags & AGX_ATTN_FLAG_OUT_F16) != 0u);
+    const agx_kernel * k_p1 = get_d256_sparse_p1_kernel(pool, kt, vt, out_f16 ? 1u : 0u);
+    if (!k_p1) return false;
+
+    float scale = 0.0f, max_bias = 0.0f, logit_softcap = 0.0f;
+    std::memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+    std::memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    std::memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    // NOTE: fa_d256_sparse_mma.comp already divides s0 / pc.logit_softcap inside tanh(); do NOT pre-divide scale!
+    uint32_t n_head_log2 = 1u;
+    while ((n_head_log2 << 1u) <= n_hq_u) n_head_log2 <<= 1u;
+    const float m0 = std::pow(2.0f, -max_bias / static_cast<float>(n_head_log2));
+    const float m1 = std::pow(2.0f, -max_bias / static_cast<float>(n_head_log2 * 2u));
+
+    const uint32_t n_tok_u = static_cast<uint32_t>(q->ne[1]);
+    const uint32_t n_kv_u  = static_cast<uint32_t>(k->ne[1]);
+    const uint32_t n_bat_u = static_cast<uint32_t>(q->ne[3]);
+    const uint32_t tot_tok = n_tok_u * n_bat_u;
+    const uint32_t hq_grps = n_hq_u / 8u;
+    const uint32_t eff_k   = (idx_va != 0ull) ? k_sel : n_kv_u;
+
+    uint32_t n_splits = 1u;
+    if (tot_tok * hq_grps < 64u && eff_k >= 256u) {
+        const uint32_t want = (64u + tot_tok * hq_grps - 1u) / std::max(tot_tok * hq_grps, 1u);
+        n_splits = std::min<uint32_t>(want, std::min<uint32_t>(16u, (eff_k + 127u) / 128u));
+        if (n_splits < 2u) n_splits = 1u;
+    }
+
+    const bool custom_qg_strides = epi && ((epi->extra_flags & AGX_ATTN_FLAG_INLINE_REL_BIAS) == 0u) &&
+                                   epi->inline_bias_nb1 != 0u && epi->inline_n_rel != 0u;
+    // NOTE: In fa_d256_sparse_mma.comp, qg_nb1 = head stride (h_q), qg_nb2 = token stride (tok)!
+    const uint32_t qg_head_stride = custom_qg_strides ? epi->inline_bias_nb1 : (256u * 4u);
+    const uint32_t qg_tok_stride  = custom_qg_strides ? epi->inline_n_rel    : (n_hq_u * 256u * 4u);
+
+    const uint64_t base_out_va = (epi && epi->out_va) ? epi->out_va : agx_tensor_gpu_va(dst);
+    const uint64_t out_nb3     = (epi && epi->out_va) ? epi->out_nb3 : static_cast<uint64_t>(dst->nb[3]);
+
+    agx_push_fa_d256_sparse pc = {};
+    pc.q_va          = agx_tensor_gpu_va(q);
+    pc.k_va          = agx_tensor_gpu_va(k);
+    pc.v_va          = agx_tensor_gpu_va(v);
+    pc.idx_va        = idx_va;
+    pc.mask_va       = mask ? agx_tensor_gpu_va(mask) : 0ull;
+    pc.sinks_va      = sinks ? agx_tensor_gpu_va(sinks) : 0ull;
+    pc.qgate_va      = (epi && epi->q_gate_va) ? epi->q_gate_va : 0ull;
+    pc.out_va        = base_out_va;
+    pc.n_tokens      = n_tok_u;
+    pc.n_kv          = n_kv_u;
+    pc.k_sel         = k_sel;
+    pc.n_head_q      = n_hq_u;
+    pc.n_head_kv     = n_hkv_u;
+    pc.n_batches     = n_bat_u;
+    pc.n_splits      = n_splits;
+    pc.rk3           = static_cast<uint32_t>(std::max<int64_t>(1, q->ne[3] / std::max<int64_t>(1, k->ne[3])));
+    pc.rv3           = static_cast<uint32_t>(std::max<int64_t>(1, q->ne[3] / std::max<int64_t>(1, v->ne[3])));
+    pc.idx_nb1       = idx_nb1;
+    pc.idx_nb2       = idx_nb2;
+    pc.idx_nb3       = idx_nb3;
+    pc.idx_is_u16    = idx_is_u16;
+    pc.mask_ne2      = mask ? static_cast<uint32_t>(mask->ne[2]) : 1u;
+    pc.mask_ne3      = mask ? static_cast<uint32_t>(mask->ne[3]) : 1u;
+    pc.mask_is_f32   = (mask && mask->type == GGML_TYPE_F32) ? 1u : 0u;
+    pc.sinks_per_tok = (sinks && sinks->ne[1] > 1) ? 1u : 0u;
+    pc.q_nb1         = static_cast<uint32_t>(q->nb[1]);
+    pc.q_nb2         = static_cast<uint32_t>(q->nb[2]);
+    pc.q_nb3         = static_cast<uint32_t>(q->nb[3]);
+    pc.k_nb1         = static_cast<uint32_t>(k->nb[1]);
+    pc.k_nb2         = static_cast<uint32_t>(k->nb[2]);
+    pc.k_nb3         = static_cast<uint32_t>(k->nb[3]);
+    pc.v_nb1         = static_cast<uint32_t>(v->nb[1]);
+    pc.v_nb2         = static_cast<uint32_t>(v->nb[2]);
+    pc.v_nb3         = static_cast<uint32_t>(v->nb[3]);
+    pc.m_nb1         = mask ? static_cast<uint32_t>(mask->nb[1]) : 0u;
+    pc.m_nb2         = mask ? static_cast<uint32_t>(mask->nb[2]) : 0u;
+    pc.m_nb3         = mask ? static_cast<uint32_t>(mask->nb[3]) : 0u;
+    pc.qg_nb1        = qg_head_stride;
+    pc.qg_nb2        = qg_tok_stride;
+    pc.qg_nb3        = (epi && epi->q_gate_va) ? static_cast<uint32_t>(epi->q_gate_nb3) : 0u;
+    pc.out_nb3       = static_cast<uint32_t>(out_nb3);
+    pc.scale         = scale;
+    pc.logit_softcap = logit_softcap;
+    pc.max_bias      = max_bias;
+    pc.m0            = m0;
+    pc.m1            = m1;
+    pc.n_head_log2   = n_head_log2;
+
+    if (n_splits == 1u) {
+        return agx_cdm_dispatch(stream, k_p1, hq_grps, tot_tok, 1u, &pc, sizeof(pc), post_barrier);
+    }
+    if (!ensure_split_partial_bo(pool, 2u * tot_tok, n_hq_u, n_splits)) {
+        return false;
+    }
+    const agx_kernel * k_p2 = get_d256_sparse_p2_kernel(pool, out_f16 ? 1u : 0u);
+    if (!k_p2) return false;
+    pc.partial_va = pool->split_partial_bo->gpu_va + AGX_SPLIT_CNT_RESERVE_B;
+    if (!agx_cdm_dispatch(stream, k_p1, hq_grps, tot_tok, n_splits, &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+        return false;
+    }
+    return agx_cdm_dispatch(stream, k_p2, n_hq_u, tot_tok, 1u, &pc, sizeof(pc), post_barrier);
 }
 
 bool agx_kv_hybrid_dispatch_ggml_flash_attn(agx_kv_hybrid_pool *       pool,
