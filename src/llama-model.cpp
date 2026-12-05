@@ -1822,6 +1822,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu_dev == nullptr) {
+        throw std::runtime_error(format("%s: no CPU backend found", __func__));
+    }
+
+    ggml_backend_dev_props cpu_props;
+    ggml_backend_dev_get_props(cpu_dev, &cpu_props);
+    const bool cpu_mmap_support = llama_mmap::SUPPORTED && cpu_props.caps.mmap_support && cpu_props.caps.buffer_from_host_ptr;
+
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
@@ -1833,16 +1842,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
-    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
-        for (const auto & dev : devices) {
-            ggml_backend_dev_props props;
-            ggml_backend_dev_get_props(dev.dev, &props);
-            if (!props.caps.mmap_support) {
-                ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
-                break;
-            }
-        }
+    // when AUTO disables full-model mmap because an accelerator lacks mmap_support (e.g. AGX0 / iGPUs),
+    // keep file-backed mmap available for CPU-only weights and lazy CPU tensors (e.g. per_layer_token_embd)
+    ml.use_mmap_cpu = !ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && !ml.files.empty() && cpu_mmap_support;
+
+    // lazy tensors always reside on the CPU backend (lazy_read::buft()), so AUTO only falls back to OFF
+    // when the CPU backend itself cannot mmap them
+    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap && !cpu_mmap_support) {
+        ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
     }
 
     const char * load_mode_name = params.load_mode == LLAMA_LOAD_MODE_AUTO
@@ -1859,11 +1866,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // add CPU buffer types as a fallback
         buft_list.insert(buft_list.end(), pimpl->cpu_buft_list.begin(), pimpl->cpu_buft_list.end());
         pimpl->gpu_buft_list.emplace(dev.dev, std::move(buft_list));
-    }
-
-    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    if (cpu_dev == nullptr) {
-        throw std::runtime_error(format("%s: no CPU backend found", __func__));
     }
 
     // calculate the split points
@@ -2205,10 +2207,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         std::vector<ggml_backend_buffer_ptr> bufs;
 
-        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
+        // a lazy context is mapped whatever the load mode, and CPU-only weights stay mapped under AUTO
+        // when an accelerator disables full-model mmap; the memory-fit pass maps nothing
+        const bool is_cpu_mapped  = ml.use_mmap_cpu && !ml.no_alloc && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if ((ml.use_mmap || is_cpu_mapped || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 

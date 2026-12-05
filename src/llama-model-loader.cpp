@@ -1502,9 +1502,29 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
+bool llama_model_loader::has_cpu_mmap() const {
+    if (!use_mmap_cpu || no_alloc || files.empty()) {
+        return false;
+    }
+
+    auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        return false;
+    }
+
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+    for (const auto & [key, ctx_ptr] : ctx_map) {
+        if (!key.lazy && key.buft == cpu_buft && ctx_ptr && ggml_get_first_tensor(ctx_ptr.get()) != nullptr) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
-    // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
-    if (use_mmap || lazy.any()) {
+    // note: read_lazy and CPU-only mmap also require mappings even when full-model mmap is disabled
+    if (use_mmap || lazy.any() || has_cpu_mmap()) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
@@ -1793,7 +1813,7 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
+        const bool from_mapping = use_mmap || lazy.has(cur) || (use_mmap_cpu && cur->data == nullptr);
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
@@ -1956,7 +1976,7 @@ bool llama_model_loader::load_all_data(
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
         // unmap offloaded tensors and metadata
-        if (use_mmap) {
+        if (!mappings.empty()) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
