@@ -3,6 +3,14 @@
 #include "agx-drm.h"
 #include "agx-cdm.h"
 #include "agx-compiler.h"
+#if defined(__GNUC__) || defined(__clang__)
+#    pragma GCC diagnostic push
+#    pragma GCC diagnostic ignored "-Wunused-variable"
+#endif
+#include "agx-graph-shaders.h"
+#if defined(__GNUC__) || defined(__clang__)
+#    pragma GCC diagnostic pop
+#endif
 
 #include "ggml-backend-impl.h"
 #if defined(__GNUC__) || defined(__clang__)
@@ -17,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -120,6 +129,18 @@ struct agx_device_state {
     ggml_backend_buffer_type buft_repack{};
     ggml_backend_buffer_type buft_host{};
     ggml_backend_buffer_type_t extra_bufts[2] = { nullptr, nullptr };
+
+    // Wave 1: Lightweight auxiliary CDM stream & scratch BO for batched GPU sampling
+    // and zero-sync D2D tensor copies (shares st->drm FIFO queue without touching ctx->stream replay cache).
+    std::mutex               aux_mtx;
+    std::atomic<bool>        aux_active{false};
+    agx_cdm_stream *         aux_stream       = nullptr;
+    agx_bo *                 aux_scratch_bo   = nullptr;
+    size_t                   aux_scratch_cap  = 0;
+    const agx_kernel *       k_copy_u32       = nullptr;
+    const agx_kernel *       k_sample_scatter = nullptr;
+    const agx_kernel *       k_sample_argmax  = nullptr;
+    const agx_kernel *       k_sample_stoch   = nullptr;
 };
 
 static agx_device_state * g_agx_dev0 = nullptr;
@@ -613,6 +634,12 @@ static void agx_backend_synchronize(ggml_backend_t backend) {
     if (ctx && ctx->stream) {
         agx_cdm_wait(ctx->stream, nullptr);
     }
+    if (g_agx_dev0 && g_agx_dev0->aux_active.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_agx_dev0->aux_mtx);
+        if (g_agx_dev0->aux_stream && agx_cdm_in_flight_point(g_agx_dev0->aux_stream) != 0) {
+            agx_cdm_wait(g_agx_dev0->aux_stream, nullptr);
+        }
+    }
     agx_pp_set_async_in_flight(0u);
 }
 
@@ -776,6 +803,40 @@ static void agx_compute_cgraph_fingerprint(const struct ggml_cgraph * cgraph,
     *out_hi = h1;
 }
 
+// Wave 1 multi-seq GDN safety signature for REPLAY-M8:
+// For single-seq graphs (n_rs <= 1) or non-recurrent graphs, returns 0 (always safe).
+// For multi-seq graphs (n_rs > 1), returns (0x8000 | base) iff rs_s_copy[i] == base + i
+// for all i, else 0x7FFF (non-identity permutation/reset), guaranteeing that multi-seq
+// in-place GET_ROWS absorption in agx-graph-exec.cpp never aliases across changing s_copy!
+static uint16_t agx_compute_rs_scopy_sig(const struct ggml_cgraph * cgraph) {
+    if (!cgraph) {
+        return 0u;
+    }
+    const struct ggml_tensor * sc = nullptr;
+    for (int i = 0; i < cgraph->n_leafs; ++i) {
+        const struct ggml_tensor * lf = cgraph->leafs[i];
+        if (lf && lf->type == GGML_TYPE_I32 && lf->name[0] == 'r' && std::strcmp(lf->name, "rs_s_copy") == 0) {
+            sc = lf;
+            break;
+        }
+    }
+    if (!sc || sc->ne[0] <= 1 || !sc->data) {
+        return 0u;
+    }
+    const int64_t n = sc->ne[0];
+    const int32_t * vals = static_cast<const int32_t *>(sc->data);
+    const int32_t base = vals[0];
+    if (base < 0 || base > 0x7FFE) {
+        return 0x7FFFu;
+    }
+    for (int64_t i = 1; i < n; ++i) {
+        if (vals[i] != base + static_cast<int32_t>(i)) {
+            return 0x7FFFu;
+        }
+    }
+    return static_cast<uint16_t>(0x8000u | (static_cast<uint32_t>(base) & 0x7FFFu));
+}
+
 static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     auto * ctx = static_cast<agx_backend_context *>(backend->context);
     if (!ctx || !ctx->drm || !ctx->stream) {
@@ -820,7 +881,7 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
         const int scan_lim = std::min(cgraph->n_nodes, 128);
         for (int i = 0; i < scan_lim; ++i) {
             const struct ggml_tensor * nd = cgraph->nodes[i];
-            if (!nd || !nd->src[0] || !nd->src[1]) continue;
+            if (!nd || (nd->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !nd->src[0] || !nd->src[1]) continue;
             if (nd->op == GGML_OP_GET_ROWS &&
                 std::strcmp(nd->src[0]->name, "token_embd.weight") == 0) {
                 is_large_pp = (nd->src[1]->ne[0] > 8);
@@ -830,18 +891,34 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
     }
 
     const bool use_megakernel = agx_megakernel_enabled();
-    // Gate 8-slot M=1..8 CDM replay cache to full target graphs (n_nodes >= 1024, ~753 dispatches / 3.5ms encode).
-    // Small DSpark drafter graphs (3-layer Draft has ~300 ggml nodes fusing into 29 dispatches / 0.08ms encode)
-    // stay on the Wave 12 0-wait pipelined double-ring so async Inject -> Draft overlap & parity are preserved!
-    const bool use_cache_m8   = agx_cdm_cache_m8_enabled() && (cgraph->n_nodes >= 1024) && !(w60_async_pp && is_large_pp);
+    // Gate 8-slot M=1..8 CDM replay cache to full target graphs (n_nodes >= 1024, ~753 dispatches / 3.5ms encode)
+    // AND Qwen4 1-layer MTP draft graphs (~100-180 nodes alternating Inject+Draft M=2..4 & Draft M=1, ~0.3ms encode!).
+    // Small Inkling DSpark drafter graphs (3-layer Draft) stay on the Wave 12 0-wait pipelined double-ring!
+    bool is_qwen4_mtp = false;
+    if (cgraph->n_nodes >= 64 && cgraph->n_nodes < 1024) {
+        const int scan_mtp = std::min(cgraph->n_nodes, 32);
+        for (int i = 0; i < scan_mtp; ++i) {
+            const struct ggml_tensor * nd = cgraph->nodes[i];
+            if (nd && std::strncmp(nd->name, "mtp_", 4) == 0) {
+                is_qwen4_mtp = true;
+                break;
+            }
+        }
+    }
+    const bool use_cache_m8   = agx_cdm_cache_m8_enabled() &&
+                                (cgraph->n_nodes >= 1024 || is_qwen4_mtp) &&
+                                !(w60_async_pp && is_large_pp);
     if (!use_cache_m8 && ctx->last_replay_megakernel != use_megakernel) {
         agx_cdm_stream_invalidate_replay(ctx->stream);
     }
 
-    const uint32_t dspark_hint = g_agx_dspark_draft_hint_mirror.load(std::memory_order_relaxed);
+    const uint32_t dspark_hint  = g_agx_dspark_draft_hint_mirror.load(std::memory_order_relaxed);
+    const uint16_t rs_scopy_sig = agx_compute_rs_scopy_sig(cgraph);
+    const uint32_t replay_hint  = (dspark_hint & 0xFFFFu) | (static_cast<uint32_t>(rs_scopy_sig) << 16u);
     const bool can_replay = !ctx->debug && !ctx->profile &&
                             cgraph->uid != 0 &&
                             !(w60_async_pp && is_large_pp) &&
+                            (use_cache_m8 || rs_scopy_sig == 0u) &&
                             agx_cdm_replay_enabled();
 
     agx_cdm_replay_key m8_key{};
@@ -856,7 +933,7 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
         // 1. O(1) fast-path lookup by cgraph->uid across all 8 cache slots (< 50 ns)
         int hit_slot = agx_cdm_stream_find_cache_uid(ctx->stream, cgraph->uid, cgraph->n_nodes,
                                                      first_node, last_node, bo_epoch,
-                                                     dspark_hint, use_megakernel);
+                                                     replay_hint, use_megakernel);
         // 2. Structural + VA 128-bit fingerprint lookup (~20 us) handles M-switches after
         //    llama_context rebuilds the graph with a brand-new cgraph->uid!
         if (hit_slot < 0) {
@@ -865,7 +942,7 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
             m8_key.first_node     = first_node;
             m8_key.last_node      = last_node;
             m8_key.bo_epoch       = bo_epoch;
-            m8_key.dspark_hint    = dspark_hint;
+            m8_key.dspark_hint    = replay_hint;
             m8_key.use_megakernel = use_megakernel;
             agx_compute_cgraph_fingerprint(cgraph, &m8_key.fp_lo, &m8_key.fp_hi);
             has_m8_fp = true;
@@ -977,7 +1054,7 @@ static enum ggml_status agx_backend_graph_compute(ggml_backend_t backend, struct
                 m8_key.n_nodes        = cgraph->n_nodes;
                 m8_key.first_node     = cgraph->nodes[0];
                 m8_key.last_node      = cgraph->nodes[cgraph->n_nodes - 1];
-                m8_key.dspark_hint    = dspark_hint;
+                m8_key.dspark_hint    = replay_hint;
                 m8_key.use_megakernel = use_megakernel;
                 agx_compute_cgraph_fingerprint(cgraph, &m8_key.fp_lo, &m8_key.fp_hi);
             }
@@ -1029,7 +1106,14 @@ static void agx_backend_event_record(ggml_backend_t backend, ggml_backend_event_
     auto * ctx = static_cast<agx_backend_context *>(backend->context);
     if (event && event->context) {
         auto * ev = static_cast<agx_event_state *>(event->context);
-        const uint64_t pt = (ctx && ctx->stream) ? agx_cdm_in_flight_point(ctx->stream) : 0ULL;
+        uint64_t pt = (ctx && ctx->stream) ? agx_cdm_in_flight_point(ctx->stream) : 0ULL;
+        if (g_agx_dev0 && g_agx_dev0->aux_active.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(g_agx_dev0->aux_mtx);
+            if (g_agx_dev0->aux_stream) {
+                const uint64_t pt_aux = agx_cdm_in_flight_point(g_agx_dev0->aux_stream);
+                if (pt_aux > pt) pt = pt_aux;
+            }
+        }
         ev->drm.store(ctx ? ctx->drm : nullptr, std::memory_order_relaxed);
         ev->timeline_point.store(pt, std::memory_order_release);
     }
@@ -1209,8 +1293,11 @@ static bool agx_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor
         const ggml_backend_buffer_t buf = op->src[0]->buffer;
         const auto * bctx = static_cast<const agx_buffer_ctx *>(buf->context);
         const bool is_zero_probe = (buf->size == 0 && (bctx == nullptr || bctx->bo == nullptr));
+        const bool is_q4_embd = (op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q4_K) &&
+                                std::strstr(op->src[0]->name, "embd") != nullptr;
         if (is_zero_probe &&
             buf->buft == &st->buft_default &&
+            !is_q4_embd &&
             agx_repack_supports_tensor(op->src[0])) {
             return false;
         }
@@ -1359,6 +1446,20 @@ static void * agx_reg_get_proc_address(ggml_backend_reg_t reg, const char * name
         std::memcpy(&p, &fn, sizeof(p));
         return p;
     }
+    if (std::strcmp(name, "agx_sample_batch_logits") == 0) {
+        agx_sample_batch_logits_fn fn = agx_sample_batch_logits;
+        void * p = nullptr;
+        static_assert(sizeof(p) == sizeof(fn), "function pointer size mismatch");
+        std::memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
+    if (std::strcmp(name, "agx_copy_tensor_bytes_async") == 0) {
+        agx_copy_tensor_bytes_async_fn fn = agx_copy_tensor_bytes_async;
+        void * p = nullptr;
+        static_assert(sizeof(p) == sizeof(fn), "function pointer size mismatch");
+        std::memcpy(&p, &fn, sizeof(p));
+        return p;
+    }
     return nullptr;
 }
 
@@ -1431,6 +1532,81 @@ static int agx_backend_score() {
     return agx_drm_get_device_count() > 0 ? 100 : 0;
 }
 #endif
+
+static bool agx_tensor_range_valid(agx_device_state * st, const struct ggml_tensor * t,
+                                   size_t offset, size_t n_bytes, uint64_t * out_va,
+                                   bool * out_repacked = nullptr) {
+    if (!st || !t || !t->buffer || !t->buffer->context || !t->data) {
+        return false;
+    }
+    if (!agx_dev_supports_buft(&st->dev, t->buffer->buft)) {
+        return false;
+    }
+    const auto * bctx = static_cast<const agx_buffer_ctx *>(t->buffer->context);
+    if (!bctx->bo || bctx->gpu_va == 0ull || !bctx->cpu_ptr) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(bctx->cpu_ptr);
+    const uintptr_t ptr  = reinterpret_cast<uintptr_t>(t->data);
+    if (ptr < base) {
+        return false;
+    }
+    const size_t rel = static_cast<size_t>(ptr - base);
+    if (rel > bctx->size || offset > bctx->size - rel || n_bytes > bctx->size - rel - offset) {
+        return false;
+    }
+    if (out_va) {
+        *out_va = bctx->gpu_va + static_cast<uint64_t>(rel + offset);
+    }
+    if (out_repacked) {
+        *out_repacked = bctx->is_repacked;
+    }
+    return true;
+}
+
+static agx_cdm_stream * agx_dev_ensure_aux_stream_locked(agx_device_state * st) {
+    if (!st || !st->drm) {
+        return nullptr;
+    }
+    if (!st->aux_stream) {
+        st->aux_stream = agx_cdm_stream_create(st->drm, 64u * 1024u, 256u * 1024u, 256u * 1024u);
+        if (st->aux_stream) {
+            st->aux_active.store(true, std::memory_order_release);
+        }
+    }
+    return st->aux_stream;
+}
+
+static agx_bo * agx_dev_ensure_aux_scratch_locked(agx_device_state * st, size_t need_bytes) {
+    if (!st || !st->drm) {
+        return nullptr;
+    }
+    if (st->aux_scratch_bo && st->aux_scratch_cap >= need_bytes) {
+        return st->aux_scratch_bo;
+    }
+    if (st->aux_stream && agx_cdm_in_flight_point(st->aux_stream) != 0) {
+        agx_cdm_wait(st->aux_stream, nullptr);
+    }
+    if (st->aux_scratch_bo) {
+        agx_bo_free(st->drm, st->aux_scratch_bo);
+        st->aux_scratch_bo  = nullptr;
+        st->aux_scratch_cap = 0;
+    }
+    const size_t alloc_B = std::max<size_t>(256u * 1024u, agx_align_up(need_bytes, AGX_PAGE_SIZE));
+    st->aux_scratch_bo = agx_bo_alloc(st->drm, alloc_B, AGX_BO_SLC_PIN | AGX_BO_WRITEBACK, "agx-aux-scratch");
+    if (st->aux_scratch_bo) {
+        st->aux_scratch_cap = st->aux_scratch_bo->size;
+    }
+    return st->aux_scratch_bo;
+}
+
+static inline float agx_splitmix64_u01(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x = x ^ (x >> 31);
+    return static_cast<float>(x >> 40) * (1.0f / 16777216.0f);
+}
 
 } // namespace
 
@@ -1510,6 +1686,439 @@ void ggml_backend_agx_get_device_memory(int device, size_t * free_bytes, size_t 
 ggml_backend_reg_t ggml_backend_agx_reg(void) {
     agx_get_or_init_dev0(&g_agx_reg);
     return &g_agx_reg;
+}
+
+bool agx_copy_tensor_bytes_async(ggml_backend_t             backend,
+                                 const struct ggml_tensor * src,
+                                 size_t                     src_offset,
+                                 struct ggml_tensor *       dst,
+                                 size_t                     dst_offset,
+                                 size_t                     n_bytes) {
+    if (n_bytes == 0u) {
+        return true;
+    }
+    if (!src || !dst) {
+        return false;
+    }
+    if (backend && !ggml_backend_is_agx(backend)) {
+        return false;
+    }
+    auto * st = agx_get_or_init_dev0(&g_agx_reg);
+    if (!st || !st->available) {
+        return false;
+    }
+    agx_drm_device * drm      = agx_dev_ensure_open(st);
+    agx_compiler *   compiler = agx_dev_ensure_compiler(st);
+    if (!drm || !compiler) {
+        return false;
+    }
+
+    uint64_t src_va = 0ull, dst_va = 0ull;
+    bool src_rep = false, dst_rep = false;
+    if (!agx_tensor_range_valid(st, src, src_offset, n_bytes, &src_va, &src_rep) ||
+        !agx_tensor_range_valid(st, dst, dst_offset, n_bytes, &dst_va, &dst_rep)) {
+        return false;
+    }
+    if (src_rep || dst_rep) {
+        return false;
+    }
+    if (src_va == dst_va) {
+        return true;
+    }
+    if (((src_va | dst_va | n_bytes) & 3ull) != 0ull) {
+        return false;
+    }
+    // Require non-overlapping ranges for parallel GPU memcpy
+    if (!(src_va + n_bytes <= dst_va || dst_va + n_bytes <= src_va)) {
+        return false;
+    }
+    if (n_bytes > static_cast<size_t>(UINT32_MAX) * 4u) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(st->aux_mtx);
+    agx_cdm_stream * stream = agx_dev_ensure_aux_stream_locked(st);
+    if (!stream) {
+        return false;
+    }
+    if (!st->k_copy_u32) {
+        agx_compile_opts opts{};
+        opts.push_constant_bytes = sizeof(agx_copy_u32_push);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        st->k_copy_u32 = agx_compiler_compile_glsl(compiler, "agx_copy_u32_w1", k_glsl_agx_copy_u32, opts);
+        if (!st->k_copy_u32) {
+            return false;
+        }
+    }
+
+    const uint32_t n_u32      = static_cast<uint32_t>(n_bytes >> 2u);
+    const uint32_t use_vec4   = (((src_va | dst_va) & 15ull) == 0ull && (n_u32 & 3u) == 0u) ? 1u : 0u;
+    const uint32_t work_items = use_vec4 ? (n_u32 >> 2u) : n_u32;
+    const uint32_t gx         = std::min<uint32_t>(std::max<uint32_t>(1u, (work_items + 255u) / 256u), 160u);
+
+    agx_copy_u32_push pc{};
+    pc.src_va        = src_va;
+    pc.dst_va        = dst_va;
+    pc.n_u32         = n_u32;
+    pc.use_vec4      = use_vec4;
+    pc.total_threads = gx * 256u;
+
+    agx_cdm_stream_reset(stream);
+    if (!agx_cdm_dispatch(stream, st->k_copy_u32, gx, 1u, 1u, &pc, sizeof(pc), AGX_BARRIER_STRONG_USC)) {
+        return false;
+    }
+    if (agx_cdm_submit(stream, /*wait=*/false, nullptr) != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool agx_sample_batch_logits(ggml_backend_t               backend,
+                             const struct ggml_tensor *   default_logits_tensor,
+                             const agx_sample_slot_desc * slots,
+                             uint32_t                     n_slots,
+                             uint32_t                     flags,
+                             int32_t *                    out_tokens,
+                             float *                      out_probs) {
+    if (!slots || n_slots == 0u || !out_tokens) {
+        return false;
+    }
+    if (backend && !ggml_backend_is_agx(backend)) {
+        return false;
+    }
+    auto * st = agx_get_or_init_dev0(&g_agx_reg);
+    if (!st || !st->available) {
+        return false;
+    }
+    agx_drm_device * drm      = agx_dev_ensure_open(st);
+    agx_compiler *   compiler = agx_dev_ensure_compiler(st);
+    if (!drm || !compiler) {
+        return false;
+    }
+
+    const bool preserve_logits = (flags & AGX_SAMPLE_FLAG_PRESERVE_LOGITS) != 0u;
+
+    // Validate all slots and stage deduplicated biases / valid penalties
+    struct staged_slot_meta {
+        uint64_t logits_va = 0ull;
+        uint32_t n_vocab   = 0u;
+        uint32_t pen_beg   = 0u;
+        uint32_t pen_cnt   = 0u;
+        uint32_t bias_beg  = 0u;
+        uint32_t bias_cnt  = 0u;
+        bool     is_greedy = true;
+    };
+
+    std::vector<staged_slot_meta> meta(n_slots);
+    std::vector<agx_sample_penalty_entry> staged_pens;
+    std::vector<agx_sample_bias_entry>    staged_biases;
+
+    uint32_t max_vocab   = 0u;
+    uint32_t n_stoch     = 0u;
+    bool     any_scatter = false;
+
+    for (uint32_t s = 0u; s < n_slots; ++s) {
+        const auto & sd = slots[s];
+        const struct ggml_tensor * lt = sd.logits_tensor ? sd.logits_tensor : default_logits_tensor;
+        if (!lt || lt->type != GGML_TYPE_F32) {
+            return false;
+        }
+        const int32_t nv_i = (sd.n_vocab > 0) ? sd.n_vocab : static_cast<int32_t>(lt->ne[0]);
+        if (nv_i <= 0) {
+            return false;
+        }
+        size_t off_B = 0u;
+        if (sd.logits_tensor) {
+            off_B = sd.logits_byte_offset;
+        } else {
+            if (sd.row_idx < 0) {
+                return false;
+            }
+            off_B = static_cast<size_t>(sd.row_idx) * lt->nb[1];
+        }
+        uint64_t lva = 0ull;
+        bool is_rep = false;
+        if (!agx_tensor_range_valid(st, lt, off_B, static_cast<size_t>(nv_i) * sizeof(float), &lva, &is_rep) || is_rep) {
+            return false;
+        }
+        if ((lva & 3ull) != 0ull) {
+            return false;
+        }
+
+        meta[s].logits_va = lva;
+        meta[s].n_vocab   = static_cast<uint32_t>(nv_i);
+        meta[s].is_greedy = (sd.temp <= 0.0f) || (sd.top_k == 1);
+        if (!meta[s].is_greedy) {
+            n_stoch++;
+        }
+        if (meta[s].n_vocab > max_vocab) {
+            max_vocab = meta[s].n_vocab;
+        }
+
+        // Stage & deduplicate sparse biases (typically <= 64 entries)
+        meta[s].bias_beg = static_cast<uint32_t>(staged_biases.size());
+        if (sd.biases && sd.n_biases > 0u) {
+            for (uint32_t i = 0u; i < sd.n_biases; ++i) {
+                const int32_t tok = sd.biases[i].token_id;
+                const float   b   = sd.biases[i].bias;
+                if (tok < 0 || tok >= nv_i || b == 0.0f) {
+                    continue;
+                }
+                bool merged = false;
+                for (size_t k = meta[s].bias_beg; k < staged_biases.size(); ++k) {
+                    if (staged_biases[k].token_id == tok) {
+                        staged_biases[k].bias += b;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    staged_biases.push_back({ tok, b });
+                }
+            }
+        }
+        meta[s].bias_cnt = static_cast<uint32_t>(staged_biases.size()) - meta[s].bias_beg;
+
+        // Stage sparse penalties (skip if all penalty knobs are disabled)
+        meta[s].pen_beg = static_cast<uint32_t>(staged_pens.size());
+        const float rep = (sd.penalty_repeat > 0.0f) ? sd.penalty_repeat : 1.0f;
+        const bool  pen_active = (rep != 1.0f || sd.penalty_freq != 0.0f || sd.penalty_present != 0.0f);
+        if (pen_active && sd.penalties && sd.n_penalties > 0u) {
+            for (uint32_t i = 0u; i < sd.n_penalties; ++i) {
+                const int32_t tok = sd.penalties[i].token_id;
+                const int32_t cnt = sd.penalties[i].count;
+                if (tok >= 0 && tok < nv_i && cnt > 0) {
+                    staged_pens.push_back({ tok, cnt });
+                }
+            }
+        }
+        meta[s].pen_cnt = static_cast<uint32_t>(staged_pens.size()) - meta[s].pen_beg;
+        if (meta[s].bias_cnt > 0u || meta[s].pen_cnt > 0u) {
+            any_scatter = true;
+        }
+    }
+
+    const uint32_t n_chunks = std::min<uint32_t>(16u, std::max<uint32_t>(1u, (max_vocab + 4095u) / 4096u));
+    const bool     any_stoch   = (n_stoch > 0u);
+    const bool     any_restore = (preserve_logits && any_scatter);
+    constexpr uint32_t kCandCap = 2048u;
+
+    // Compute 128B-aligned scratch layout inside aux_scratch_bo
+    size_t cur = 0u;
+    auto alloc_slice = [&](size_t bytes) -> size_t {
+        const size_t off = cur;
+        cur += agx_align_up(std::max<size_t>(bytes, 16u), AGX_CACHE_LINE_BYTES);
+        return off;
+    };
+
+    const size_t slots_off     = alloc_slice(n_slots * sizeof(agx_gpu_sample_slot));
+    const size_t pen_off       = staged_pens.empty()   ? 0u : alloc_slice(staged_pens.size()   * sizeof(agx_sample_penalty_entry));
+    const size_t bias_off      = staged_biases.empty() ? 0u : alloc_slice(staged_biases.size() * sizeof(agx_sample_bias_entry));
+    const size_t save_pen_off  = (preserve_logits && !staged_pens.empty())   ? alloc_slice(staged_pens.size()   * sizeof(float)) : 0u;
+    const size_t save_bias_off = (preserve_logits && !staged_biases.empty()) ? alloc_slice(staged_biases.size() * sizeof(float)) : 0u;
+    const size_t part_val_off  = alloc_slice(static_cast<size_t>(n_slots) * n_chunks * sizeof(float));
+    const size_t part_id_off   = alloc_slice(static_cast<size_t>(n_slots) * n_chunks * sizeof(int32_t));
+    const size_t done_cnt_off  = alloc_slice(static_cast<size_t>(n_slots) * sizeof(uint32_t));
+    const size_t gmax_val_off  = alloc_slice(static_cast<size_t>(n_slots) * sizeof(float));
+    const size_t gmax_id_off   = alloc_slice(static_cast<size_t>(n_slots) * sizeof(int32_t));
+    const size_t out_tok_off   = alloc_slice(static_cast<size_t>(n_slots) * sizeof(int32_t));
+    const size_t out_prob_off  = alloc_slice(static_cast<size_t>(n_slots) * sizeof(float));
+
+    size_t cand_cnt_off   = 0u;
+    size_t stoch_done_off = 0u;
+    size_t gumbel_val_off = 0u;
+    size_t gumbel_id_off  = 0u;
+    size_t cand_base_off  = 0u;
+    if (any_stoch) {
+        cand_cnt_off   = alloc_slice(static_cast<size_t>(n_slots) * sizeof(uint32_t));
+        stoch_done_off = alloc_slice(static_cast<size_t>(n_slots) * sizeof(uint32_t));
+        gumbel_val_off = alloc_slice(static_cast<size_t>(n_slots) * n_chunks * sizeof(float));
+        gumbel_id_off  = alloc_slice(static_cast<size_t>(n_slots) * n_chunks * sizeof(int32_t));
+        cand_base_off  = alloc_slice(static_cast<size_t>(n_stoch) * kCandCap * 8u);
+    }
+
+    if (g_agx_pp_has_deferred.load(std::memory_order_acquire) != 0u) {
+        agx_pp_flush_deferred_writes(drm);
+    }
+
+    std::lock_guard<std::mutex> lk(st->aux_mtx);
+    agx_cdm_stream * stream = agx_dev_ensure_aux_stream_locked(st);
+    agx_bo *         sbo    = agx_dev_ensure_aux_scratch_locked(st, cur);
+    if (!stream || !sbo || !sbo->cpu_ptr) {
+        return false;
+    }
+
+    // Lazily compile only the kernels needed
+    if (any_scatter && !st->k_sample_scatter) {
+        agx_compile_opts opts{};
+        opts.push_constant_bytes = sizeof(agx_sample_scatter_push);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        st->k_sample_scatter = agx_compiler_compile_glsl(compiler, "agx_sample_scatter_w1", k_glsl_agx_sample_scatter, opts);
+        if (!st->k_sample_scatter) {
+            return false;
+        }
+    }
+    if (!st->k_sample_argmax) {
+        agx_compile_opts opts{};
+        opts.push_constant_bytes = sizeof(agx_sample_argmax_push);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        st->k_sample_argmax = agx_compiler_compile_glsl(compiler, "agx_sample_argmax_w1", k_glsl_agx_sample_argmax_stats, opts);
+        if (!st->k_sample_argmax) {
+            return false;
+        }
+    }
+    if (any_stoch && !st->k_sample_stoch) {
+        agx_compile_opts opts{};
+        opts.push_constant_bytes = sizeof(agx_sample_stoch_push);
+        opts.is_hot_kernel       = true;
+        opts.strict_zero_spill   = true;
+        st->k_sample_stoch = agx_compiler_compile_glsl(compiler, "agx_sample_stoch_w1", k_glsl_agx_sample_stoch, opts);
+        if (!st->k_sample_stoch) {
+            return false;
+        }
+    }
+
+    // Ensure prior aux_stream work (if any) is complete before overwriting aux_scratch_bo
+    if (agx_cdm_in_flight_point(stream) != 0) {
+        agx_cdm_wait(stream, nullptr);
+    }
+
+    uint8_t * const base_cpu = static_cast<uint8_t *>(sbo->cpu_ptr);
+    const uint64_t  base_va  = sbo->gpu_va;
+
+    // Upload sparse penalties & biases
+    if (!staged_pens.empty()) {
+        std::memcpy(base_cpu + pen_off, staged_pens.data(), staged_pens.size() * sizeof(agx_sample_penalty_entry));
+    }
+    if (!staged_biases.empty()) {
+        // Pack as uvec2(uint32_t token_id, floatBitsToUint(bias))
+        uint32_t * bdst = reinterpret_cast<uint32_t *>(base_cpu + bias_off);
+        for (size_t i = 0; i < staged_biases.size(); ++i) {
+            uint32_t fb = 0u;
+            std::memcpy(&fb, &staged_biases[i].bias, sizeof(float));
+            bdst[2u * i + 0u] = static_cast<uint32_t>(staged_biases[i].token_id);
+            bdst[2u * i + 1u] = fb;
+        }
+    }
+
+    // Upload per-slot descriptors
+    auto * gpu_slots = reinterpret_cast<agx_gpu_sample_slot *>(base_cpu + slots_off);
+    uint32_t stoch_idx = 0u;
+    for (uint32_t s = 0u; s < n_slots; ++s) {
+        const auto & sd = slots[s];
+        const auto & m  = meta[s];
+        agx_gpu_sample_slot gs{};
+        gs.logits_va       = m.logits_va;
+        gs.pen_va          = (m.pen_cnt  > 0u) ? (base_va + pen_off  + static_cast<uint64_t>(m.pen_beg)  * 8ull) : 0ull;
+        gs.bias_va         = (m.bias_cnt > 0u) ? (base_va + bias_off + static_cast<uint64_t>(m.bias_beg) * 8ull) : 0ull;
+        gs.save_pen_va     = (preserve_logits && m.pen_cnt  > 0u) ? (base_va + save_pen_off  + static_cast<uint64_t>(m.pen_beg)  * 4ull) : 0ull;
+        gs.save_bias_va    = (preserve_logits && m.bias_cnt > 0u) ? (base_va + save_bias_off + static_cast<uint64_t>(m.bias_beg) * 4ull) : 0ull;
+        gs.n_vocab         = m.n_vocab;
+        gs.n_penalties     = m.pen_cnt;
+        gs.n_biases        = m.bias_cnt;
+        gs.flags           = (m.is_greedy ? 1u : 0u) | (preserve_logits ? 2u : 0u);
+        gs.penalty_repeat  = (sd.penalty_repeat > 0.0f) ? sd.penalty_repeat : 1.0f;
+        gs.penalty_freq    = sd.penalty_freq;
+        gs.penalty_present = sd.penalty_present;
+        gs.temp            = sd.temp;
+        gs.top_k           = sd.top_k;
+        gs.top_p           = sd.top_p;
+        gs.min_p           = sd.min_p;
+        gs.min_keep        = (sd.min_keep > 0u) ? sd.min_keep : 1u;
+        const uint64_t seed_s = sd.rng_seed ^ (static_cast<uint64_t>(s + 1u) * 0x9e3779b97f4a7c15ULL);
+        gs.rng_u           = agx_splitmix64_u01(seed_s);
+        gs.rng_lo          = static_cast<uint32_t>(seed_s & 0xFFFFFFFFULL);
+        gs.rng_hi          = static_cast<uint32_t>(seed_s >> 32u);
+        if (!m.is_greedy) {
+            gs.cand_va = base_va + cand_base_off + static_cast<uint64_t>(stoch_idx++) * kCandCap * 8ull;
+        }
+        gpu_slots[s] = gs;
+    }
+
+    // Zero atomic completion & candidate counters
+    std::memset(base_cpu + done_cnt_off, 0, static_cast<size_t>(n_slots) * sizeof(uint32_t));
+    if (any_stoch) {
+        std::memset(base_cpu + cand_cnt_off,   0, static_cast<size_t>(n_slots) * sizeof(uint32_t));
+        std::memset(base_cpu + stoch_done_off, 0, static_cast<size_t>(n_slots) * sizeof(uint32_t));
+    }
+
+    // Encode single CDM submit on aux_stream (FIFO-ordered right behind llama_decode!)
+    agx_cdm_stream_reset(stream);
+
+    if (any_scatter) {
+        agx_sample_scatter_push spc{};
+        spc.slots_va = base_va + slots_off;
+        spc.n_slots  = n_slots;
+        spc.mode     = 0u;
+        if (!agx_cdm_dispatch(stream, st->k_sample_scatter, n_slots, 1u, 1u,
+                              &spc, sizeof(spc), AGX_BARRIER_STRONG_USC)) {
+            return false;
+        }
+    }
+
+    {
+        agx_sample_argmax_push apc{};
+        apc.slots_va    = base_va + slots_off;
+        apc.part_val_va = base_va + part_val_off;
+        apc.part_id_va  = base_va + part_id_off;
+        apc.done_cnt_va = base_va + done_cnt_off;
+        apc.gmax_val_va = base_va + gmax_val_off;
+        apc.gmax_id_va  = base_va + gmax_id_off;
+        apc.out_tok_va  = base_va + out_tok_off;
+        apc.out_prob_va = base_va + out_prob_off;
+        apc.n_slots     = n_slots;
+        apc.n_chunks    = n_chunks;
+        const agx_barrier_mode bar = (any_stoch || any_restore) ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_MEMORY_HOST;
+        if (!agx_cdm_dispatch(stream, st->k_sample_argmax, n_chunks, n_slots, 1u,
+                              &apc, sizeof(apc), bar)) {
+            return false;
+        }
+    }
+
+    if (any_stoch) {
+        agx_sample_stoch_push stpc{};
+        stpc.slots_va      = base_va + slots_off;
+        stpc.gmax_val_va   = base_va + gmax_val_off;
+        stpc.gmax_id_va    = base_va + gmax_id_off;
+        stpc.cand_cnt_va   = base_va + cand_cnt_off;
+        stpc.done_cnt_va   = base_va + stoch_done_off;
+        stpc.gumbel_val_va = base_va + gumbel_val_off;
+        stpc.gumbel_id_va  = base_va + gumbel_id_off;
+        stpc.out_tok_va    = base_va + out_tok_off;
+        stpc.out_prob_va   = base_va + out_prob_off;
+        stpc.n_slots       = n_slots;
+        stpc.n_chunks      = n_chunks;
+        stpc.cand_cap      = kCandCap;
+        const agx_barrier_mode bar = any_restore ? AGX_BARRIER_STRONG_USC : AGX_BARRIER_MEMORY_HOST;
+        if (!agx_cdm_dispatch(stream, st->k_sample_stoch, n_chunks, n_slots, 1u,
+                              &stpc, sizeof(stpc), bar)) {
+            return false;
+        }
+    }
+
+    if (any_restore) {
+        agx_sample_scatter_push rpc{};
+        rpc.slots_va = base_va + slots_off;
+        rpc.n_slots  = n_slots;
+        rpc.mode     = 1u;
+        if (!agx_cdm_dispatch(stream, st->k_sample_scatter, n_slots, 1u, 1u,
+                              &rpc, sizeof(rpc), AGX_BARRIER_MEMORY_HOST)) {
+            return false;
+        }
+    }
+
+    if (agx_cdm_submit(stream, /*wait=*/true, nullptr) != 0 || agx_drm_vm_error(drm) != 0) {
+        return false;
+    }
+
+    std::memcpy(out_tokens, base_cpu + out_tok_off, static_cast<size_t>(n_slots) * sizeof(int32_t));
+    if (out_probs) {
+        std::memcpy(out_probs, base_cpu + out_prob_off, static_cast<size_t>(n_slots) * sizeof(float));
+    }
+    return true;
 }
 
 } // extern "C"

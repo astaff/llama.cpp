@@ -18,10 +18,12 @@ extern "C" {
 // coalesced 32-lane AGX simdgroup uint4 (16B) vector loads.
 
 enum agx_repack_format {
-    AGX_REPACK_NONE        = 0,
-    AGX_REPACK_NVFP4_32x16 = 1, // 32 rows x 64 cols = 1152 B = 9 x 128B cache lines (0 bloat)
-    AGX_REPACK_Q8_0_8BLK   = 2, // 8 Q8_0 blocks (256 weights) = 272 B = 17 x 16B planar (0 bloat)
-    AGX_REPACK_MXFP8_16BLK = 3, // 16 MXFP8 blocks (512 weights) = 528 B = 33 x 16B planar (0 bloat)
+    AGX_REPACK_NONE               = 0,
+    AGX_REPACK_NVFP4_32x16        = 1, // 32 rows x 64 cols = 1152 B = 9 x 128B cache lines (0 bloat)
+    AGX_REPACK_Q8_0_8BLK          = 2, // 8 Q8_0 blocks (256 weights) = 272 B = 17 x 16B planar (0 bloat)
+    AGX_REPACK_MXFP8_16BLK        = 3, // 16 MXFP8 blocks (512 weights) = 528 B = 33 x 16B planar (0 bloat)
+    AGX_REPACK_Q4_0_32x64         = 4, // 32 rows x 64 cols = 1152 B = 9 x 128B cache lines (0 bloat, NVFP4_32x16 geometry)
+    AGX_REPACK_Q4_K_PLANAR_32x256 = 5, // 32 rows x 256 cols = 4608 B = 36 x 128B cache lines (0 bloat)
 };
 
 // ----------------------------------------------------------------------------
@@ -94,6 +96,48 @@ struct alignas(16) agx_mxfp8_16blk {
 };
 
 // ----------------------------------------------------------------------------
+// Format 4: AGX_Q4_0_32x64 (128B cache-line aligned, 0 bytes bloat)
+// ----------------------------------------------------------------------------
+// Byte-for-byte identical struct geometry to AGX_NVFP4_32x16:
+//   32 rows (N) x 64 cols (K) = 64 block_q4_0 = 1,152 B = 9 x 128B cache lines.
+//   Half-tile s in {0,1} (rows 0..15 / 16..31), lane l in [0..31]:
+//     row_in_half = l >> 1, k_half = l & 1 (0 -> cols 0..31, 1 -> cols 32..63)
+//     d[s][l]      : exact FP16 block scale (ggml_half) for all 32 weights
+//     qs[s][l][0..3]: 32 sequential unsigned 4-bit nibbles (q in 0..15 -> (q - 8) * d)
+#define AGX_Q4_0_TILE_N       32
+#define AGX_Q4_0_TILE_K       64
+#define AGX_Q4_0_SUBTILE_N    16
+#define AGX_Q4_0_ST_BYTES     1152u
+#define AGX_Q4_0_ST_SCALES_B  128u
+#define AGX_Q4_0_ST_QS0_OFF   128u
+#define AGX_Q4_0_ST_QS1_OFF   640u
+
+struct alignas(128) agx_q4_0_supertile {
+    uint16_t d[2][32];       // offset 0..127    (128 B = 1 cache line)
+    uint32_t qs[2][32][4];   // offset 128..1151 (1024 B = 8 cache lines)
+};
+
+// ----------------------------------------------------------------------------
+// Format 5: AGX_Q4_K_PLANAR_32x256 (128B cache-line aligned, 0 bytes bloat)
+// ----------------------------------------------------------------------------
+// Covers 32 output rows (N) x 256 input cols (K) = 32 block_q4_K = 4,608 B = 36 x 128B lines:
+//   dm[32]       : offset 0..127    (1 x 128B: packed (d:FP16, dmin:FP16) per row)
+//   sc[3][32]    : offset 128..511  (3 x 128B: scales[12] transposed to SoA)
+//   qs[8][32][4] : offset 512..4607 (32 x 128B: 8 sub-blocks x 32 rows x 32 sequential nibbles)
+#define AGX_Q4_K_TILE_N       32
+#define AGX_Q4_K_TILE_K       256
+#define AGX_Q4_K_ST_BYTES     4608u
+#define AGX_Q4_K_ST_DM_OFF    0u
+#define AGX_Q4_K_ST_SC_OFF    128u
+#define AGX_Q4_K_ST_QS_OFF    512u
+
+struct alignas(128) agx_q4_k_planar_supertile {
+    uint32_t dm[32];         // offset 0..127    (128 B = 1 cache line)
+    uint32_t sc[3][32];      // offset 128..511  (384 B = 3 cache lines)
+    uint32_t qs[8][32][4];   // offset 512..4607 (4096 B = 32 cache lines)
+};
+
+// ----------------------------------------------------------------------------
 // Tensor layout metadata (stored in ggml_tensor->extra for AGX0_Repack tensors)
 // ----------------------------------------------------------------------------
 struct agx_repack_tensor_info {
@@ -129,6 +173,12 @@ bool agx_repack_q8_0_unpack (const void * src_agx,  void * dst_ggml, int64_t K, 
 // MXFP8 raw block layout: each block is { uint8_t e; uint8_t qs[32]; } (33 bytes)
 bool agx_repack_mxfp8_pack  (const void * src_raw33, void * dst_agx, int64_t K, int64_t N, int64_t n_slices);
 bool agx_repack_mxfp8_unpack(const void * src_agx,   void * dst_raw33, int64_t K, int64_t N, int64_t n_slices);
+
+bool agx_repack_q4_0_pack   (const void * src_ggml, void * dst_agx, int64_t K, int64_t N, int64_t n_slices);
+bool agx_repack_q4_0_unpack (const void * src_agx,  void * dst_ggml, int64_t K, int64_t N, int64_t n_slices);
+
+bool agx_repack_q4_k_pack   (const void * src_ggml, void * dst_agx, int64_t K, int64_t N, int64_t n_slices);
+bool agx_repack_q4_k_unpack (const void * src_agx,  void * dst_ggml, int64_t K, int64_t N, int64_t n_slices);
 
 // Tensor-level buffer helpers supporting explicit dst/src pointers (used by tests)
 bool agx_repack_set_tensor_buf(const struct ggml_tensor * tensor, void * dst_repacked,
@@ -173,6 +223,11 @@ bool agx_repack_coalesce_q8_0_matrices(struct agx_drm_device *            dev,
                                        uint32_t                           n_mats,
                                        struct agx_coalesced_weight *      out);
 
+bool agx_repack_coalesce_bf16_matrices(struct agx_drm_device *            dev,
+                                       const struct ggml_tensor * const * mats,
+                                       uint32_t                           n_mats,
+                                       struct agx_coalesced_weight *      out);
+
 void agx_repack_coalesced_free(struct agx_drm_device *       dev,
                                struct agx_coalesced_weight * w);
 
@@ -203,6 +258,8 @@ float    agx_decode_ue8m0_to_f32(uint8_t e);
 void agx_repack_nvfp4_dequant_row(const void * slice_agx, int64_t K, int64_t N, int64_t row, float * out_f32);
 void agx_repack_q8_0_dequant_row (const void * slice_agx, int64_t K, int64_t row, float * out_f32);
 void agx_repack_mxfp8_dequant_row(const void * slice_agx, int64_t K, int64_t row, float * out_f32);
+void agx_repack_q4_0_dequant_row (const void * slice_agx, int64_t K, int64_t N, int64_t row, float * out_f32);
+void agx_repack_q4_k_dequant_row (const void * slice_agx, int64_t K, int64_t N, int64_t row, float * out_f32);
 
 #ifdef __cplusplus
 }

@@ -19,6 +19,16 @@ static_assert(sizeof(agx_q8_0_8blk) == AGX_Q8_0_CHUNK_BYTES,
               "agx_q8_0_8blk must be exactly 272 bytes (17 x 16B)");
 static_assert(sizeof(agx_mxfp8_16blk) == AGX_MXFP8_CHUNK_BYTES,
               "agx_mxfp8_16blk must be exactly 528 bytes (33 x 16B)");
+static_assert(sizeof(agx_q4_0_supertile) == AGX_Q4_0_ST_BYTES,
+              "agx_q4_0_supertile must be exactly 1152 bytes (9 x 128B cache lines)");
+static_assert(offsetof(agx_q4_0_supertile, qs) == AGX_Q4_0_ST_QS0_OFF,
+              "agx_q4_0_supertile::qs must start at 128B cache-line boundary");
+static_assert(sizeof(agx_q4_k_planar_supertile) == AGX_Q4_K_ST_BYTES,
+              "agx_q4_k_planar_supertile must be exactly 4608 bytes (36 x 128B cache lines)");
+static_assert(offsetof(agx_q4_k_planar_supertile, sc) == AGX_Q4_K_ST_SC_OFF,
+              "agx_q4_k_planar_supertile::sc must start at 128B boundary");
+static_assert(offsetof(agx_q4_k_planar_supertile, qs) == AGX_Q4_K_ST_QS_OFF,
+              "agx_q4_k_planar_supertile::qs must start at 512B boundary");
 
 static inline float agx_f16_bits_to_f32(uint16_t h) {
     return GGML_FP16_TO_FP32(h);
@@ -118,6 +128,16 @@ enum agx_repack_format agx_repack_select_format(enum ggml_type type, int64_t ne0
                 return AGX_REPACK_Q8_0_8BLK;
             }
             return AGX_REPACK_NONE;
+        case GGML_TYPE_Q4_0:
+            if ((ne0 % AGX_Q4_0_TILE_K) == 0 && ne1 >= AGX_Q4_0_TILE_N) {
+                return AGX_REPACK_Q4_0_32x64;
+            }
+            return AGX_REPACK_NONE;
+        case GGML_TYPE_Q4_K:
+            if ((ne0 % AGX_Q4_K_TILE_K) == 0 && ne1 >= AGX_Q4_K_TILE_N) {
+                return AGX_REPACK_Q4_K_PLANAR_32x256;
+            }
+            return AGX_REPACK_NONE;
         default:
             return AGX_REPACK_NONE;
     }
@@ -146,6 +166,18 @@ void agx_repack_describe(enum ggml_type type, int64_t ne0, int64_t ne1, int64_t 
         out->n_tiles_k    = static_cast<uint32_t>((ne0 + AGX_Q8_0_CHUNK_K - 1) / AGX_Q8_0_CHUNK_K);
         out->row_stride_b = static_cast<uint32_t>(out->n_tiles_k * AGX_Q8_0_CHUNK_BYTES);
         out->slice_bytes  = agx_align_up(static_cast<size_t>(ne1) * static_cast<size_t>(out->row_stride_b), 128u);
+        out->total_bytes  = out->slice_bytes * static_cast<size_t>(n_slices);
+    } else if (out->format == AGX_REPACK_Q4_0_32x64) {
+        out->n_tiles_n    = static_cast<uint32_t>((ne1 + AGX_Q4_0_TILE_N - 1) / AGX_Q4_0_TILE_N);
+        out->n_tiles_k    = static_cast<uint32_t>(ne0 / AGX_Q4_0_TILE_K);
+        out->row_stride_b = static_cast<uint32_t>(out->n_tiles_k * AGX_Q4_0_ST_BYTES);
+        out->slice_bytes  = static_cast<size_t>(out->n_tiles_n) * static_cast<size_t>(out->row_stride_b);
+        out->total_bytes  = out->slice_bytes * static_cast<size_t>(n_slices);
+    } else if (out->format == AGX_REPACK_Q4_K_PLANAR_32x256) {
+        out->n_tiles_n    = static_cast<uint32_t>((ne1 + AGX_Q4_K_TILE_N - 1) / AGX_Q4_K_TILE_N);
+        out->n_tiles_k    = static_cast<uint32_t>(ne0 / AGX_Q4_K_TILE_K);
+        out->row_stride_b = static_cast<uint32_t>(out->n_tiles_k * AGX_Q4_K_ST_BYTES);
+        out->slice_bytes  = static_cast<size_t>(out->n_tiles_n) * static_cast<size_t>(out->row_stride_b);
         out->total_bytes  = out->slice_bytes * static_cast<size_t>(n_slices);
     } else {
         const size_t row_bytes = ggml_row_size(type, ne0);
@@ -310,6 +342,38 @@ bool agx_repack_nvfp4_unpack(const void * src_agx, void * dst_ggml, int64_t K, i
 // Q8_0 <-> AGX_Q8_0_8BLK Lossless Pack / Unpack
 // ============================================================================
 
+static inline void pack_q8_0_row(const block_q8_0 * row_src, agx_q8_0_8blk * row_dst, int64_t nb_k, int64_t n_chunks) {
+    for (int64_t c = 0; c < n_chunks; ++c) {
+        agx_q8_0_8blk tmp;
+        const int64_t b0    = c * AGX_Q8_0_CHUNK_BLOCKS;
+        const int64_t count = std::min<int64_t>(AGX_Q8_0_CHUNK_BLOCKS, nb_k - b0);
+        if (count < AGX_Q8_0_CHUNK_BLOCKS) {
+            std::memset(&tmp, 0, sizeof(tmp));
+        }
+        for (int64_t j = 0; j < count; ++j) {
+            const block_q8_0 & blk = row_src[b0 + j];
+            std::memcpy(&tmp.d[j], &blk.d, sizeof(uint16_t));
+            std::memcpy(&tmp.qs[j * QK8_0], blk.qs, QK8_0);
+        }
+        // Single sequential 272B burst write for optimal ARM64 Write-Combine throughput on >48 MiB BOs
+        std::memcpy(&row_dst[c], &tmp, sizeof(tmp));
+    }
+}
+
+static inline void unpack_q8_0_row(const agx_q8_0_8blk * row_src, block_q8_0 * row_dst, int64_t nb_k, int64_t n_chunks) {
+    for (int64_t c = 0; c < n_chunks; ++c) {
+        agx_q8_0_8blk tmp;
+        std::memcpy(&tmp, &row_src[c], sizeof(tmp));
+        const int64_t b0    = c * AGX_Q8_0_CHUNK_BLOCKS;
+        const int64_t count = std::min<int64_t>(AGX_Q8_0_CHUNK_BLOCKS, nb_k - b0);
+        for (int64_t j = 0; j < count; ++j) {
+            block_q8_0 & blk = row_dst[b0 + j];
+            std::memcpy(&blk.d, &tmp.d[j], sizeof(uint16_t));
+            std::memcpy(blk.qs, &tmp.qs[j * QK8_0], QK8_0);
+        }
+    }
+}
+
 bool agx_repack_q8_0_pack(const void * src_ggml, void * dst_agx, int64_t K, int64_t N, int64_t n_slices) {
     if (!src_ggml || !dst_agx || K <= 0 || N <= 0 || n_slices <= 0 || (K % QK8_0) != 0) {
         return false;
@@ -325,25 +389,12 @@ bool agx_repack_q8_0_pack(const void * src_ggml, void * dst_agx, int64_t K, int6
 
     for (int64_t sl = 0; sl < n_slices; ++sl) {
         const block_q8_0 * slice_src = src_blocks + sl * (N * nb_k);
-        uint8_t *          slice_dst = dst_bytes + sl * slice_b;
+        uint8_t *          slice_dst = dst_bytes + static_cast<size_t>(sl) * slice_b;
 
         for (int64_t row = 0; row < N; ++row) {
             const block_q8_0 * row_src = slice_src + row * nb_k;
-            auto * row_dst = reinterpret_cast<agx_q8_0_8blk *>(slice_dst + row * row_b);
-
-            for (int64_t c = 0; c < n_chunks; ++c) {
-                agx_q8_0_8blk & chk = row_dst[c];
-                const int64_t b0 = c * AGX_Q8_0_CHUNK_BLOCKS;
-                const int64_t count = std::min<int64_t>(AGX_Q8_0_CHUNK_BLOCKS, nb_k - b0);
-                if (count < AGX_Q8_0_CHUNK_BLOCKS) {
-                    std::memset(&chk, 0, sizeof(chk));
-                }
-                for (int64_t j = 0; j < count; ++j) {
-                    const block_q8_0 & blk = row_src[b0 + j];
-                    std::memcpy(&chk.d[j], &blk.d, sizeof(uint16_t));
-                    std::memcpy(&chk.qs[j * QK8_0], blk.qs, QK8_0);
-                }
-            }
+            auto * row_dst = reinterpret_cast<agx_q8_0_8blk *>(slice_dst + static_cast<size_t>(row) * row_b);
+            pack_q8_0_row(row_src, row_dst, nb_k, n_chunks);
         }
         // Zero any 128B slice-tail padding
         const size_t used_b = static_cast<size_t>(N) * row_b;
@@ -368,23 +419,13 @@ bool agx_repack_q8_0_unpack(const void * src_agx, void * dst_ggml, int64_t K, in
     auto *       dst_blocks = static_cast<block_q8_0 *>(dst_ggml);
 
     for (int64_t sl = 0; sl < n_slices; ++sl) {
-        const uint8_t * slice_src = src_bytes + sl * slice_b;
+        const uint8_t * slice_src = src_bytes + static_cast<size_t>(sl) * slice_b;
         block_q8_0 *    slice_dst = dst_blocks + sl * (N * nb_k);
 
         for (int64_t row = 0; row < N; ++row) {
-            const auto * row_src = reinterpret_cast<const agx_q8_0_8blk *>(slice_src + row * row_b);
+            const auto * row_src = reinterpret_cast<const agx_q8_0_8blk *>(slice_src + static_cast<size_t>(row) * row_b);
             block_q8_0 * row_dst = slice_dst + row * nb_k;
-
-            for (int64_t c = 0; c < n_chunks; ++c) {
-                const agx_q8_0_8blk & chk = row_src[c];
-                const int64_t b0 = c * AGX_Q8_0_CHUNK_BLOCKS;
-                const int64_t count = std::min<int64_t>(AGX_Q8_0_CHUNK_BLOCKS, nb_k - b0);
-                for (int64_t j = 0; j < count; ++j) {
-                    block_q8_0 & blk = row_dst[b0 + j];
-                    std::memcpy(&blk.d, &chk.d[j], sizeof(uint16_t));
-                    std::memcpy(blk.qs, &chk.qs[j * QK8_0], QK8_0);
-                }
-            }
+            unpack_q8_0_row(row_src, row_dst, nb_k, n_chunks);
         }
     }
     return true;
@@ -478,6 +519,243 @@ bool agx_repack_mxfp8_unpack(const void * src_agx, void * dst_raw33, int64_t K, 
 }
 
 // ============================================================================
+// Q4_0 <-> AGX_Q4_0_32x64 Lossless Pack / Unpack (Identical Geometry to NVFP4)
+// ============================================================================
+
+static inline void pack_q4_0_block32(const uint8_t qs16[16], uint32_t out[4]) {
+    uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+    for (int j = 0; j < 8; ++j) {
+        w0 |= static_cast<uint32_t>(qs16[j]     & 0x0Fu) << (4 * j); // weights 0..7
+        w1 |= static_cast<uint32_t>(qs16[j + 8] & 0x0Fu) << (4 * j); // weights 8..15
+        w2 |= static_cast<uint32_t>(qs16[j]     >> 4)    << (4 * j); // weights 16..23
+        w3 |= static_cast<uint32_t>(qs16[j + 8] >> 4)    << (4 * j); // weights 24..31
+    }
+    out[0] = w0;
+    out[1] = w1;
+    out[2] = w2;
+    out[3] = w3;
+}
+
+static inline void unpack_q4_0_block32(const uint32_t in[4], uint8_t qs16[16]) {
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t lo0 = static_cast<uint8_t>((in[0] >> (4 * j)) & 0x0Fu);
+        const uint8_t hi0 = static_cast<uint8_t>((in[2] >> (4 * j)) & 0x0Fu);
+        const uint8_t lo1 = static_cast<uint8_t>((in[1] >> (4 * j)) & 0x0Fu);
+        const uint8_t hi1 = static_cast<uint8_t>((in[3] >> (4 * j)) & 0x0Fu);
+        qs16[j]     = static_cast<uint8_t>(lo0 | (hi0 << 4));
+        qs16[j + 8] = static_cast<uint8_t>(lo1 | (hi1 << 4));
+    }
+}
+
+static void pack_q4_0_tilerow(const block_q4_0 * src_rows, agx_q4_0_supertile * dst_trow,
+                              int64_t K, int64_t nr) {
+    const int64_t nb32 = K / QK4_0;
+    const int64_t nb64 = K / AGX_Q4_0_TILE_K;
+    for (int64_t tk = 0; tk < nb64; ++tk) {
+        agx_q4_0_supertile & st = dst_trow[tk];
+        if (nr < AGX_Q4_0_TILE_N) {
+            std::memset(&st, 0, sizeof(st));
+        }
+        for (int s = 0; s < 2; ++s) {
+            for (int r = 0; r < AGX_Q4_0_SUBTILE_N; ++r) {
+                const int64_t lr = s * AGX_Q4_0_SUBTILE_N + r;
+                if (lr >= nr) {
+                    continue;
+                }
+                const block_q4_0 & blk0 = src_rows[lr * nb32 + tk * 2 + 0];
+                const block_q4_0 & blk1 = src_rows[lr * nb32 + tk * 2 + 1];
+                const int lane0 = r * 2;
+                const int lane1 = r * 2 + 1;
+                std::memcpy(&st.d[s][lane0], &blk0.d, sizeof(uint16_t));
+                pack_q4_0_block32(blk0.qs, st.qs[s][lane0]);
+                std::memcpy(&st.d[s][lane1], &blk1.d, sizeof(uint16_t));
+                pack_q4_0_block32(blk1.qs, st.qs[s][lane1]);
+            }
+        }
+    }
+}
+
+static void unpack_q4_0_tilerow(const agx_q4_0_supertile * src_trow, block_q4_0 * dst_rows,
+                                int64_t K, int64_t nr) {
+    const int64_t nb32 = K / QK4_0;
+    const int64_t nb64 = K / AGX_Q4_0_TILE_K;
+    for (int64_t tk = 0; tk < nb64; ++tk) {
+        const agx_q4_0_supertile & st = src_trow[tk];
+        for (int s = 0; s < 2; ++s) {
+            for (int r = 0; r < AGX_Q4_0_SUBTILE_N; ++r) {
+                const int64_t lr = s * AGX_Q4_0_SUBTILE_N + r;
+                if (lr >= nr) {
+                    continue;
+                }
+                block_q4_0 & blk0 = dst_rows[lr * nb32 + tk * 2 + 0];
+                block_q4_0 & blk1 = dst_rows[lr * nb32 + tk * 2 + 1];
+                const int lane0 = r * 2;
+                const int lane1 = r * 2 + 1;
+                std::memcpy(&blk0.d, &st.d[s][lane0], sizeof(uint16_t));
+                unpack_q4_0_block32(st.qs[s][lane0], blk0.qs);
+                std::memcpy(&blk1.d, &st.d[s][lane1], sizeof(uint16_t));
+                unpack_q4_0_block32(st.qs[s][lane1], blk1.qs);
+            }
+        }
+    }
+}
+
+bool agx_repack_q4_0_pack(const void * src_ggml, void * dst_agx, int64_t K, int64_t N, int64_t n_slices) {
+    if (!src_ggml || !dst_agx || K <= 0 || N <= 0 || n_slices <= 0 || (K % AGX_Q4_0_TILE_K) != 0) {
+        return false;
+    }
+    const int64_t nb32      = K / QK4_0;
+    const int64_t nb64      = K / AGX_Q4_0_TILE_K;
+    const int64_t n_tiles_n = (N + AGX_Q4_0_TILE_N - 1) / AGX_Q4_0_TILE_N;
+    const auto *  src_blk   = static_cast<const block_q4_0 *>(src_ggml);
+    auto *        dst_tiles = static_cast<agx_q4_0_supertile *>(dst_agx);
+
+    for (int64_t sl = 0; sl < n_slices; ++sl) {
+        const block_q4_0 * slice_src = src_blk   + sl * (N * nb32);
+        agx_q4_0_supertile * slice_dst = dst_tiles + sl * (n_tiles_n * nb64);
+        for (int64_t tn = 0; tn < n_tiles_n; ++tn) {
+            const int64_t r0 = tn * AGX_Q4_0_TILE_N;
+            const int64_t nr = std::min<int64_t>(AGX_Q4_0_TILE_N, N - r0);
+            pack_q4_0_tilerow(slice_src + r0 * nb32, slice_dst + tn * nb64, K, nr);
+        }
+    }
+    return true;
+}
+
+bool agx_repack_q4_0_unpack(const void * src_agx, void * dst_ggml, int64_t K, int64_t N, int64_t n_slices) {
+    if (!src_agx || !dst_ggml || K <= 0 || N <= 0 || n_slices <= 0 || (K % AGX_Q4_0_TILE_K) != 0) {
+        return false;
+    }
+    const int64_t nb32      = K / QK4_0;
+    const int64_t nb64      = K / AGX_Q4_0_TILE_K;
+    const int64_t n_tiles_n = (N + AGX_Q4_0_TILE_N - 1) / AGX_Q4_0_TILE_N;
+    const auto *  src_tiles = static_cast<const agx_q4_0_supertile *>(src_agx);
+    auto *        dst_blk   = static_cast<block_q4_0 *>(dst_ggml);
+
+    for (int64_t sl = 0; sl < n_slices; ++sl) {
+        const agx_q4_0_supertile * slice_src = src_tiles + sl * (n_tiles_n * nb64);
+        block_q4_0 *               slice_dst = dst_blk   + sl * (N * nb32);
+        for (int64_t tn = 0; tn < n_tiles_n; ++tn) {
+            const int64_t r0 = tn * AGX_Q4_0_TILE_N;
+            const int64_t nr = std::min<int64_t>(AGX_Q4_0_TILE_N, N - r0);
+            unpack_q4_0_tilerow(slice_src + tn * nb64, slice_dst + r0 * nb32, K, nr);
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Q4_K <-> AGX_Q4_K_PLANAR_32x256 Lossless Pack / Unpack (0.00% Bloat)
+// ============================================================================
+
+static inline void pack_q4_k_chunk64(const uint8_t qs32[32], uint32_t out_lo[4], uint32_t out_hi[4]) {
+    for (int w = 0; w < 4; ++w) {
+        uint32_t lo = 0, hi = 0;
+        const uint8_t * p = qs32 + w * 8;
+        for (int i = 0; i < 8; ++i) {
+            lo |= static_cast<uint32_t>(p[i] & 0x0Fu) << (4 * i);
+            hi |= static_cast<uint32_t>(p[i] >> 4)    << (4 * i);
+        }
+        out_lo[w] = lo;
+        out_hi[w] = hi;
+    }
+}
+
+static inline void unpack_q4_k_chunk64(const uint32_t in_lo[4], const uint32_t in_hi[4], uint8_t qs32[32]) {
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t lo = in_lo[w];
+        const uint32_t hi = in_hi[w];
+        uint8_t * p = qs32 + w * 8;
+        for (int i = 0; i < 8; ++i) {
+            p[i] = static_cast<uint8_t>(((lo >> (4 * i)) & 0x0Fu) | (((hi >> (4 * i)) & 0x0Fu) << 4));
+        }
+    }
+}
+
+static void pack_q4_k_tilerow(const block_q4_K * src_rows, agx_q4_k_planar_supertile * dst_trow,
+                              int64_t K, int64_t nr) {
+    const int64_t nb_k = K / AGX_Q4_K_TILE_K;
+    for (int64_t tk = 0; tk < nb_k; ++tk) {
+        agx_q4_k_planar_supertile & st = dst_trow[tk];
+        if (nr < AGX_Q4_K_TILE_N) {
+            std::memset(&st, 0, sizeof(st));
+        }
+        for (int64_t r = 0; r < nr; ++r) {
+            const block_q4_K & blk = src_rows[r * nb_k + tk];
+            static_assert(offsetof(block_q4_K, scales) == sizeof(uint32_t), "block_q4_K dm must be first 4 bytes");
+            std::memcpy(&st.dm[r], &blk, sizeof(uint32_t));
+            uint32_t sc_w[3];
+            std::memcpy(sc_w, blk.scales, sizeof(sc_w));
+            st.sc[0][r] = sc_w[0];
+            st.sc[1][r] = sc_w[1];
+            st.sc[2][r] = sc_w[2];
+            for (int c = 0; c < 4; ++c) {
+                pack_q4_k_chunk64(&blk.qs[c * 32], st.qs[c * 2][r], st.qs[c * 2 + 1][r]);
+            }
+        }
+    }
+}
+
+static void unpack_q4_k_tilerow(const agx_q4_k_planar_supertile * src_trow, block_q4_K * dst_rows,
+                                int64_t K, int64_t nr) {
+    const int64_t nb_k = K / AGX_Q4_K_TILE_K;
+    for (int64_t tk = 0; tk < nb_k; ++tk) {
+        const agx_q4_k_planar_supertile & st = src_trow[tk];
+        for (int64_t r = 0; r < nr; ++r) {
+            block_q4_K & blk = dst_rows[r * nb_k + tk];
+            std::memcpy(&blk, &st.dm[r], sizeof(uint32_t));
+            uint32_t sc_w[3] = { st.sc[0][r], st.sc[1][r], st.sc[2][r] };
+            std::memcpy(blk.scales, sc_w, sizeof(sc_w));
+            for (int c = 0; c < 4; ++c) {
+                unpack_q4_k_chunk64(st.qs[c * 2][r], st.qs[c * 2 + 1][r], &blk.qs[c * 32]);
+            }
+        }
+    }
+}
+
+bool agx_repack_q4_k_pack(const void * src_ggml, void * dst_agx, int64_t K, int64_t N, int64_t n_slices) {
+    if (!src_ggml || !dst_agx || K <= 0 || N <= 0 || n_slices <= 0 || (K % AGX_Q4_K_TILE_K) != 0) {
+        return false;
+    }
+    const int64_t nb_k      = K / AGX_Q4_K_TILE_K;
+    const int64_t n_tiles_n = (N + AGX_Q4_K_TILE_N - 1) / AGX_Q4_K_TILE_N;
+    const auto *  src_blk   = static_cast<const block_q4_K *>(src_ggml);
+    auto *        dst_tiles = static_cast<agx_q4_k_planar_supertile *>(dst_agx);
+
+    for (int64_t sl = 0; sl < n_slices; ++sl) {
+        const block_q4_K * slice_src = src_blk   + sl * (N * nb_k);
+        agx_q4_k_planar_supertile * slice_dst = dst_tiles + sl * (n_tiles_n * nb_k);
+        for (int64_t tn = 0; tn < n_tiles_n; ++tn) {
+            const int64_t r0 = tn * AGX_Q4_K_TILE_N;
+            const int64_t nr = std::min<int64_t>(AGX_Q4_K_TILE_N, N - r0);
+            pack_q4_k_tilerow(slice_src + r0 * nb_k, slice_dst + tn * nb_k, K, nr);
+        }
+    }
+    return true;
+}
+
+bool agx_repack_q4_k_unpack(const void * src_agx, void * dst_ggml, int64_t K, int64_t N, int64_t n_slices) {
+    if (!src_agx || !dst_ggml || K <= 0 || N <= 0 || n_slices <= 0 || (K % AGX_Q4_K_TILE_K) != 0) {
+        return false;
+    }
+    const int64_t nb_k      = K / AGX_Q4_K_TILE_K;
+    const int64_t n_tiles_n = (N + AGX_Q4_K_TILE_N - 1) / AGX_Q4_K_TILE_N;
+    const auto *  src_tiles = static_cast<const agx_q4_k_planar_supertile *>(src_agx);
+    auto *        dst_blk   = static_cast<block_q4_K *>(dst_ggml);
+
+    for (int64_t sl = 0; sl < n_slices; ++sl) {
+        const agx_q4_k_planar_supertile * slice_src = src_tiles + sl * (n_tiles_n * nb_k);
+        block_q4_K *                      slice_dst = dst_blk   + sl * (N * nb_k);
+        for (int64_t tn = 0; tn < n_tiles_n; ++tn) {
+            const int64_t r0 = tn * AGX_Q4_K_TILE_N;
+            const int64_t nr = std::min<int64_t>(AGX_Q4_K_TILE_N, N - r0);
+            unpack_q4_k_tilerow(slice_src + tn * nb_k, slice_dst + r0 * nb_k, K, nr);
+        }
+    }
+    return true;
+}
+
+// ============================================================================
 // Tensor-Level set_tensor / get_tensor (Full & Partial Byte-Range Round-Trip)
 // ============================================================================
 
@@ -519,6 +797,12 @@ bool agx_repack_set_tensor_buf(const struct ggml_tensor * tensor, void * dst_rep
         if (info.format == AGX_REPACK_Q8_0_8BLK) {
             return agx_repack_q8_0_pack(src_ggml, dst_repacked, info.ne0, info.ne1, n_slices);
         }
+        if (info.format == AGX_REPACK_Q4_0_32x64) {
+            return agx_repack_q4_0_pack(src_ggml, dst_repacked, info.ne0, info.ne1, n_slices);
+        }
+        if (info.format == AGX_REPACK_Q4_K_PLANAR_32x256) {
+            return agx_repack_q4_k_pack(src_ggml, dst_repacked, info.ne0, info.ne1, n_slices);
+        }
     }
 
     // Fast path: whole-slice aligned upload (common when llama.cpp streams MoE experts)
@@ -533,13 +817,104 @@ bool agx_repack_set_tensor_buf(const struct ggml_tensor * tensor, void * dst_rep
         if (info.format == AGX_REPACK_Q8_0_8BLK) {
             return agx_repack_q8_0_pack(src_ggml, dst_sl, info.ne0, info.ne1, nsl);
         }
+        if (info.format == AGX_REPACK_Q4_0_32x64) {
+            return agx_repack_q4_0_pack(src_ggml, dst_sl, info.ne0, info.ne1, nsl);
+        }
+        if (info.format == AGX_REPACK_Q4_K_PLANAR_32x256) {
+            return agx_repack_q4_k_pack(src_ggml, dst_sl, info.ne0, info.ne1, nsl);
+        }
     }
 
-    // General partial-range fallback: unpack affected slices, patch bytes, repack
+    // In-place streaming partial-range update (O(1) <= 1-row CPU staging, 0 extra GPU BOs!)
     const int64_t sl_first = static_cast<int64_t>(offset / orig_slice_b);
     const int64_t sl_last  = static_cast<int64_t>((offset + size - 1u) / orig_slice_b);
-    const int64_t nsl      = sl_last - sl_first + 1;
+    if (info.format == AGX_REPACK_Q8_0_8BLK) {
+        const int64_t nb_k       = info.ne0 / QK8_0;
+        const int64_t n_chunks   = static_cast<int64_t>(info.n_tiles_k);
+        const size_t  orig_row_b = ggml_row_size(GGML_TYPE_Q8_0, info.ne0);
+        const size_t  repack_rb  = static_cast<size_t>(info.row_stride_b);
+        const size_t  used_sl_b  = static_cast<size_t>(info.ne1) * repack_rb;
+        const auto *  src_u8     = static_cast<const uint8_t *>(src_ggml);
+        std::vector<uint8_t> row_buf(orig_row_b);
+        for (int64_t sl = sl_first; sl <= sl_last; ++sl) {
+            const size_t sl_abs0 = static_cast<size_t>(sl) * orig_slice_b;
+            const size_t lo      = (offset > sl_abs0) ? (offset - sl_abs0) : 0u;
+            const size_t hi      = std::min<size_t>(orig_slice_b, offset + size - sl_abs0);
+            const int64_t r0     = static_cast<int64_t>(lo / orig_row_b);
+            const int64_t r1     = static_cast<int64_t>((hi - 1u) / orig_row_b);
+            uint8_t * dst_sl     = static_cast<uint8_t *>(dst_repacked) + static_cast<size_t>(sl) * info.slice_bytes;
+            for (int64_t r = r0; r <= r1; ++r) {
+                const size_t st_lo   = static_cast<size_t>(r) * orig_row_b;
+                const size_t ov_lo   = std::max(lo, st_lo);
+                const size_t ov_hi   = std::min(hi, st_lo + orig_row_b);
+                const bool   full_r  = (ov_lo == st_lo && ov_hi == st_lo + orig_row_b);
+                auto *       dst_row = reinterpret_cast<agx_q8_0_8blk *>(dst_sl + static_cast<size_t>(r) * repack_rb);
+                if (full_r) {
+                    const auto * src_row = reinterpret_cast<const block_q8_0 *>(src_u8 + (sl_abs0 + st_lo - offset));
+                    pack_q8_0_row(src_row, dst_row, nb_k, n_chunks);
+                } else {
+                    unpack_q8_0_row(dst_row, reinterpret_cast<block_q8_0 *>(row_buf.data()), nb_k, n_chunks);
+                    std::memcpy(row_buf.data() + (ov_lo - st_lo),
+                                src_u8 + (sl_abs0 + ov_lo - offset),
+                                ov_hi - ov_lo);
+                    pack_q8_0_row(reinterpret_cast<const block_q8_0 *>(row_buf.data()), dst_row, nb_k, n_chunks);
+                }
+            }
+            if (hi == orig_slice_b && info.slice_bytes > used_sl_b) {
+                std::memset(dst_sl + used_sl_b, 0, info.slice_bytes - used_sl_b);
+            }
+        }
+        return true;
+    }
+    if (info.format == AGX_REPACK_Q4_0_32x64 || info.format == AGX_REPACK_Q4_K_PLANAR_32x256) {
+        const size_t  orig_row_b = ggml_row_size(tensor->type, info.ne0);
+        const int64_t tile_n     = 32;
+        const auto *  src_u8     = static_cast<const uint8_t *>(src_ggml);
+        std::vector<uint8_t> strip(static_cast<size_t>(tile_n) * orig_row_b);
+        for (int64_t sl = sl_first; sl <= sl_last; ++sl) {
+            const size_t sl_abs0 = static_cast<size_t>(sl) * orig_slice_b;
+            const size_t lo      = (offset > sl_abs0) ? (offset - sl_abs0) : 0u;
+            const size_t hi      = std::min<size_t>(orig_slice_b, offset + size - sl_abs0);
+            const int64_t tn0    = static_cast<int64_t>((lo / orig_row_b) / static_cast<size_t>(tile_n));
+            const int64_t tn1    = static_cast<int64_t>(((hi - 1u) / orig_row_b) / static_cast<size_t>(tile_n));
+            uint8_t * dst_sl     = static_cast<uint8_t *>(dst_repacked) + static_cast<size_t>(sl) * info.slice_bytes;
+            for (int64_t tn = tn0; tn <= tn1; ++tn) {
+                const int64_t r0      = tn * tile_n;
+                const int64_t nr      = std::min<int64_t>(tile_n, info.ne1 - r0);
+                const size_t  st_lo   = static_cast<size_t>(r0) * orig_row_b;
+                const size_t  st_len  = static_cast<size_t>(nr) * orig_row_b;
+                const size_t  ov_lo   = std::max(lo, st_lo);
+                const size_t  ov_hi   = std::min(hi, st_lo + st_len);
+                const bool    full_st = (ov_lo == st_lo && ov_hi == st_lo + st_len);
+                uint8_t *     dst_tr  = dst_sl + static_cast<size_t>(tn) * info.row_stride_b;
+                const uint8_t * pack_in = strip.data();
+                if (full_st) {
+                    pack_in = src_u8 + (sl_abs0 + st_lo - offset);
+                } else {
+                    if (info.format == AGX_REPACK_Q4_0_32x64) {
+                        unpack_q4_0_tilerow(reinterpret_cast<const agx_q4_0_supertile *>(dst_tr),
+                                            reinterpret_cast<block_q4_0 *>(strip.data()), info.ne0, nr);
+                    } else {
+                        unpack_q4_k_tilerow(reinterpret_cast<const agx_q4_k_planar_supertile *>(dst_tr),
+                                            reinterpret_cast<block_q4_K *>(strip.data()), info.ne0, nr);
+                    }
+                    std::memcpy(strip.data() + (ov_lo - st_lo),
+                                src_u8 + (sl_abs0 + ov_lo - offset),
+                                ov_hi - ov_lo);
+                }
+                if (info.format == AGX_REPACK_Q4_0_32x64) {
+                    pack_q4_0_tilerow(reinterpret_cast<const block_q4_0 *>(pack_in),
+                                      reinterpret_cast<agx_q4_0_supertile *>(dst_tr), info.ne0, nr);
+                } else {
+                    pack_q4_k_tilerow(reinterpret_cast<const block_q4_K *>(pack_in),
+                                      reinterpret_cast<agx_q4_k_planar_supertile *>(dst_tr), info.ne0, nr);
+                }
+            }
+        }
+        return true;
+    }
 
+    const int64_t nsl = sl_last - sl_first + 1;
     std::vector<uint8_t> tmp(static_cast<size_t>(nsl) * orig_slice_b);
     uint8_t * dst_sl = static_cast<uint8_t *>(dst_repacked) + static_cast<size_t>(sl_first) * info.slice_bytes;
 
@@ -589,6 +964,12 @@ bool agx_repack_get_tensor_buf(const struct ggml_tensor * tensor, const void * s
         if (info.format == AGX_REPACK_Q8_0_8BLK) {
             return agx_repack_q8_0_unpack(src_repacked, dst_ggml, info.ne0, info.ne1, n_slices);
         }
+        if (info.format == AGX_REPACK_Q4_0_32x64) {
+            return agx_repack_q4_0_unpack(src_repacked, dst_ggml, info.ne0, info.ne1, n_slices);
+        }
+        if (info.format == AGX_REPACK_Q4_K_PLANAR_32x256) {
+            return agx_repack_q4_k_unpack(src_repacked, dst_ggml, info.ne0, info.ne1, n_slices);
+        }
     }
 
     // Whole-slice aligned readback
@@ -603,13 +984,86 @@ bool agx_repack_get_tensor_buf(const struct ggml_tensor * tensor, const void * s
         if (info.format == AGX_REPACK_Q8_0_8BLK) {
             return agx_repack_q8_0_unpack(src_sl, dst_ggml, info.ne0, info.ne1, nsl);
         }
+        if (info.format == AGX_REPACK_Q4_0_32x64) {
+            return agx_repack_q4_0_unpack(src_sl, dst_ggml, info.ne0, info.ne1, nsl);
+        }
+        if (info.format == AGX_REPACK_Q4_K_PLANAR_32x256) {
+            return agx_repack_q4_k_unpack(src_sl, dst_ggml, info.ne0, info.ne1, nsl);
+        }
     }
 
-    // General partial-range readback
+    // Streaming partial-range readback (O(1) <= 1-row / 1-tile-row staging)
     const int64_t sl_first = static_cast<int64_t>(offset / orig_slice_b);
     const int64_t sl_last  = static_cast<int64_t>((offset + size - 1u) / orig_slice_b);
-    const int64_t nsl      = sl_last - sl_first + 1;
+    if (info.format == AGX_REPACK_Q8_0_8BLK) {
+        const int64_t nb_k       = info.ne0 / QK8_0;
+        const int64_t n_chunks   = static_cast<int64_t>(info.n_tiles_k);
+        const size_t  orig_row_b = ggml_row_size(GGML_TYPE_Q8_0, info.ne0);
+        const size_t  repack_rb  = static_cast<size_t>(info.row_stride_b);
+        auto *        dst_u8     = static_cast<uint8_t *>(dst_ggml);
+        std::vector<uint8_t> row_buf(orig_row_b);
+        for (int64_t sl = sl_first; sl <= sl_last; ++sl) {
+            const size_t sl_abs0 = static_cast<size_t>(sl) * orig_slice_b;
+            const size_t lo      = (offset > sl_abs0) ? (offset - sl_abs0) : 0u;
+            const size_t hi      = std::min<size_t>(orig_slice_b, offset + size - sl_abs0);
+            const int64_t r0     = static_cast<int64_t>(lo / orig_row_b);
+            const int64_t r1     = static_cast<int64_t>((hi - 1u) / orig_row_b);
+            const uint8_t * src_sl = static_cast<const uint8_t *>(src_repacked) + static_cast<size_t>(sl) * info.slice_bytes;
+            for (int64_t r = r0; r <= r1; ++r) {
+                const size_t st_lo   = static_cast<size_t>(r) * orig_row_b;
+                const size_t ov_lo   = std::max(lo, st_lo);
+                const size_t ov_hi   = std::min(hi, st_lo + orig_row_b);
+                const bool   full_r  = (ov_lo == st_lo && ov_hi == st_lo + orig_row_b);
+                const auto * src_row = reinterpret_cast<const agx_q8_0_8blk *>(src_sl + static_cast<size_t>(r) * repack_rb);
+                if (full_r) {
+                    auto * dst_row = reinterpret_cast<block_q8_0 *>(dst_u8 + (sl_abs0 + st_lo - offset));
+                    unpack_q8_0_row(src_row, dst_row, nb_k, n_chunks);
+                } else {
+                    unpack_q8_0_row(src_row, reinterpret_cast<block_q8_0 *>(row_buf.data()), nb_k, n_chunks);
+                    std::memcpy(dst_u8 + (sl_abs0 + ov_lo - offset),
+                                row_buf.data() + (ov_lo - st_lo),
+                                ov_hi - ov_lo);
+                }
+            }
+        }
+        return true;
+    }
+    if (info.format == AGX_REPACK_Q4_0_32x64 || info.format == AGX_REPACK_Q4_K_PLANAR_32x256) {
+        const size_t  orig_row_b = ggml_row_size(tensor->type, info.ne0);
+        const int64_t tile_n     = 32;
+        auto *        dst_u8     = static_cast<uint8_t *>(dst_ggml);
+        std::vector<uint8_t> strip(static_cast<size_t>(tile_n) * orig_row_b);
+        for (int64_t sl = sl_first; sl <= sl_last; ++sl) {
+            const size_t sl_abs0 = static_cast<size_t>(sl) * orig_slice_b;
+            const size_t lo      = (offset > sl_abs0) ? (offset - sl_abs0) : 0u;
+            const size_t hi      = std::min<size_t>(orig_slice_b, offset + size - sl_abs0);
+            const int64_t tn0    = static_cast<int64_t>((lo / orig_row_b) / static_cast<size_t>(tile_n));
+            const int64_t tn1    = static_cast<int64_t>(((hi - 1u) / orig_row_b) / static_cast<size_t>(tile_n));
+            const uint8_t * src_sl = static_cast<const uint8_t *>(src_repacked) + static_cast<size_t>(sl) * info.slice_bytes;
+            for (int64_t tn = tn0; tn <= tn1; ++tn) {
+                const int64_t r0     = tn * tile_n;
+                const int64_t nr     = std::min<int64_t>(tile_n, info.ne1 - r0);
+                const size_t  st_lo  = static_cast<size_t>(r0) * orig_row_b;
+                const size_t  st_len = static_cast<size_t>(nr) * orig_row_b;
+                const size_t  ov_lo  = std::max(lo, st_lo);
+                const size_t  ov_hi  = std::min(hi, st_lo + st_len);
+                const uint8_t * src_tr = src_sl + static_cast<size_t>(tn) * info.row_stride_b;
+                if (info.format == AGX_REPACK_Q4_0_32x64) {
+                    unpack_q4_0_tilerow(reinterpret_cast<const agx_q4_0_supertile *>(src_tr),
+                                        reinterpret_cast<block_q4_0 *>(strip.data()), info.ne0, nr);
+                } else {
+                    unpack_q4_k_tilerow(reinterpret_cast<const agx_q4_k_planar_supertile *>(src_tr),
+                                        reinterpret_cast<block_q4_K *>(strip.data()), info.ne0, nr);
+                }
+                std::memcpy(dst_u8 + (sl_abs0 + ov_lo - offset),
+                            strip.data() + (ov_lo - st_lo),
+                            ov_hi - ov_lo);
+            }
+        }
+        return true;
+    }
 
+    const int64_t nsl = sl_last - sl_first + 1;
     std::vector<uint8_t> tmp(static_cast<size_t>(nsl) * orig_slice_b);
     const uint8_t * src_sl = static_cast<const uint8_t *>(src_repacked) + static_cast<size_t>(sl_first) * info.slice_bytes;
 
@@ -778,6 +1232,72 @@ bool agx_repack_coalesce_q8_0_matrices(struct agx_drm_device *            dev,
     return true;
 }
 
+bool agx_repack_coalesce_bf16_matrices(struct agx_drm_device *            dev,
+                                       const struct ggml_tensor * const * mats,
+                                       uint32_t                           n_mats,
+                                       struct agx_coalesced_weight *      out) {
+    if (!dev || !mats || !out || n_mats == 0u || n_mats > AGX_COALESCED_MAX_MATS) {
+        return false;
+    }
+    std::memset(out, 0, sizeof(*out));
+
+    int64_t  shared_k   = -1;
+    uint64_t total_rows = 0;
+    for (uint32_t i = 0; i < n_mats; ++i) {
+        const ggml_tensor * t = mats[i];
+        if (!t) continue;
+        if (t->type != GGML_TYPE_BF16 || !t->data || !ggml_is_contiguous(t)) return false;
+        if (t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] != 1 || t->ne[3] != 1) return false;
+        if (shared_k < 0) shared_k = t->ne[0];
+        else if (t->ne[0] != shared_k) return false;
+        total_rows += static_cast<uint64_t>(t->ne[1]);
+    }
+    if (shared_k <= 0 || total_rows == 0 || total_rows > UINT32_MAX) {
+        return false;
+    }
+
+    const uint32_t row_stride_b = static_cast<uint32_t>(shared_k * 2);
+    const size_t   used_bytes   = static_cast<size_t>(total_rows) * static_cast<size_t>(row_stride_b);
+    const size_t   total_bytes  = agx_align_up(used_bytes, AGX_CACHE_LINE_BYTES);
+
+    agx_bo * bo = agx_bo_alloc(dev, total_bytes, AGX_BO_SLC_STREAM | AGX_BO_READONLY, "w_coalesced_bf16");
+    if (!bo || !bo->cpu_ptr || bo->gpu_va == 0) {
+        if (bo) agx_bo_free(dev, bo);
+        return false;
+    }
+
+    auto *   dst_base = static_cast<uint8_t *>(bo->cpu_ptr);
+    uint32_t cur_row  = 0;
+    for (uint32_t i = 0; i < n_mats; ++i) {
+        const ggml_tensor * t = mats[i];
+        out->row_offsets[i]  = cur_row;
+        out->byte_offsets[i] = static_cast<size_t>(cur_row) * static_cast<size_t>(row_stride_b);
+        if (!t) {
+            out->row_counts[i] = 0;
+            continue;
+        }
+        const uint32_t nrows     = static_cast<uint32_t>(t->ne[1]);
+        const size_t   slice_len = static_cast<size_t>(nrows) * static_cast<size_t>(row_stride_b);
+        std::memcpy(dst_base + out->byte_offsets[i], t->data, slice_len);
+        out->row_counts[i] = nrows;
+        cur_row += nrows;
+    }
+    if (total_bytes > used_bytes) {
+        std::memset(dst_base + used_bytes, 0, total_bytes - used_bytes);
+    }
+    __sync_synchronize();
+
+    out->bo           = bo;
+    out->gpu_va       = bo->gpu_va;
+    out->cpu_ptr      = bo->cpu_ptr;
+    out->K            = static_cast<uint32_t>(shared_k);
+    out->total_rows   = cur_row;
+    out->row_stride_b = row_stride_b;
+    out->total_bytes  = total_bytes;
+    out->n_mats       = n_mats;
+    return true;
+}
+
 void agx_repack_coalesced_free(struct agx_drm_device *       dev,
                                struct agx_coalesced_weight * w) {
     if (!w) {
@@ -866,6 +1386,74 @@ void agx_repack_mxfp8_dequant_row(const void * slice_agx, int64_t K, int64_t row
             for (int i = 0; i < AGX_MXFP8_BLOCK_K; ++i) {
                 const float v = agx_f16_bits_to_f32(agx_decode_e4m3_to_f16_bits(chk.qs[j * AGX_MXFP8_BLOCK_K + i]));
                 out_f32[col_base + i] = v * sc;
+            }
+        }
+    }
+}
+
+void agx_repack_q4_0_dequant_row(const void * slice_agx, int64_t K, int64_t N, int64_t row, float * out_f32) {
+    (void) N;
+    const int64_t nb64 = K / AGX_Q4_0_TILE_K;
+    const int64_t tn   = row / AGX_Q4_0_TILE_N;
+    const int64_t lr   = row % AGX_Q4_0_TILE_N;
+    const int     s    = static_cast<int>(lr / AGX_Q4_0_SUBTILE_N);
+    const int     r    = static_cast<int>(lr % AGX_Q4_0_SUBTILE_N);
+
+    const auto * tiles = static_cast<const agx_q4_0_supertile *>(slice_agx);
+    for (int64_t tk = 0; tk < nb64; ++tk) {
+        const agx_q4_0_supertile & st = tiles[tn * nb64 + tk];
+        for (int kh = 0; kh < 2; ++kh) {
+            const int   lane     = r * 2 + kh;
+            const float d        = agx_f16_bits_to_f32(st.d[s][lane]);
+            const int64_t col0   = tk * AGX_Q4_0_TILE_K + kh * 32;
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t word = st.qs[s][lane][w];
+                for (int i = 0; i < 8; ++i) {
+                    const int q = static_cast<int>((word >> (4 * i)) & 0x0Fu) - 8;
+                    out_f32[col0 + w * 8 + i] = static_cast<float>(q) * d;
+                }
+            }
+        }
+    }
+}
+
+void agx_repack_q4_k_dequant_row(const void * slice_agx, int64_t K, int64_t N, int64_t row, float * out_f32) {
+    (void) N;
+    const int64_t nb_k = K / AGX_Q4_K_TILE_K;
+    const int64_t tn   = row / AGX_Q4_K_TILE_N;
+    const int64_t lr   = row % AGX_Q4_K_TILE_N;
+
+    const auto * tiles = static_cast<const agx_q4_k_planar_supertile *>(slice_agx);
+    for (int64_t tk = 0; tk < nb_k; ++tk) {
+        const agx_q4_k_planar_supertile & st = tiles[tn * nb_k + tk];
+        const uint32_t dm_u = st.dm[lr];
+        const float    d    = agx_f16_bits_to_f32(static_cast<uint16_t>(dm_u & 0xFFFFu));
+        const float    dmin = agx_f16_bits_to_f32(static_cast<uint16_t>(dm_u >> 16));
+        const uint32_t sc0  = st.sc[0][lr];
+        const uint32_t sc1  = st.sc[1][lr];
+        const uint32_t sc2  = st.sc[2][lr];
+        for (int sb = 0; sb < 8; ++sb) {
+            uint32_t qsc, qmn;
+            if (sb < 4) {
+                qsc = (sc0 >> (sb * 8)) & 0x3Fu;
+                qmn = (sc1 >> (sb * 8)) & 0x3Fu;
+            } else {
+                const int k   = sb - 4;
+                const uint32_t bhi = (sc2 >> (k * 8)) & 0xFFu;
+                const uint32_t bs0 = (sc0 >> (k * 8)) & 0xFFu;
+                const uint32_t bs1 = (sc1 >> (k * 8)) & 0xFFu;
+                qsc = (bhi & 0x0Fu) | ((bs0 >> 6) << 4);
+                qmn = (bhi >> 4)    | ((bs1 >> 6) << 4);
+            }
+            const float ds = d * static_cast<float>(qsc);
+            const float dm = dmin * static_cast<float>(qmn);
+            const int64_t col0 = tk * AGX_Q4_K_TILE_K + sb * 32;
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t word = st.qs[sb][lr][w];
+                for (int i = 0; i < 8; ++i) {
+                    const float q = static_cast<float>((word >> (4 * i)) & 0x0Fu);
+                    out_f32[col0 + w * 8 + i] = ds * q - dm;
+                }
             }
         }
     }

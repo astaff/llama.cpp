@@ -26,10 +26,35 @@ enum agx_weight_layout : uint32_t {
     AGX_WEIGHT_BF16           = 6, // flat BF16 (2B/elem)
     AGX_WEIGHT_F16            = 7, // flat F16 (2B/elem)
     AGX_WEIGHT_F32            = 8, // flat F32 (4B/elem)
+    AGX_WEIGHT_Q4_K           = 9,  // standard ggml block_q4_K (144B / 256 weights)
+    AGX_WEIGHT_Q4_0           = 10, // standard ggml block_q4_0 (18B / 32 weights)
+    AGX_WEIGHT_Q4_0_REPACKED  = 11, // AGX_Q4_0_32x64 super-tile (1152B = 9x128B, NVFP4_32x16 geometry)
+    AGX_WEIGHT_Q4_K_PLANAR    = 12, // AGX_Q4_K_PLANAR_32x256 super-tile (4608B = 36x128B)
+};
+
+static inline bool agx_weight_layout_is_repacked(agx_weight_layout layout) {
+    return layout == AGX_WEIGHT_NVFP4_REPACKED ||
+           layout == AGX_WEIGHT_Q8_0_REPACKED  ||
+           layout == AGX_WEIGHT_MXFP8_REPACKED ||
+           layout == AGX_WEIGHT_Q4_0_REPACKED  ||
+           layout == AGX_WEIGHT_Q4_K_PLANAR;
+}
+
+enum agx_gemm_epilogue : uint32_t {
+    AGX_GEMM_EPILOGUE_NONE             = 0,
+    // Fused hc_down_inject (81x):
+    //   v = raw * ep_scale + ep_bias
+    //   n < ep_split_n  -> y_va[m * y_stride + n] = silu(v)
+    //   n >= ep_split_n -> if (ep_aux_va != 0) ep_aux_va[m * ep_aux_stride + (n - ep_split_n)] = v
+    AGX_GEMM_EPILOGUE_SCALE_SPLIT_SILU = 1,
+    // Fused hc_up + dsv4_hc_pre_gated (81x, N == 4 * ep_split_n, D = ep_split_n, D % 32 == 0):
+    //   4-SG strided {d, d+D, d+2D, d+3D} register fusion without materializing gate[M, 4*D]:
+    //   y_va[m * y_stride + d] = ep_scale * sum_{c=0..3} ep_aux_va[m * ep_aux_stride + c*D + d] * sigmoid(gate[m, c*D + d])
+    AGX_GEMM_EPILOGUE_DSV4_HC_PRE      = 2,
 };
 
 // Exact push-constant payload shared by nvfp4_vecmat.comp, mxfp8_q8_vecmat.comp,
-// and agx_mma_gemm.comp (64 bytes, well within 256B AGX push window).
+// and agx_mma_gemm.comp (96 bytes, well within 256B AGX push window; first 64B preserved).
 struct agx_gemm_push_args {
     uint64_t w_va;
     uint64_t x_va;
@@ -44,8 +69,16 @@ struct agx_gemm_push_args {
     uint32_t y_slice_elems;
     uint32_t w_bcast_div;
     uint32_t _pad;
+    // Epilogue payload (bytes 64..95; ignored when EPILOGUE == 0)
+    uint64_t ep_aux_va;
+    uint32_t ep_aux_stride;
+    uint32_t ep_split_n;
+    float    ep_scale;
+    float    ep_bias;
+    uint32_t ep_flags;
+    uint32_t _ep_pad;
 };
-static_assert(sizeof(agx_gemm_push_args) == 64, "agx_gemm_push_args must be 64 bytes");
+static_assert(sizeof(agx_gemm_push_args) == 96, "agx_gemm_push_args must be 96 bytes");
 
 struct agx_gemm_desc {
     uint64_t          w_va           = 0;
@@ -66,7 +99,17 @@ struct agx_gemm_desc {
     bool              force_mma      = false;
     bool              force_vecmat   = false;
     agx_barrier_mode  post_barrier   = AGX_BARRIER_STRONG_USC;
+    // Optional fused store epilogue (default NONE -> zero overhead on normal GEMM)
+    agx_gemm_epilogue epilogue       = AGX_GEMM_EPILOGUE_NONE;
+    uint64_t          ep_aux_va      = 0;
+    uint32_t          ep_aux_stride  = 0;
+    uint32_t          ep_split_n     = 0;
+    float             ep_scale       = 1.0f;
+    float             ep_bias        = 0.0f;
 };
+
+// Query whether agx_gemm_dispatch supports the requested fused epilogue for `desc`
+bool agx_gemm_supports_epilogue(const agx_gemm_desc & desc);
 
 // Lifecycle (stored in ctx->gemm_state)
 bool agx_gemm_init(agx_backend_context * ctx);
