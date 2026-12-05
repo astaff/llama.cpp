@@ -345,12 +345,20 @@ struct llama_memory_hybrid_idx::kpool_layout {
     std::array<seq, LLAMA_MAX_SEQ> seqs;
 
     uint32_t n_pool_real = 0;
+
+    // Persistent scratch buffers reused across batches/ubatches (zero per-step alloc/free or O(n_cells) memset).
+    mutable std::vector<uint32_t>  build_is_new;
+    mutable std::vector<uint32_t>  build_rep_gen;
+    mutable uint32_t               build_generation = 0;
+
+    mutable std::vector<int64_t>   scratch_rank;
+    mutable std::vector<llama_pos> scratch_pool_end;
+    mutable std::vector<uint32_t>  scratch_is_rep_gen;
+    mutable uint32_t               scratch_is_rep_epoch = 0;
 };
 
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
 struct llama_memory_hybrid_idx_context::kpool_state {
-    std::vector<uint32_t> is_new;
-    std::vector<uint32_t> rep_gen; // per global cell, the generation that last marked a pool with that rep
     uint32_t generation = 0;
 
     uint32_t n_pool_real = 0;
@@ -647,13 +655,19 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
     st.n_pool_real = lay.n_pool_real;
     st.n_new       = 0;
-    if (++st.generation == 0) {
-        std::fill(st.is_new.begin(),  st.is_new.end(),  0);
-        std::fill(st.rep_gen.begin(), st.rep_gen.end(), 0);
-        st.generation = 1;
+    if (++lay.build_generation == 0) {
+        std::fill(lay.build_is_new.begin(),  lay.build_is_new.end(),  0);
+        std::fill(lay.build_rep_gen.begin(), lay.build_rep_gen.end(), 0);
+        lay.build_generation = 1;
     }
-    st.is_new.resize(lay.n_pool_real, 0);
-    st.rep_gen.resize((size_t) kv_size*idx->get_n_stream(), 0);
+    st.generation = lay.build_generation;
+    const size_t n_cells_total = (size_t) kv_size*idx->get_n_stream();
+    if (lay.build_is_new.size() < lay.n_pool_real) {
+        lay.build_is_new.resize(lay.n_pool_real, 0);
+    }
+    if (lay.build_rep_gen.size() < n_cells_total) {
+        lay.build_rep_gen.resize(n_cells_total, 0);
+    }
 
     std::array<uint32_t, LLAMA_MAX_SEQ> pool_start;
 
@@ -662,9 +676,9 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     auto mark = [&](llama_seq_id s, size_t k) {
         const auto & sq  = lay.seqs[s];
         const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
-        if (st.rep_gen[rep] != st.generation) {
-            st.rep_gen[rep] = st.generation;
-            st.is_new[pool_start[s] + k] = st.generation;
+        if (lay.build_rep_gen[rep] != st.generation) {
+            lay.build_rep_gen[rep] = st.generation;
+            lay.build_is_new[pool_start[s] + k] = st.generation;
             ++st.n_new;
         }
     };
@@ -688,7 +702,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
             mark(s, it - sq.pools.begin());
         }
     }
-    GGML_ASSERT(ip == st.is_new.size());
+    GGML_ASSERT(ip == st.n_pool_real);
 
     // the indexer scores only the pools of the ubatch's sequences
     st.n_pool_ub = 0;
@@ -751,10 +765,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
 
     const uint32_t kpool = mem->get_kpool();
     const uint32_t n_kv  = get_idx()->get_n_kv();
@@ -763,18 +773,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const auto & lay = mem->kpool_layout_get();
 
     const uint32_t n_tokens = ubatch->n_tokens;
-    const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
     const uint32_t n_new    = st.n_new;
     // the graph always pools at least one entry, padded to a stable bound, see kpool_build_state
     const uint32_t n_new_g  = st.n_new_g;
 
-    const bool by_order = mem->get_kpool_by_order();
-
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
-    GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
-    GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
-    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
+    GGML_ASSERT(lay.build_is_new.size() >= st.n_pool_real);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
     // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
@@ -792,8 +795,95 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         return (int64_t) sq.strm*kv_size + cell;
     };
 
+    // KV-only fast path (e.g. single-layer MTP n_outputs == 0): only populate new_pool_{idxs,rep,pos},
+    // skipping pool_cells/pool_idxs/pool_mask/tail_idxs completely.
+    if (pool_cells == nullptr) {
+        GGML_ASSERT(pool_idxs == nullptr && pool_mask == nullptr && tail_idxs == nullptr && sel_mask == nullptr);
+
+        int32_t * nidx = (int32_t *) new_pool_idxs->data;
+        int64_t * nrep = (int64_t *) new_pool_rep->data;
+        int32_t * npos = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
+
+        if (npos != nullptr) {
+            std::fill(npos, npos + 4*n_new_g, 0);
+        }
+
+        const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
+        const bool track_rep = n_new_g > n_new;
+        uint32_t rep_epoch = 0;
+        if (track_rep) {
+            if (++lay.scratch_is_rep_epoch == 0) {
+                std::fill(lay.scratch_is_rep_gen.begin(), lay.scratch_is_rep_gen.end(), 0);
+                lay.scratch_is_rep_epoch = 1;
+            }
+            rep_epoch = lay.scratch_is_rep_epoch;
+            if (lay.scratch_is_rep_gen.size() < (size_t) n_cells) {
+                lay.scratch_is_rep_gen.resize((size_t) n_cells, 0);
+            }
+        }
+
+        uint32_t i_new  = 0;
+        uint32_t ip_all = 0;
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            const auto & sq = lay.seqs[s];
+            for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_all) {
+                const uint32_t j   = sq.pools[pi];
+                const uint32_t rep = sq.cells[j + kpool - 1].second;
+                if (track_rep) {
+                    lay.scratch_is_rep_gen[gcell(sq, rep)] = rep_epoch;
+                }
+                if (lay.build_is_new[ip_all] == st.generation) {
+                    GGML_ASSERT(i_new < n_new);
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
+                    }
+                    nrep[i_new] = gcell(sq, rep);
+                    if (npos != nullptr) {
+                        const uint32_t c = sq.cells[j].second;
+                        const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
+                        npos[0*n_new_g + i_new] = sq.cells[j].first;
+                        npos[1*n_new_g + i_new] = e.y;
+                        npos[2*n_new_g + i_new] = e.x;
+                        npos[3*n_new_g + i_new] = sq.cells[j].first;
+                    }
+                    ++i_new;
+                }
+            }
+        }
+        GGML_ASSERT(i_new == n_new);
+        GGML_ASSERT(ip_all == st.n_pool_real);
+
+        if (track_rep) {
+            int64_t pad_cell = 0;
+            for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
+                while (pad_cell < n_cells && lay.scratch_is_rep_gen[pad_cell] == rep_epoch) {
+                    ++pad_cell;
+                }
+                GGML_ASSERT(pad_cell < n_cells);
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+                }
+                nrep[i] = pad_cell;
+            }
+        }
+        return;
+    }
+
+    GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
+
+    const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
+    const bool by_order = mem->get_kpool_by_order();
+
+    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
+
     // Sequences present in this ubatch, only their pools are scored.
-    std::vector<uint8_t> seq_in_ub(LLAMA_MAX_SEQ, 0);
+    std::array<uint8_t, LLAMA_MAX_SEQ> seq_in_ub{};
     for (uint32_t i = 0; i < n_tokens; ++i) {
         for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
             seq_in_ub[ubatch->seq_id[i][k]] = 1;
@@ -811,7 +901,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // in order mode a token sees the pools and the tail up to its own rank in the sequence, which its cell pins down
-    std::vector<int64_t> rank;
+    auto & rank = lay.scratch_rank;
     if (by_order) {
         const auto &   sinfo = sinfos_kpool[i_cur];
         const uint32_t n_tps = (uint32_t) sinfo.size();
@@ -841,9 +931,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // pools are laid out per sequence
-    std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
-    std::vector<llama_pos> pool_end;
-    pool_end.reserve(n_pool);
+    std::array<uint32_t, LLAMA_MAX_SEQ> seq_pool_start{};
+    auto & pool_end = lay.scratch_pool_end;
+    pool_end.clear();
+    if (pool_end.capacity() < n_pool) {
+        pool_end.reserve(n_pool);
+    }
 
     int32_t * pcell = (int32_t *) pool_cells->data;
     int32_t * pidx  = (int32_t *) pool_idxs->data;
@@ -856,8 +949,20 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // the reps of all pools, the padded new entries must not write them
+    // generation-stamped persistent scratch avoids per-step alloc/free and O(n_cells) memset
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
+    const bool track_rep = n_new_g > n_new;
+    uint32_t rep_epoch = 0;
+    if (track_rep) {
+        if (++lay.scratch_is_rep_epoch == 0) {
+            std::fill(lay.scratch_is_rep_gen.begin(), lay.scratch_is_rep_gen.end(), 0);
+            lay.scratch_is_rep_epoch = 1;
+        }
+        rep_epoch = lay.scratch_is_rep_epoch;
+        if (lay.scratch_is_rep_gen.size() < (size_t) n_cells) {
+            lay.scratch_is_rep_gen.resize((size_t) n_cells, 0);
+        }
+    }
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -870,11 +975,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
-            if (!is_rep.empty()) {
-                is_rep[gcell(sq, rep)] = 1;
+            if (track_rep) {
+                lay.scratch_is_rep_gen[gcell(sq, rep)] = rep_epoch;
             }
 
-            if (st.is_new[ip_all] == st.generation) {
+            if (lay.build_is_new[ip_all] == st.generation) {
                 GGML_ASSERT(i_new < n_new);
                 for (uint32_t k = 0; k < kpool; ++k) {
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
@@ -912,10 +1017,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
-    if (n_new_g > n_new) {
+    if (track_rep) {
         int64_t pad_cell = 0;
         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (pad_cell < n_cells && is_rep[pad_cell]) {
+            while (pad_cell < n_cells && lay.scratch_is_rep_gen[pad_cell] == rep_epoch) {
                 ++pad_cell;
             }
             GGML_ASSERT(pad_cell < n_cells);
