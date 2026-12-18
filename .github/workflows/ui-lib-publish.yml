@@ -31,21 +31,6 @@ on:
         required: false
         type: boolean
         default: false
-  push:
-    branches:
-      - master
-    paths: [
-      '.github/workflows/ui-lib-publish.yml',
-      'ui/lib/ui/**.*'
-    ]
-  # the advisory half, so a library change without a bump is annotated on the PR rather than
-  # discovered after the merge: the path filter keeps it off PRs that touch only Llama Chat
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths: [
-      '.github/workflows/ui-lib-publish.yml',
-      'ui/lib/ui/**.*'
-    ]
 
 cache-mode: none
 permissions:

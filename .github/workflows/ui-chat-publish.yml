@@ -22,24 +22,6 @@ on:
         required: false
         type: boolean
         default: false
-  push:
-    branches:
-      - master
-    paths: [
-      '.github/workflows/ui-chat-publish.yml',
-      'ui/apps/chat/package.json',
-      'ui/apps/chat/alias/package.json'
-    ]
-  # a dry run for PRs that change what goes into the packages
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths: [
-      '.github/workflows/ui-chat-publish.yml',
-      'ui/apps/chat/package.json',
-      'ui/apps/chat/alias/**',
-      'ui/apps/chat/bin/**',
-      'ui/apps/chat/cli/**'
-    ]
 
 cache-mode: none
 permissions:

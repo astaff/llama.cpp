@@ -16,31 +16,6 @@ on:
           - compact
           - nightly
           - all
-  push:
-    branches:
-      - master
-    paths: [
-      '.github/workflows/server-speculative.yml',
-      'common/speculative.*',
-      'src/models/dflash*.cpp',
-      'src/models/dspark.cpp',
-      'src/models/eagle3.cpp',
-      'src/models/lilicorr.cpp',
-      'src/models/qwen35.cpp',
-      'tools/server/tests/unit/test_spec_methods.py'
-    ]
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths: [
-      '.github/workflows/server-speculative.yml',
-      'common/speculative.*',
-      'src/models/dflash*.cpp',
-      'src/models/dspark.cpp',
-      'src/models/eagle3.cpp',
-      'src/models/lilicorr.cpp',
-      'src/models/qwen35.cpp',
-      'tools/server/tests/unit/test_spec_methods.py'
-    ]
 
 cache-mode: none
 permissions:

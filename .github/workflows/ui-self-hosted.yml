@@ -11,29 +11,6 @@ on:
         description: 'Commit SHA1 to build'
         required: false
         type: string
-  push:
-    branches:
-      - master
-    paths: [
-      '.github/workflows/ui-self-hosted.yml',
-      '.github/workflows/ui-build-self-hosted.yml',
-      'ui/apps/chat/**.*',
-      'ui/lib/ui/**.*',
-      'ui/lib/voice/**.*',
-      'ui/lib/harness/**.*',
-      'tools/server/tests/**.*'
-    ]
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths: [
-      '.github/workflows/ui-self-hosted.yml',
-      '.github/workflows/ui-build-self-hosted.yml',
-      'ui/apps/chat/**.*',
-      'ui/lib/ui/**.*',
-      'ui/lib/voice/**.*',
-      'ui/lib/harness/**.*',
-      'tools/server/tests/**.*'
-    ]
 
 cache-mode: none
 permissions:

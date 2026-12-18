@@ -20,9 +20,6 @@ on:
         description: "Skip the requirement to run from a tag (allows branch refs)"
         type: boolean
         default: false
-  schedule:
-    # Rebuild daily rather than on every push because it is expensive
-    - cron: '12 4 * * *'
 
 cache-mode: none
 permissions:
